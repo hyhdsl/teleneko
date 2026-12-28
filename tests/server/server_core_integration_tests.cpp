@@ -13,6 +13,7 @@
 #include "teleneko/server/hardening/linux_process_hardening.hpp"
 #include "teleneko/server/network/track_isolation_router.hpp"
 #include "teleneko/server/policy/retention_policy_engine.hpp"
+#include "teleneko/server/storage/mysql/mysql_track_a_store.hpp"
 #include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
 #include "teleneko/server/track_a/cas_media_storage.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
@@ -388,6 +389,96 @@ TEST(AuthAndTotpTest, EnforcesTotpReplayProtectionAndSingleDeviceRevocation) {
   ASSERT_TRUE(code_90.has_value());
   const auto r4 = auth.authenticate_user("bob", "hunter2", *code_90, dev_id, "laptop", dummy_pub, dummy_pub, 90'000LL);
   EXPECT_EQ(r4.status.code, ProtocolErrorCode::DeviceRevoked);
+}
+
+TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
+  const char* host = std::getenv("TELENEKO_MYSQL_HOST");
+  if (host == nullptr || std::string_view(host).empty()) {
+    GTEST_SKIP() << "TELENEKO_MYSQL_HOST not set; skipping live MySQL 8.0 integration test";
+  }
+
+  MysqlConnectionConfig cfg;
+  cfg.host = host;
+  if (const char* port = std::getenv("TELENEKO_MYSQL_PORT"); port != nullptr) {
+    cfg.port = static_cast<uint16_t>(std::stoul(port));
+  }
+  cfg.user = std::getenv("TELENEKO_MYSQL_USER") ? std::getenv("TELENEKO_MYSQL_USER") : "teleneko";
+  cfg.password = std::getenv("TELENEKO_MYSQL_PASSWORD") ? std::getenv("TELENEKO_MYSQL_PASSWORD") : "teleneko_test_pass";
+  cfg.database = std::getenv("TELENEKO_MYSQL_DB") ? std::getenv("TELENEKO_MYSQL_DB") : "teleneko_test";
+
+  MysqlTrackAStore store(cfg);
+  ASSERT_TRUE(store.is_connected()) << store.last_connect_error();
+
+  const std::filesystem::path mig_path =
+      std::filesystem::path(TELENEKO_SOURCE_DIR) / "migrations/mysql/0001_initial_track_a_schema.sql";
+  std::ifstream ifs(mig_path);
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  const auto mig = store.apply_migrations(oss.str());
+  ASSERT_TRUE(mig.ok()) << mig.message;
+
+  const int64_t now = 1'700'000'000'000LL;
+  const auto tak_kp = X25519KeyPair::generate();
+  ServerPolicyRecord pol;
+  pol.guest_enabled = true;
+  pol.guest_ttl_sec = 3600;
+  pol.default_retention_days = 30;
+  pol.max_retention_days = 90;
+  pol.active_audit_key_version = 1;
+  pol.active_tak_pub = tak_kp.public_key;
+  pol.updated_at_ms = now;
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+  const auto loaded_pol = store.get_policy();
+  ASSERT_TRUE(loaded_pol.ok());
+  EXPECT_EQ(loaded_pol.value->default_retention_days, 30U);
+
+  const std::string admin_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  const std::string msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+
+  ASSERT_TRUE(store.create_chat(ChatRecord{chat_id, "group", "MySQL-Test", 1, std::nullopt, std::nullopt, {}, {}, now}).ok());
+  ASSERT_TRUE(store.upsert_chat_member(ChatMemberRecord{
+                  chat_id, admin_id, ChatRole::Admin, default_permission_mask(ChatRole::Admin),
+                  1, "active", {}, now})
+                  .ok());
+
+  TrackAChatService svc(store, Ed25519KeyPair::generate());
+  const auto group_key = SecureByteBuffer::random(32);
+  const std::string plaintext = "Live MySQL 8.0 dual-key envelope recall test";
+  const auto env = seal_dual_key_envelope(
+      DualKeyEnvelopeContext{chat_id, msg_id, 1, 1},
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(plaintext.data()), plaintext.size()),
+      group_key.span(),
+      tak_kp.public_key);
+  ASSERT_TRUE(env.has_value());
+
+  TrackAMessageRecord msg;
+  msg.message_id = msg_id;
+  msg.chat_id = chat_id;
+  msg.sender_id = admin_id;
+  msg.epoch = 1;
+  msg.created_at_ms = now;
+  msg.ciphertext = env->ciphertext;
+  msg.content_nonce.assign(env->content_nonce.begin(), env->content_nonce.end());
+  msg.wrapped_dek_group = env->wrapped_dek_group;
+  msg.group_wrap_nonce.assign(env->group_wrap_nonce.begin(), env->group_wrap_nonce.end());
+  msg.wrapped_dek_audit = env->wrapped_dek_audit;
+  msg.audit_key_version = 1;
+  ASSERT_TRUE(svc.send_message(msg, now).ok());
+
+  ASSERT_TRUE(svc.recall_message(chat_id, msg_id, admin_id, 1, now + 500).ok());
+
+  const auto sync = svc.sync_messages(chat_id, admin_id, 0, 20, now + 1000);
+  ASSERT_TRUE(sync.ok());
+  ASSERT_EQ(sync.value->items.size(), 1U);
+  EXPECT_TRUE(sync.value->items[0].message.is_recalled);
+  EXPECT_TRUE(sync.value->items[0].message.ciphertext.empty());
+
+  const auto retained = store.fetch_retained_message(chat_id, msg_id);
+  ASSERT_TRUE(retained.ok());
+  const auto dec = decrypt_retained_message_offline(*retained.value, tak_kp.secret_key);
+  ASSERT_TRUE(dec.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(dec->data()), dec->size()), plaintext);
 }
 
 }  // namespace
