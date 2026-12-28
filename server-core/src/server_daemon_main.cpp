@@ -1,3 +1,13 @@
+/**
+ * @file server_daemon_main.cpp
+ * @brief Entry point for the `teleneko-server` dual-track encrypted chat daemon.
+ *
+ * Parses CLI11 flags, loads TOML configuration and `TELENEKO_*` environment
+ * overrides, applies Linux process hardening (`RLIMIT_CORE=0`, `PR_SET_DUMPABLE=0`,
+ * best-effort `mlockall`), initializes SQLite or MySQL Track A storage, and runs
+ * either the MCP stdio loop (`--mcp-stdio`) or the concurrent TLS 1.3 frame gateway
+ * and HTTP/1.1 control-plane server with SIGINT/SIGTERM graceful Track B wipe.
+ */
 #include <CLI/CLI.hpp>
 #include <asio.hpp>
 #include <csignal>
@@ -122,6 +132,7 @@ int main(int argc, char** argv) {
               {{"core_dump_disabled", harden.core_dump_disabled},
                {"dumpable_cleared", harden.dumpable_cleared}});
 
+  // Initialize Track A persistent backend: MySQL 8.0+ when mysql_host is configured, else SQLite3.
   std::unique_ptr<teleneko::server::storage::ITrackAStore> store;
   if (!cfg.mysql_host.empty()) {
     teleneko::server::storage::MysqlConnectionConfig mcfg;
@@ -153,6 +164,7 @@ int main(int argc, char** argv) {
       *store, teleneko::shared::crypto::Ed25519KeyPair::generate());
   teleneko::server::api::McpServerAdapter mcp_adapter(*store, track_a);
 
+  // Optional stdio-only mode for direct MCP client integration (no TLS/HTTP sockets opened).
   if (mcp_stdio_mode) {
     logger.info("mcp", "stdio_mode_started");
     teleneko::server::api::run_mcp_stdio_loop(mcp_adapter, "mcp_stdio_client", std::cin, std::cout);
@@ -180,6 +192,7 @@ int main(int argc, char** argv) {
   teleneko::server::api::ControlPlaneHttpConfig hcfg{cfg.control_bind, cfg.control_port};
   teleneko::server::api::ControlPlaneHttpServer control_http(io_ctx, hcfg, review_api, mcp_adapter);
 
+  // Wire SIGINT/SIGTERM handler to trigger graceful Track B shutdown-wipe before stopping io_ctx.
   asio::signal_set signals(io_ctx, SIGINT, SIGTERM);
   signals.async_wait([&](const asio::error_code&, int signo) {
     logger.info("daemon", "graceful_shutdown_started", {{"signal", signo}});

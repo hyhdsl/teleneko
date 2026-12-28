@@ -1,3 +1,9 @@
+/**
+ * @file merkle_checkpoint_verifier.cpp
+ * @brief Implementation of MerkleCheckpointVerifier hash-chain linkage,
+ *        canonical Ed25519 signature verification, and leaf inclusion checks.
+ */
+
 #include "teleneko/client/state/merkle_checkpoint_verifier.hpp"
 
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
@@ -15,10 +21,12 @@ bool MerkleCheckpointVerifier::verify_checkpoint(
     const std::optional<ClientCheckpointView>& previous) const noexcept {
   try {
     if (previous.has_value()) {
+      // Enforce strict per-chat, contiguous sequence progression (no gaps or rollbacks).
       if (current.chat_id != previous->chat_id ||
           current.checkpoint_seq != previous->checkpoint_seq + 1) {
         return false;
       }
+      // Recompute the canonical link digest of the preceding checkpoint.
       shared::protocol::CanonicalSerializer prev_ser("teleneko.v1.merkle.ckpt");
       prev_ser.write_string(previous->chat_id);
       prev_ser.write_u64(previous->checkpoint_seq);
@@ -29,6 +37,7 @@ bool MerkleCheckpointVerifier::verify_checkpoint(
       }
     }
 
+    // Reconstruct the exact canonical byte payload signed by the server.
     shared::protocol::CanonicalSerializer ser("teleneko.v1.merkle.ckpt");
     ser.write_string(current.chat_id);
     ser.write_u64(current.checkpoint_seq);

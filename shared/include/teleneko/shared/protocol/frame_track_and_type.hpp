@@ -1,63 +1,89 @@
+/**
+ * @file frame_track_and_type.hpp
+ * @brief Wire track discriminators, disjoint message type namespaces, frame flags, and payload caps.
+ *
+ * Enforces Teleneko's dual-track architectural boundary at the framing layer:
+ * - `Control` (`0x00`): authentication, device revocation, guest leases, heartbeats, errors.
+ * - `TrackA`  (`0x01`): persistent, policy-governed, auditable chats (`c_<uuidv7>`).
+ * - `TrackB`  (`0x02`): 1:1 online-only, device-bound, RAM-only secret sessions (`s_<uuidv7>`).
+ */
+
 #pragma once
 
 #include <cstdint>
 
 namespace teleneko::shared::protocol {
 
-// Strict track discriminator in the 16-byte binary frame header.
+/**
+ * @brief Strict track discriminator byte in the 16-byte BinaryFrameHeader.
+ */
 enum class FrameTrack : uint8_t {
-  Control = 0x00,
-  TrackA = 0x01,  // Persistent, policy-governed, auditable (c_<uuidv7>)
-  TrackB = 0x02,  // 1:1 online-only, device-bound, RAM-only (s_<uuidv7>)
+  Control = 0x00, ///< Control plane: login, guest lease, device revocation, heartbeat, error.
+  TrackA = 0x01,  ///< Persistent, policy-governed, auditable track (`c_<uuidv7>`).
+  TrackB = 0x02,  ///< 1:1 online-only, device-bound, RAM-only secret track (`s_<uuidv7>`).
 };
 
-// Disjoint message type namespaces per track to prevent cross-track confusion.
+/**
+ * @brief Disjoint 16-bit message type namespaces partitioned by FrameTrack.
+ *
+ * Security invariant: Each track owns a non-overlapping 256-opcode block so that any
+ * cross-track confusion is rejected immediately during header decoding (`TrackViolation`).
+ */
 enum class FrameMsgType : uint16_t {
   // Control (0x0001..0x00FF)
-  ControlError = 0x0001,
-  ControlLoginRequest = 0x0002,
-  ControlLoginResponse = 0x0003,
-  ControlGuestLeaseRequest = 0x0004,
-  ControlGuestLeaseResponse = 0x0005,
-  ControlDeviceRevoke = 0x0006,
-  ControlHeartbeat = 0x0007,
+  ControlError = 0x0001,               ///< Protocol or application error notification.
+  ControlLoginRequest = 0x0002,        ///< Registered user authentication request.
+  ControlLoginResponse = 0x0003,       ///< Authentication result / session grant.
+  ControlGuestLeaseRequest = 0x0004,   ///< Unregistered guest Track A lease request.
+  ControlGuestLeaseResponse = 0x0005,  ///< Issued guest lease token and expiry metadata.
+  ControlDeviceRevoke = 0x0006,        ///< Explicit device revocation command/notification.
+  ControlHeartbeat = 0x0007,           ///< Keepalive ping/pong frame.
 
   // Track A (0x0100..0x01FF)
-  TrackASendMessage = 0x0100,
-  TrackASendMessageAck = 0x0101,
-  TrackASyncRequest = 0x0102,
-  TrackASyncResponse = 0x0103,
-  TrackARecallRequest = 0x0104,
-  TrackARecallTombstone = 0x0105,
-  TrackAEpochRotate = 0x0106,
-  TrackAAnnouncementSet = 0x0107,
-  TrackAPinToggle = 0x0108,
-  TrackAMediaUploadChunk = 0x0109,
-  TrackAMediaUploadAck = 0x010A,
-  TrackAMediaDownloadRequest = 0x010B,
-  TrackAMediaDownloadChunk = 0x010C,
-  TrackACheckpointFetch = 0x010D,
+  TrackASendMessage = 0x0100,          ///< Submit an encrypted Track A message.
+  TrackASendMessageAck = 0x0101,       ///< Server acknowledgement with assigned sequence/ID.
+  TrackASyncRequest = 0x0102,          ///< Request incremental history sync from a cursor.
+  TrackASyncResponse = 0x0103,         ///< Batch of persisted Track A messages/events.
+  TrackARecallRequest = 0x0104,        ///< Request message recall (self or moderator).
+  TrackARecallTombstone = 0x0105,      ///< Broadcast tombstone replacing a recalled message.
+  TrackAEpochRotate = 0x0106,          ///< Chat epoch key rotation and wrapped DEK distribution.
+  TrackAAnnouncementSet = 0x0107,      ///< Update chat announcement banner.
+  TrackAPinToggle = 0x0108,            ///< Pin or unpin a Track A message.
+  TrackAMediaUploadChunk = 0x0109,     ///< Upload encrypted CAS media blob chunk.
+  TrackAMediaUploadAck = 0x010A,       ///< Acknowledge uploaded media chunk / SHA-256 digest.
+  TrackAMediaDownloadRequest = 0x010B, ///< Request encrypted CAS media blob by SHA-256.
+  TrackAMediaDownloadChunk = 0x010C,   ///< Streamed encrypted CAS media blob chunk.
+  TrackACheckpointFetch = 0x010D,      ///< Fetch signed Merkle checkpoint for audit verification.
 
   // Track B (0x0200..0x02FF)
-  TrackBSessionOffer = 0x0200,
-  TrackBSessionAccept = 0x0201,
-  TrackBRatchetMessage = 0x0202,
-  TrackBEphemeralMediaChunk = 0x0203,
-  TrackBBurnAck = 0x0204,
-  TrackBShutdownWipe = 0x0205,
+  TrackBSessionOffer = 0x0200,         ///< Initiate 1:1 online Track B ephemeral session.
+  TrackBSessionAccept = 0x0201,        ///< Accept Track B session offer with peer handshake data.
+  TrackBRatchetMessage = 0x0202,       ///< Ephemeral E2EE ratcheted message frame (RAM-only).
+  TrackBEphemeralMediaChunk = 0x0203,  ///< Ephemeral RAM-only media chunk (never persisted).
+  TrackBBurnAck = 0x0204,              ///< Explicit read-and-burn acknowledgement.
+  TrackBShutdownWipe = 0x0205,         ///< Immediate session teardown and memory-wipe signal.
 };
 
-// Bitmask flags in the 16-byte frame header.
-// Note: compression is intentionally absent on encrypted payloads to avoid CRIME/BREACH oracles.
+/**
+ * @brief Bitmask flags carried in bytes 8..9 of BinaryFrameHeader.
+ *
+ * @note Payload compression is intentionally omitted for encrypted frames to prevent
+ *       compression side-channel oracles (CRIME/BREACH).
+ */
 enum class FrameFlags : uint16_t {
-  None = 0x0000,
-  RequiresAck = 0x0001,
-  IsFragment = 0x0002,
-  EndOfStream = 0x0004,
-  ShutdownWipe = 0x0008,
+  None = 0x0000,         ///< No flags set.
+  RequiresAck = 0x0001,  ///< Sender expects an explicit acknowledgement frame.
+  IsFragment = 0x0002,   ///< Payload is part of a multi-frame fragmented transfer.
+  EndOfStream = 0x0004,  ///< Final frame in a fragmented transfer or logical stream.
+  ShutdownWipe = 0x0008, ///< Signals immediate zeroization/teardown of ephemeral state.
 };
 
-// Validates that msg_type belongs strictly to the declared FrameTrack.
+/**
+ * @brief Validates that @p msg_type belongs strictly to the declared @p track namespace.
+ * @param track Declared FrameTrack from the frame header.
+ * @param msg_type Declared FrameMsgType from the frame header.
+ * @return `true` if @p msg_type falls within @p track's reserved opcode range, `false` otherwise.
+ */
 constexpr bool is_msg_type_valid_for_track(FrameTrack track, FrameMsgType msg_type) noexcept {
   const uint16_t raw = static_cast<uint16_t>(msg_type);
   switch (track) {
@@ -71,7 +97,17 @@ constexpr bool is_msg_type_valid_for_track(FrameTrack track, FrameMsgType msg_ty
   return false;
 }
 
-// Per-track maximum payload sizes enforced before allocation.
+/**
+ * @brief Returns the maximum permitted payload size (in bytes) for a track/opcode pair.
+ *
+ * Enforced by BinaryFrameHeader::decode() before the receiver allocates payload memory
+ * to defend against memory-exhaustion DoS attacks.
+ *
+ * @param track Validated FrameTrack.
+ * @param msg_type Validated FrameMsgType.
+ * @return Maximum payload size in bytes (`256 KiB` Control, `4 MiB` Track A default,
+ *         `8 MiB` Track A media chunks, `1 MiB` Track B strict RAM-only cap).
+ */
 constexpr uint32_t max_payload_bytes_for_track(FrameTrack track, FrameMsgType msg_type) noexcept {
   switch (track) {
     case FrameTrack::Control:

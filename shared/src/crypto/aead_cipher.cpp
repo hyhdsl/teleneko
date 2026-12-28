@@ -1,3 +1,8 @@
+/**
+ * @file aead_cipher.cpp
+ * @brief Implementation of XChaCha20-Poly1305 (libsodium) and AES-256-GCM (OpenSSL EVP) ciphers.
+ */
+
 #include "teleneko/shared/crypto/aead_cipher.hpp"
 
 #include <openssl/evp.h>
@@ -11,6 +16,9 @@ namespace teleneko::shared::crypto {
 
 namespace {
 
+/**
+ * @brief Thread-safe one-time initialization of libsodium.
+ */
 void ensure_sodium() {
   static const bool kReady = []() {
     if (sodium_init() < 0) {
@@ -21,6 +29,7 @@ void ensure_sodium() {
   (void)kReady;
 }
 
+/// @brief RAII deleter for OpenSSL `EVP_CIPHER_CTX` handles.
 struct EvpCipherCtxDeleter {
   void operator()(EVP_CIPHER_CTX* ctx) const noexcept { EVP_CIPHER_CTX_free(ctx); }
 };
@@ -133,6 +142,7 @@ std::optional<std::vector<uint8_t>> Aes256GcmCipher::encrypt(
     return std::nullopt;
   }
 
+  // Feed AAD with a null output pointer so OpenSSL updates the GMAC accumulator only.
   int len = 0;
   if (!aad.empty()) {
     if (EVP_EncryptUpdate(ctx.get(), nullptr, &len, aad.data(), static_cast<int>(aad.size())) !=
@@ -141,6 +151,7 @@ std::optional<std::vector<uint8_t>> Aes256GcmCipher::encrypt(
     }
   }
 
+  // Output layout: ciphertext(plaintext.size()) || gmac_tag(16).
   std::vector<uint8_t> out(plaintext.size() + kTagBytes);
   int ct_len = 0;
   if (!plaintext.empty()) {
@@ -220,6 +231,8 @@ std::optional<SecureByteBuffer> Aes256GcmCipher::decrypt(
     pt_len = len;
   }
 
+  // Supply the expected 16-byte GCM tag before calling EVP_DecryptFinal_ex so OpenSSL
+  // performs constant-time tag verification at finalization.
   if (EVP_CIPHER_CTX_ctrl(ctx.get(),
                           EVP_CTRL_GCM_SET_TAG,
                           static_cast<int>(kTagBytes),
@@ -230,6 +243,7 @@ std::optional<SecureByteBuffer> Aes256GcmCipher::decrypt(
 
   int final_len = 0;
   if (EVP_DecryptFinal_ex(ctx.get(), plaintext.data() + pt_len, &final_len) != 1) {
+    // Authentication failed: wipe any unauthenticated plaintext bytes before returning.
     plaintext.wipe();
     return std::nullopt;
   }

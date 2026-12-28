@@ -1,3 +1,8 @@
+/**
+ * @file prefixed_uuidv7.cpp
+ * @brief Implementation of entity-prefixed RFC 9562 UUIDv7 generation, parsing, and validation.
+ */
+
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
 
 #include <sodium.h>
@@ -12,6 +17,9 @@ namespace {
 
 constexpr char kHexDigits[] = "0123456789abcdef";
 
+/**
+ * @brief Lazily initializes libsodium once per process in a thread-safe manner.
+ */
 void ensure_sodium_initialized() {
   static const bool kReady = []() {
     if (sodium_init() < 0) {
@@ -22,6 +30,9 @@ void ensure_sodium_initialized() {
   (void)kReady;
 }
 
+/**
+ * @brief Maps a single ASCII prefix character to its EntityPrefix enumerator.
+ */
 std::optional<EntityPrefix> parse_prefix(char c) noexcept {
   switch (c) {
     case 'u': return EntityPrefix::User;
@@ -37,12 +48,20 @@ std::optional<EntityPrefix> parse_prefix(char c) noexcept {
   }
 }
 
+/**
+ * @brief Converts a lowercase hexadecimal character to its 4-bit value, or -1 if invalid.
+ *
+ * Intentionally rejects uppercase A-F to enforce canonical lowercase wire representation.
+ */
 int hex_nibble(char c) noexcept {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
   return -1;
 }
 
+/**
+ * @brief Formats an EntityPrefix and 16 raw UUID bytes into `"<p>_8-4-4-4-12"` (38 chars).
+ */
 std::string format_prefixed_uuid(EntityPrefix prefix, const std::array<uint8_t, 16>& b) {
   // Format: "<p>_xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" (38 chars)
   std::string out;
@@ -74,6 +93,8 @@ PrefixedUuidV7 PrefixedUuidV7::generate(EntityPrefix prefix) {
                        std::chrono::system_clock::now().time_since_epoch())
                        .count();
   {
+    // Clamp wall-clock regressions so generated UUIDv7 timestamps remain monotonic
+    // even across NTP adjustments.
     std::lock_guard<std::mutex> lock(clock_mutex);
     if (now_ms < last_ms) {
       now_ms = last_ms;
@@ -90,6 +111,8 @@ PrefixedUuidV7 PrefixedUuidV7::generate_with_timestamp_ms(EntityPrefix prefix, i
     unix_ms = 0;
   }
 
+  // Fill all 16 bytes with cryptographically secure random bits first, then overlay
+  // the 48-bit big-endian timestamp and RFC 9562 version/variant fields.
   std::array<uint8_t, 16> bytes{};
   randombytes_buf(bytes.data(), bytes.size());
 
@@ -101,9 +124,9 @@ PrefixedUuidV7 PrefixedUuidV7::generate_with_timestamp_ms(EntityPrefix prefix, i
   bytes[4] = static_cast<uint8_t>((ts >> 8U) & 0xFFU);
   bytes[5] = static_cast<uint8_t>(ts & 0xFFU);
 
-  // RFC 9562 version 7 (0b0111) in top 4 bits of byte 6
+  // RFC 9562 version 7 (0b0111) in top 4 bits of byte 6; lower 4 bits remain random (rand_a).
   bytes[6] = static_cast<uint8_t>((bytes[6] & 0x0FU) | 0x70U);
-  // RFC 9562 variant 10xx in top 2 bits of byte 8
+  // RFC 9562 variant 10xx in top 2 bits of byte 8; lower 6 bits remain random (rand_b).
   bytes[8] = static_cast<uint8_t>((bytes[8] & 0x3FU) | 0x80U);
 
   std::string canonical = format_prefixed_uuid(prefix, bytes);

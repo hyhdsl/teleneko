@@ -1,3 +1,12 @@
+/**
+ * @file track_isolation_router.cpp
+ * @brief Implementation of the central dual-track binary frame isolation router.
+ *
+ * Validates track/message-type coherence on every incoming frame, enforces
+ * Ed25519 device binding signatures for Track B session establishment, rejects
+ * guest Track B attempts, and routes Track A chat/media operations exclusively to
+ * persistent Track A services.
+ */
 #include "teleneko/server/network/track_isolation_router.hpp"
 
 #include <algorithm>
@@ -41,10 +50,14 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
                                                    const BinaryFrameHeader& header,
                                                    std::span<const uint8_t> payload,
                                                    int64_t now_ms) {
+  // First-line gate: reject any frame whose track header does not match its msg_type range.
   if (!shared::protocol::is_msg_type_valid_for_track(header.track, header.msg_type)) {
     return make_error(ProtocolErrorCode::TrackViolation, "cross-track frame violation", true);
   }
 
+  // =========================================================================
+  // Track B (RAM-only secret sessions): strictly registered user devices only.
+  // =========================================================================
   // Track B hard isolation: guests and unbound devices are unconditionally rejected.
   if (header.track == FrameTrack::TrackB) {
     if (principal.is_guest || principal.device_id.empty()) {
@@ -67,6 +80,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         return make_error(ProtocolErrorCode::InvalidSignature,
                           "Track B offer requires 32-byte X25519 pubkey and 64-byte Ed25519 bind_sig");
       }
+      // Verify initiator's Ed25519 device signature over the canonical bind-offer preimage
+      // before binding the 1:1 session in RAM (prevents device/key spoofing).
       const auto offer_preimage = shared::crypto::canonical_track_b_bind_offer_payload(
           offer.session_id(), offer.initiator_user_id(), offer.initiator_device_id(),
           offer.peer_user_id(), offer.peer_device_id(),
@@ -105,6 +120,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         return make_error(ProtocolErrorCode::InvalidSignature,
                           "Track B accept requires 32-byte X25519 pubkey and 64-byte Ed25519 bind_sig");
       }
+      // Verify peer's Ed25519 device signature over the canonical bind-accept preimage.
       const auto accept_preimage = shared::crypto::canonical_track_b_bind_accept_payload(
           accept.session_id(), accept.peer_user_id(), accept.peer_device_id(),
           std::span<const uint8_t>(
@@ -158,6 +174,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     return make_error(ProtocolErrorCode::TrackViolation, "unsupported Track B frame type");
   }
 
+  // =========================================================================
+  // Track A (auditable persistent chats & CAS encrypted media).
+  // =========================================================================
   if (header.track == FrameTrack::TrackA) {
     if (header.msg_type == FrameMsgType::TrackASendMessage) {
       teleneko::proto::track_a::SendMessageRequest req;

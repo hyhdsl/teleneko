@@ -1,3 +1,11 @@
+/**
+ * @file structured_jsonl_logger.cpp
+ * @brief Implementation of the spdlog-backed JSONL/text logger with Track B & secret redaction.
+ *
+ * Redacts embedded Track B session IDs (`s_<36-char UUIDv7>`) from all strings and
+ * scrubs values under sensitive JSON keys before formatting and writing to `stderr`
+ * or a size-bounded rotating log file.
+ */
 #include "teleneko/server/logging/structured_jsonl_logger.hpp"
 
 #include <spdlog/sinks/rotating_file_sink.h>
@@ -48,6 +56,7 @@ std::string to_lower_ascii(std::string_view s) {
   return out;
 }
 
+// Returns true if a JSON key name contains any sensitive substring that must never be logged.
 bool is_sensitive_key(std::string_view key) {
   const std::string lower = to_lower_ascii(key);
   static constexpr std::string_view kForbiddenKeys[] = {
@@ -77,6 +86,7 @@ StructuredJsonlLogger::StructuredJsonlLogger(const LoggerConfig& cfg)
     : impl_(std::make_unique<Impl>()) {
   impl_->cfg = cfg;
   std::shared_ptr<spdlog::sinks::sink> sink;
+  // Select rotating file sink if configured; otherwise stderr (never stdout, preserving MCP stdio).
   if (!cfg.file_path.empty()) {
     const std::filesystem::path p(cfg.file_path);
     if (p.has_parent_path()) {
@@ -120,7 +130,8 @@ void StructuredJsonlLogger::flush() {
 }
 
 std::string StructuredJsonlLogger::redact_string(std::string_view text) {
-  // Redact any embedded Track B session ID pattern: s_<36-char UUIDv7>
+  // Redact any embedded Track B session ID pattern: s_<36-char UUIDv7> (total 38 chars).
+  // Require a non-alphanumeric boundary before "s_" to avoid false positives inside words.
   std::string out(text);
   size_t pos = 0;
   while ((pos = out.find("s_", pos)) != std::string::npos) {
@@ -145,6 +156,7 @@ std::string StructuredJsonlLogger::redact_string(std::string_view text) {
 }
 
 nlohmann::json StructuredJsonlLogger::sanitize_fields(const nlohmann::json& fields) {
+  // Recursively traverse JSON objects/arrays, scrubbing sensitive keys and Track B IDs.
   if (fields.is_object()) {
     nlohmann::json clean = nlohmann::json::object();
     for (auto it = fields.begin(); it != fields.end(); ++it) {

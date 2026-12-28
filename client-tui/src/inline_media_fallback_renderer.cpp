@@ -1,3 +1,9 @@
+/**
+ * @file inline_media_fallback_renderer.cpp
+ * @brief Implementation of InlineMediaFallbackRenderer across Kitty, iTerm2,
+ *        Sixel, 24-bit half-block, and ASCII art terminal tiers.
+ */
+
 #include "inline_media_fallback_renderer.hpp"
 
 #include <algorithm>
@@ -8,6 +14,10 @@ namespace teleneko::tui {
 
 namespace {
 
+/**
+ * @brief Standard RFC 4648 Base64 encoder used for Kitty and iTerm2 inline
+ *        graphics escape payloads.
+ */
 std::string base64_encode(std::span<const uint8_t> data) {
   static constexpr char kTable[] =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -26,6 +36,10 @@ std::string base64_encode(std::span<const uint8_t> data) {
   return out;
 }
 
+/**
+ * @brief Computes approximate Rec. 601 perceived luminance in `[0, 255]`
+ *        using integer fixed-point weights `(77*R + 150*G + 29*B) / 256`.
+ */
 uint8_t luminance(uint8_t r, uint8_t g, uint8_t b) noexcept {
   return static_cast<uint8_t>((77U * r + 150U * g + 29U * b) >> 8U);
 }
@@ -36,22 +50,26 @@ std::string InlineMediaFallbackRenderer::render_frame(
     const client::media::InMemoryRgbaFrame& frame,
     TerminalGraphicsCapability capability,
     uint32_t max_cols) {
+  // Gracefully handle empty or wiped frames (e.g., post-burn Track B media).
   if (frame.width == 0 || frame.height == 0 || frame.rgba_pixels.empty()) {
     return "[empty media frame]\n";
   }
 
+  // Tier 1: Kitty Graphics Protocol (transmit and display 32-bit RGBA directly).
   if (capability == TerminalGraphicsCapability::KittyGraphics) {
     const std::string b64 = base64_encode(frame.rgba_pixels.span());
     return "\x1b_Ga=T,f=32,s=" + std::to_string(frame.width) +
            ",v=" + std::to_string(frame.height) + ";" + b64 + "\x1b\\\n";
   }
 
+  // Tier 2: iTerm2 / WezTerm OSC 1337 inline file protocol.
   if (capability == TerminalGraphicsCapability::ITerm2Inline) {
     const std::string b64 = base64_encode(frame.rgba_pixels.span());
     return "\x1b]1337;File=inline=1;width=" + std::to_string(std::min(frame.width, max_cols)) +
            "px:" + b64 + "\x07\n";
   }
 
+  // Tier 3: Sixel DCS monochrome/grayscale preview band.
   if (capability == TerminalGraphicsCapability::Sixel) {
     // Minimal Sixel monochrome/grayscale preview header + raster band
     std::string out = "\x1bPq#0;2;0;0;0#1;2;100;100;100#1";
@@ -68,9 +86,12 @@ std::string InlineMediaFallbackRenderer::render_frame(
     return out;
   }
 
+  // Compute aspect-preserving target character grid dimensions for cell-based tiers.
   const uint32_t cols = std::max<uint32_t>(1U, std::min(frame.width, max_cols));
   const uint32_t rows = std::max<uint32_t>(1U, (frame.height * cols) / std::max<uint32_t>(1U, frame.width));
 
+  // Tier 4: 24-bit TrueColor ANSI upper half-block (U+2580), packing two vertical
+  // pixels per character cell (foreground = top pixel, background = bottom pixel).
   if (capability == TerminalGraphicsCapability::HalfBlockTrueColor) {
     std::string out;
     const uint8_t* px = frame.rgba_pixels.data();
@@ -91,7 +112,7 @@ std::string InlineMediaFallbackRenderer::render_frame(
     return out;
   }
 
-  // AsciiArt fallback
+  // Tier 5: Monochrome ASCII art fallback mapped across a 10-step luminance ramp.
   static constexpr char kRamp[] = " .:-=+*#%@";
   std::string out;
   const uint8_t* px = frame.rgba_pixels.data();

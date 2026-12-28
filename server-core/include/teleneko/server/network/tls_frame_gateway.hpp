@@ -1,3 +1,12 @@
+/**
+ * @file tls_frame_gateway.hpp
+ * @brief Standalone Asio C++20 coroutine TLS 1.3 binary frame gateway.
+ *
+ * Accepts TLS 1.3 client connections, enforces mandatory initial authentication
+ * (registered user login or Track A guest lease), registers live Track B device
+ * push callbacks serialized via per-connection strands, and delegates decoded
+ * frames to `TrackIsolationRouter`.
+ */
 #pragma once
 
 #include <asio.hpp>
@@ -13,26 +22,54 @@
 
 namespace teleneko::server::network {
 
+/**
+ * @brief Network and TLS certificate configuration for `TlsFrameGateway`.
+ */
 struct TlsGatewayConfig {
-  std::string bind_address = "127.0.0.1";
-  uint16_t port = 0;  // 0 => OS-assigned ephemeral port (ideal for tests)
-  std::string cert_chain_pem_path;
-  std::string private_key_pem_path;
+  std::string bind_address = "127.0.0.1";  ///< Local IP address to bind the TLS listener.
+  uint16_t port = 0;                       ///< Listening TCP port; `0` requests an OS-assigned ephemeral port (ideal for tests).
+  std::string cert_chain_pem_path;         ///< Filesystem path to the PEM-encoded server certificate chain.
+  std::string private_key_pem_path;        ///< Filesystem path to the PEM-encoded server private key.
 };
 
-// Configures an OpenSSL 3.x TLS 1.3-only server SSL context (disables TLS <= 1.2).
-// Throws std::runtime_error if certificate/key loading or TLS 1.3 enforcement fails.
+/**
+ * @brief Configures an OpenSSL 3.x TLS 1.3-only server SSL context.
+ *
+ * Explicitly sets `SSL_CTX_set_min_proto_version(TLS1_3_VERSION)` and disables
+ * TLS 1.2 and older protocol versions.
+ *
+ * @param cfg  Gateway configuration supplying certificate chain and private key paths.
+ * @return Configured `asio::ssl::context` ready for server handshakes.
+ * @throws std::runtime_error If certificate/key loading or TLS 1.3 enforcement fails.
+ */
 asio::ssl::context create_tls13_server_context(const TlsGatewayConfig& cfg);
 
-// Standalone Asio C++20 coroutine TLS 1.3 binary frame gateway.
-// Handles:
-//   - Mandatory TLS 1.3 handshake
-//   - Initial ControlLoginRequest / ControlGuestLeaseRequest authentication
-//   - Live Track B device registration & strand-serialized async push delivery
-//   - Full Track A / Track B frame routing via TrackIsolationRouter
-//   - Graceful stop() with TrackBShutdownWipe broadcast
+/**
+ * @brief Standalone Asio C++20 coroutine TLS 1.3 binary frame gateway.
+ *
+ * Responsibilities:
+ * - Mandatory TLS 1.3 handshake via `create_tls13_server_context()`.
+ * - Initial `ControlLoginRequest` or `ControlGuestLeaseRequest` authentication
+ *   before any Track A or Track B traffic is permitted.
+ * - Live Track B device registration with per-connection `asio::strand` serialization
+ *   for async push delivery (preventing concurrent `async_write` interleaving).
+ * - Dual-track frame dispatch via `TrackIsolationRouter`.
+ * - Graceful `stop()` that triggers `RamOnlyFrameForwarder::shutdown_and_wipe()` to
+ *   broadcast `TrackBShutdownWipe` and zeroize RAM-only Track B state.
+ */
 class TlsFrameGateway {
  public:
+  /**
+   * @brief Constructs the TLS gateway, initializes the TLS 1.3 context, and binds the acceptor.
+   *
+   * @param io_ctx    Asio execution context driving accept and session coroutines.
+   * @param cfg       Bind endpoint and TLS certificate/key paths.
+   * @param store     Track A persistent storage repository (must outlive gateway).
+   * @param auth_svc  Authentication service for login and guest lease requests.
+   * @param track_a   Track A chat service.
+   * @param track_b   RAM-only Track B frame forwarder.
+   * @param router    Dual-track isolation router.
+   */
   TlsFrameGateway(asio::io_context& io_ctx,
                   const TlsGatewayConfig& cfg,
                   storage::ITrackAStore& store,
@@ -41,22 +78,38 @@ class TlsFrameGateway {
                   track_b::RamOnlyFrameForwarder& track_b,
                   TrackIsolationRouter& router);
 
+  /**
+   * @brief Starts the asynchronous TLS accept loop (idempotent if already running).
+   */
   void start();
+
+  /**
+   * @brief Stops accepting new connections and triggers Track B shutdown-wipe broadcast.
+   */
   void stop();
+
+  /**
+   * @brief Returns the actual local TCP port bound by the TLS acceptor.
+   *
+   * @return Bound TCP port number in host byte order.
+   */
   uint16_t bound_port() const;
 
  private:
+  /**
+   * @brief Coroutine loop accepting TCP connections and spawning per-session TLS coroutines.
+   */
   asio::awaitable<void> accept_loop();
 
-  asio::io_context& io_ctx_;
-  asio::ssl::context ssl_ctx_;
-  asio::ip::tcp::acceptor acceptor_;
-  storage::ITrackAStore& store_;
-  auth::AuthenticationService& auth_svc_;
-  track_a::TrackAChatService& track_a_;
-  track_b::RamOnlyFrameForwarder& track_b_;
-  TrackIsolationRouter& router_;
-  bool running_ = false;
+  asio::io_context& io_ctx_;               ///< Execution context for async I/O.
+  asio::ssl::context ssl_ctx_;             ///< OpenSSL TLS 1.3-only server context.
+  asio::ip::tcp::acceptor acceptor_;       ///< Listening TCP acceptor.
+  storage::ITrackAStore& store_;           ///< Track A repository (used for policy/device lookups).
+  auth::AuthenticationService& auth_svc_;  ///< User/guest authentication service.
+  track_a::TrackAChatService& track_a_;    ///< Track A chat service.
+  track_b::RamOnlyFrameForwarder& track_b_;///< RAM-only Track B forwarder.
+  TrackIsolationRouter& router_;           ///< Central dual-track isolation gate.
+  bool running_ = false;                   ///< True while `accept_loop()` is active.
 };
 
 }  // namespace teleneko::server::network

@@ -1,3 +1,14 @@
+/**
+ * @file mysql_track_a_store.cpp
+ * @brief Thread-safe MySQL 8.0+ / MariaDB Connector/C implementation of `ITrackAStore`.
+ *
+ * Uses `std::mutex` serialization, `mysql_real_escape_string` + hex-literal BLOB
+ * encoding (`X'...'`), and InnoDB transactions (`START TRANSACTION` / `FOR UPDATE` /
+ * `COMMIT` / `ROLLBACK`) to enforce atomic sequence allocation, recall-to-retained
+ * isolation, retention pruning, and reference-counted CAS media garbage collection.
+ *
+ * @security Track B (`s_<uuidv7>`) is structurally absent from every table and query.
+ */
 #include "teleneko/server/storage/mysql/mysql_track_a_store.hpp"
 
 #include <algorithm>
@@ -11,6 +22,7 @@ using shared::identity::ChatRole;
 using shared::identity::role_to_string;
 using shared::protocol::ProtocolErrorCode;
 
+// RAII wrapper guaranteeing mysql_free_result() on all return paths.
 struct MysqlResGuard {
   MYSQL_RES* res = nullptr;
   ~MysqlResGuard() {
@@ -18,6 +30,7 @@ struct MysqlResGuard {
   }
 };
 
+// Extracts a binary-safe UTF-8 string from a MySQL result column using its byte length.
 std::string field_str(MYSQL_ROW row, unsigned long* lens, int idx) {
   if (row[idx] == nullptr) return {};
   return std::string(row[idx], lens[idx]);
@@ -57,6 +70,8 @@ ChatRole parse_role(std::string_view s) {
 }  // namespace
 
 MysqlTrackAStore::MysqlTrackAStore(const MysqlConnectionConfig& cfg) {
+  // Initialize Connector/C handle with utf8mb4, optional mandatory TLS, and
+  // CLIENT_MULTI_STATEMENTS for applying DDL migration scripts cleanly.
   conn_ = mysql_init(nullptr);
   if (conn_ == nullptr) {
     connect_error_ = "mysql_init failed";
@@ -550,6 +565,8 @@ StorageStatus MysqlTrackAStore::set_chat_announcement(std::string_view chat_id,
 }
 
 StorageResult<uint64_t> MysqlTrackAStore::append_message(const TrackAMessageRecord& msg) {
+  // InnoDB transaction with SELECT ... FOR UPDATE locks the chat's max chat_seq row
+  // so concurrent senders cannot allocate duplicate per-chat sequence numbers.
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
     return StorageResult<uint64_t>::failure(st.code, st.message);
@@ -599,6 +616,8 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
   std::lock_guard<std::mutex> lock(mutex_);
   if (conn_ == nullptr) return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, "not connected");
 
+  // Enforce retention horizon: if caller's cursor points to a message older than
+  // effective_cutoff_ms, reject immediately with RetentionExpiredGone (410 Gone).
   if (after_chat_seq > 0) {
     const std::string chk = "SELECT created_at_ms FROM messages WHERE chat_id=" +
                             quote_str_unlocked(chat_id) + " AND chat_seq=" +
@@ -677,6 +696,11 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
 }
 
 StorageStatus MysqlTrackAStore::recall_message_atomic(const RecallEventRecord& r) {
+  // Four-step atomic InnoDB recall transaction:
+  //   1. Insert signed tombstone into recall_events.
+  //   2. Copy original ciphertext & wrapped DEKs into isolated messages_retained vault.
+  //   3. Null out live ciphertext/DEKs and mark is_recalled=1 in messages.
+  //   4. Mark ACTIVE chat_media_refs as RECALLED_RETAINED to block regular downloads while preserving audit blobs.
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) return st;
 
@@ -740,6 +764,8 @@ StorageStatus MysqlTrackAStore::set_pinned_flag(std::string_view chat_id,
 
 StorageResult<uint64_t> MysqlTrackAStore::prune_expired_messages(std::string_view chat_id,
                                                                  int64_t effective_cutoff_ms) {
+  // Atomically mark expired ACTIVE media refs as PURGEABLE (preserving RECALLED_RETAINED
+  // for offline audit) and delete expired non-recalled messages.
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
     return StorageResult<uint64_t>::failure(st.code, st.message);
@@ -853,6 +879,9 @@ StorageResult<MediaBlobRecord> MysqlTrackAStore::resolve_authorized_media_downlo
 
 StorageResult<std::vector<MediaBlobRecord>> MysqlTrackAStore::collect_and_delete_unreferenced_blobs(
     uint32_t batch_limit) {
+  // CAS GC InnoDB transaction: collect media_blobs with zero ACTIVE and zero
+  // RECALLED_RETAINED references, delete their PURGEABLE refs and blob rows, and
+  // return the reclaimed records so CasMediaStorage can unlink disk files safely.
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
     return StorageResult<std::vector<MediaBlobRecord>>::failure(st.code, st.message);

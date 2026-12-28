@@ -1,3 +1,9 @@
+/**
+ * @file terminal_capability_probe.cpp
+ * @brief Implementation of terminal environment snapshotting and capability
+ *        tier selection.
+ */
+
 #include "terminal_capability_probe.hpp"
 
 #include <cstdlib>
@@ -6,6 +12,7 @@ namespace teleneko::tui {
 
 namespace {
 
+/** @brief Null-safe wrapper around `std::getenv()` returning an empty string if unset. */
 std::string get_env_str(const char* name) {
   const char* v = std::getenv(name);
   return v != nullptr ? std::string(v) : std::string{};
@@ -21,26 +28,32 @@ TerminalEnvironmentSnapshot read_terminal_environment() {
   snap.kitty_window_id = get_env_str("KITTY_WINDOW_ID");
   snap.wt_session = get_env_str("WT_SESSION");
   snap.sixel_support = get_env_str("TELENEKO_SIXEL");
+  // Per no-color.org convention, mere presence of NO_COLOR disables ANSI/color output.
   snap.no_color = (std::getenv("NO_COLOR") != nullptr);
   return snap;
 }
 
 TerminalGraphicsCapability probe_graphics_capability(
     const TerminalEnvironmentSnapshot& env) noexcept {
+  // Respect NO_COLOR unconditionally by downgrading to monochrome ASCII art.
   if (env.no_color) {
     return TerminalGraphicsCapability::AsciiArt;
   }
+  // Prefer native Kitty Graphics protocol when running under Kitty or Ghostty.
   if (!env.kitty_window_id.empty() || env.term.find("kitty") != std::string::npos ||
       env.term_program == "ghostty") {
     return TerminalGraphicsCapability::KittyGraphics;
   }
+  // Fall back to OSC 1337 inline images for iTerm2 and WezTerm.
   if (env.term_program == "iTerm.app" || env.term_program == "WezTerm") {
     return TerminalGraphicsCapability::ITerm2Inline;
   }
+  // Detect Sixel via explicit opt-in env var or known Sixel-capable terminals.
   if (env.sixel_support == "1" || env.term.find("sixel") != std::string::npos ||
       env.term == "foot" || env.term == "mlterm") {
     return TerminalGraphicsCapability::Sixel;
   }
+  // Use 24-bit half-block rendering on TrueColor, Windows Terminal, or 256-color terms.
   if (env.colorterm == "truecolor" || env.colorterm == "24bit" || !env.wt_session.empty() ||
       env.term.find("256color") != std::string::npos) {
     return TerminalGraphicsCapability::HalfBlockTrueColor;

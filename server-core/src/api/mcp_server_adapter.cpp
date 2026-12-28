@@ -1,3 +1,11 @@
+/**
+ * @file mcp_server_adapter.cpp
+ * @brief Implementation of the Track A-only MCP JSON-RPC 2.0 adapter.
+ *
+ * Implements `initialize`, `tools/list`, and `tools/call` while enforcing
+ * indistinguishable non-existence for Track B (`s_<uuidv7>`) identifiers and
+ * recording mandatory `actor_kind = "mcp"` audit entries on every successful tool call.
+ */
 #include "teleneko/server/api/mcp_server_adapter.hpp"
 
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
@@ -17,6 +25,7 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
   const auto id = request.contains("id") ? request["id"] : nlohmann::json(nullptr);
   const std::string method = request.value("method", "");
 
+  // MCP handshake advertising server identity and tool capabilities.
   if (method == "initialize") {
     return {
         {"jsonrpc", "2.0"},
@@ -30,6 +39,7 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
     };
   }
 
+  // Expose only Track A read-only metadata tools; Track B is never advertised.
   if (method == "tools/list") {
     return {
         {"jsonrpc", "2.0"},
@@ -52,6 +62,7 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
     const std::string chat_id = args.value("chat_id", "");
 
     // Hard-filter: s_<uuidv7> has ZERO metadata visibility (indistinguishable from non-existent).
+    // Note: no audit log or DB lookup is performed on Track B IDs so s_* never reaches disk.
     if (chat_id.rfind("s_", 0) == 0 ||
         !PrefixedUuidV7::parse_expecting(chat_id, EntityPrefix::ChatA).has_value()) {
       return {
@@ -70,6 +81,7 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
             {"error", {{"code", -32004}, {"message", "chat not found"}}},
         };
       }
+      // Unconditionally append an audit_logs entry attributed to actor_kind = "mcp".
       (void)track_a_.record_audit_event(
           mcp_actor_id, "mcp", "MCP_TRACK_A_GET_CHAT_INFO",
           chat_id, std::nullopt, "{}", now_ms);
@@ -93,6 +105,7 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
             {"error", {{"code", -32004}, {"message", "checkpoint not found"}}},
         };
       }
+      // Unconditionally append an audit_logs entry attributed to actor_kind = "mcp".
       (void)track_a_.record_audit_event(
           mcp_actor_id, "mcp", "MCP_TRACK_A_LATEST_CHECKPOINT",
           chat_id, (*ckpt.value)->checkpoint_id, "{}", now_ms);

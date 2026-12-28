@@ -1,3 +1,11 @@
+/**
+ * @file ram_only_frame_forwarder.cpp
+ * @brief Implementation of the RAM-only 1:1 device-bound Track B (`s_<uuidv7>`) frame forwarder.
+ *
+ * Enforces strict online-only delivery (zero offline storage, zero disk I/O),
+ * bounded per-endpoint RAM queues with immediate backpressure rejection, guest
+ * exclusion, and `wipe_memory()` zeroization on every drop, disconnect, or shutdown.
+ */
 #include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
 
 #include "teleneko/shared/crypto/secure_byte_buffer.hpp"
@@ -13,6 +21,7 @@ using shared::protocol::ProtocolErrorCode;
 
 namespace {
 
+// Validates that an endpoint pairs a registered user (u_*) with a valid device (d_*).
 bool is_valid_registered_device(const DeviceEndpointKey& ep) noexcept {
   return PrefixedUuidV7::parse_expecting(ep.user_id, EntityPrefix::User).has_value() &&
          PrefixedUuidV7::parse_expecting(ep.device_id, EntityPrefix::Device).has_value();
@@ -161,6 +170,7 @@ ProtocolErrorCode RamOnlyFrameForwarder::forward_frame(std::string_view session_
     }
   }
 
+  // Invoke peer delivery callback outside mutex_ to avoid lock inversion with Asio strands.
   if (cb_copy) {
     cb_copy(msg_type, std::move(payload));
   }
@@ -192,6 +202,7 @@ void RamOnlyFrameForwarder::broadcast_shutdown_wipe(int64_t server_time_ms,
   msg.SerializeToString(&wire);
   std::vector<uint8_t> bytes(wire.begin(), wire.end());
 
+  // Snapshot callbacks and wipe all RAM state under mutex_, then broadcast outside the lock.
   std::vector<FrameDeliveryCallback> callbacks;
   {
     std::lock_guard<std::mutex> lock(mutex_);

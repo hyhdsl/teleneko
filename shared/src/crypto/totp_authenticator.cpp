@@ -1,3 +1,8 @@
+/**
+ * @file totp_authenticator.cpp
+ * @brief Implementation of RFC 6238/4226 TOTP generation/verification and Argon2id hashing.
+ */
+
 #include "teleneko/shared/crypto/totp_authenticator.hpp"
 
 #include <openssl/evp.h>
@@ -12,6 +17,9 @@ namespace teleneko::shared::crypto {
 
 namespace {
 
+/**
+ * @brief Thread-safe one-time initialization of libsodium.
+ */
 void ensure_sodium() {
   static const bool kReady = []() {
     if (sodium_init() < 0) {
@@ -22,11 +30,15 @@ void ensure_sodium() {
   (void)kReady;
 }
 
+/**
+ * @brief Computes a 6-digit RFC 4226 HOTP code using HMAC-SHA1 and dynamic truncation.
+ */
 std::optional<std::string> hotp_sha1_6digit(std::span<const uint8_t> secret, uint64_t counter) {
   if (secret.empty()) {
     return std::nullopt;
   }
 
+  // Encode the 64-bit moving factor counter in big-endian byte order per RFC 4226 Section 5.1.
   std::array<uint8_t, 8> counter_be{};
   for (int i = 7; i >= 0; --i) {
     counter_be[static_cast<size_t>(i)] = static_cast<uint8_t>(counter & 0xFFU);
@@ -46,6 +58,8 @@ std::optional<std::string> hotp_sha1_6digit(std::span<const uint8_t> secret, uin
     return std::nullopt;
   }
 
+  // RFC 4226 Section 5.3 dynamic truncation: low nibble of byte 19 selects a 4-byte window,
+  // masked to 31 bits to avoid signedness ambiguity before reducing modulo 10^6.
   const size_t offset = static_cast<size_t>(digest[19] & 0x0FU);
   const uint32_t binary = ((static_cast<uint32_t>(digest[offset]) & 0x7FU) << 24U) |
                           ((static_cast<uint32_t>(digest[offset + 1]) & 0xFFU) << 16U) |
@@ -55,6 +69,7 @@ std::optional<std::string> hotp_sha1_6digit(std::span<const uint8_t> secret, uin
   const uint32_t otp = binary % 1000000U;
   char buf[7];
   std::snprintf(buf, sizeof(buf), "%06u", otp);
+  // Zeroize the intermediate HMAC digest before returning.
   wipe_memory(digest.data(), digest.size());
   return std::string(buf, 6);
 }

@@ -1,3 +1,11 @@
+/**
+ * @file review_http_api.hpp
+ * @brief Controlled Track A audit review HTTP API handlers.
+ *
+ * Provides read-only access to Track A retained ciphertext records and latest
+ * audit checkpoints while enforcing hard Track B (`s_<uuidv7>`) rejection and
+ * mandatory audit-trail logging.
+ */
 #pragma once
 
 #include <cstdint>
@@ -10,33 +18,70 @@
 
 namespace teleneko::server::api {
 
+/**
+ * @brief Structured HTTP response returned by control-plane API handlers.
+ */
 struct HttpApiResponse {
-  int status_code = 200;
-  nlohmann::json body;
+  int status_code = 200;  ///< HTTP status code (e.g., 200, 400, 403, 404, 500).
+  nlohmann::json body;    ///< JSON response body serialized back to the HTTP client.
 };
 
-// Controlled Track A Audit Review API.
-// Hard router-level invariant: ANY query referencing s_<uuidv7> returns HTTP 403 Forbidden
-// immediately without touching storage. Every legitimate Track A review access appends
-// an immutable entry to audit_logs.
+/**
+ * @brief Controlled Track A Audit Review API.
+ *
+ * Security & Isolation Invariants:
+ * - Hard router-level invariant: ANY query referencing a Track B session (`s_<uuidv7>`)
+ *   immediately returns HTTP 403 Forbidden without touching storage.
+ * - Every legitimate Track A (`c_<uuidv7>`) review access unconditionally appends an
+ *   immutable entry to `audit_logs` before returning ciphertext/checkpoint metadata.
+ * - Runtime servers never hold `TAK_priv`; retained messages are returned encrypted for
+ *   offline decryption by authorized auditors.
+ */
 class ReviewHttpApi {
  public:
+  /**
+   * @brief Constructs the review API bound to Track A storage and chat services.
+   *
+   * @param store    Track A persistent storage repository (must outlive this object).
+   * @param track_a  Track A chat service (must outlive this object).
+   */
   ReviewHttpApi(storage::ITrackAStore& store, track_a::TrackAChatService& track_a);
 
-  // GET /v1/review/chats/<chat_id>/retained/<message_id>
+  /**
+   * @brief Handles `GET /v1/review/chats/<chat_id>/retained/<message_id>`.
+   *
+   * Rejects `s_*` IDs with HTTP 403. For valid Track A `c_*` chats, logs the
+   * review access in `audit_logs` and returns the encrypted retained message envelope.
+   *
+   * @param reviewer_user_id  Authenticated reviewer identity recorded in `audit_logs`.
+   * @param chat_id           Target chat identifier (must be Track A `c_<uuidv7>`).
+   * @param message_id        Target message identifier (`m_<uuidv7>`).
+   * @param now_ms            Current wall-clock timestamp in milliseconds since Unix epoch.
+   * @return HTTP 200 with encrypted envelope, 403 for Track B, 400/404 on invalid/missing data.
+   */
   HttpApiResponse handle_get_retained_message(std::string_view reviewer_user_id,
                                               std::string_view chat_id,
                                               std::string_view message_id,
                                               int64_t now_ms);
 
-  // GET /v1/review/chats/<chat_id>/checkpoints/latest
+  /**
+   * @brief Handles `GET /v1/review/chats/<chat_id>/checkpoints/latest`.
+   *
+   * Rejects `s_*` IDs with HTTP 403. For valid Track A `c_*` chats, logs the
+   * review access in `audit_logs` and returns the latest signed audit checkpoint.
+   *
+   * @param reviewer_user_id  Authenticated reviewer identity recorded in `audit_logs`.
+   * @param chat_id           Target chat identifier (must be Track A `c_<uuidv7>`).
+   * @param now_ms            Current wall-clock timestamp in milliseconds since Unix epoch.
+   * @return HTTP 200 with checkpoint metadata, 403 for Track B, 400/404 on invalid/missing data.
+   */
   HttpApiResponse handle_get_latest_checkpoint(std::string_view reviewer_user_id,
                                                std::string_view chat_id,
                                                int64_t now_ms);
 
  private:
-  storage::ITrackAStore& store_;
-  track_a::TrackAChatService& track_a_;
+  storage::ITrackAStore& store_;        ///< Track A repository for audit log writes and retained record lookups.
+  track_a::TrackAChatService& track_a_; ///< Track A chat service for checkpoint/message access.
 };
 
 }  // namespace teleneko::server::api

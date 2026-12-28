@@ -1,3 +1,17 @@
+/**
+ * @file binary_frame_header.hpp
+ * @brief Fixed 16-byte big-endian binary frame header for the Teleneko TLS 1.3 wire protocol.
+ *
+ * Wire layout (16 bytes, network byte order / big-endian):
+ * - Bytes `0..3`  : ASCII magic `'T','N','K','1'` (`kMagic`)
+ * - Byte  `4`     : Protocol version (`kCurrentVersion == 0x01`)
+ * - Byte  `5`     : FrameTrack discriminator (`0x00` Control, `0x01` TrackA, `0x02` TrackB)
+ * - Bytes `6..7`  : `uint16_t` FrameMsgType (must fall inside the declared track's namespace)
+ * - Bytes `8..9`  : `uint16_t` FrameFlags bitmask
+ * - Bytes `10..11`: `uint16_t` reserved (MUST be `0x0000`)
+ * - Bytes `12..15`: `uint32_t` payload byte length (bounded per track/type before allocation)
+ */
+
 #pragma once
 
 #include <array>
@@ -10,23 +24,50 @@
 
 namespace teleneko::shared::protocol {
 
-// Fixed 16-byte network-byte-order (big-endian) frame header over TLS 1.3.
+/**
+ * @brief Fixed 16-byte network-byte-order (big-endian) frame header transported over TLS 1.3.
+ *
+ * Enforces structural framing, cross-track isolation (`is_msg_type_valid_for_track()`),
+ * zeroed reserved bytes, and per-track payload size caps before the receiver allocates any
+ * payload buffer.
+ */
 struct BinaryFrameHeader {
+  /// 4-byte ASCII protocol magic (`"TNK1"`).
   static constexpr std::array<uint8_t, 4> kMagic = {'T', 'N', 'K', '1'};
+  /// Current wire protocol version byte.
   static constexpr uint8_t kCurrentVersion = 0x01;
+  /// Exact serialized size of a binary frame header in bytes.
   static constexpr size_t kEncodedSize = 16;
 
-  uint8_t version = kCurrentVersion;
-  FrameTrack track = FrameTrack::Control;
-  FrameMsgType msg_type = FrameMsgType::ControlHeartbeat;
-  uint16_t flags = 0;
-  uint16_t reserved = 0;
-  uint32_t payload_len = 0;
+  uint8_t version = kCurrentVersion;                    ///< Wire protocol version (`0x01`).
+  FrameTrack track = FrameTrack::Control;               ///< Logical transport track discriminator.
+  FrameMsgType msg_type = FrameMsgType::ControlHeartbeat; ///< Message opcode within @ref track.
+  uint16_t flags = 0;                                   ///< Bitwise OR of FrameFlags values.
+  uint16_t reserved = 0;                                ///< Reserved header field (must be `0`).
+  uint32_t payload_len = 0;                             ///< Byte length of the following payload.
 
-  // Serializes header into 16 big-endian bytes.
+  /**
+   * @brief Serializes this header into 16 big-endian wire bytes.
+   * @return Fixed 16-byte array ready to transmit before the frame payload.
+   */
   std::array<uint8_t, kEncodedSize> encode() const noexcept;
 
-  // Decodes and validates header bytes. Returns ProtocolErrorCode::Ok on success.
+  /**
+   * @brief Decodes and strictly validates 16 wire bytes into @p out_header.
+   *
+   * Validation order:
+   * 1. Magic bytes (`BadFrameHeader`).
+   * 2. Protocol version (`UnsupportedVersion`).
+   * 3. Track discriminator and cross-track msg_type membership (`TrackViolation`).
+   * 4. Zeroed reserved field (`BadFrameHeader`).
+   * 5. Per-track/per-type maximum payload cap (`PayloadTooLarge`).
+   *
+   * On any error, @p out_header is left unmodified.
+   *
+   * @param bytes Exact 16-byte header slice read from the transport stream.
+   * @param out_header Destination struct populated only when `ProtocolErrorCode::Ok` is returned.
+   * @return `ProtocolErrorCode::Ok` on success, or the corresponding protocol error code.
+   */
   static ProtocolErrorCode decode(std::span<const uint8_t, kEncodedSize> bytes,
                                   BinaryFrameHeader& out_header) noexcept;
 };

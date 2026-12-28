@@ -1,3 +1,9 @@
+/**
+ * @file track_b_double_ratchet.cpp
+ * @brief Implementation of Track B 1:1 Double Ratchet key evolution, AEAD
+ *        packet encryption/decryption, and volatile burn-after-read storage.
+ */
+
 #include "teleneko/client/crypto/track_b_double_ratchet.hpp"
 
 #include <algorithm>
@@ -18,6 +24,10 @@ using shared::identity::PrefixedUuidV7;
 
 namespace {
 
+/**
+ * @brief Verifies that all Track B session and endpoint identifiers carry the
+ *        exact expected PrefixedUuidV7 entity prefixes (`s_`, `u_`, `d_`).
+ */
 bool validate_track_b_ids(std::string_view session_id,
                           std::string_view u1,
                           std::string_view d1,
@@ -30,6 +40,10 @@ bool validate_track_b_ids(std::string_view session_id,
          PrefixedUuidV7::parse_expecting(d2, EntityPrefix::Device).has_value();
 }
 
+/**
+ * @brief Root-KDF ratchet step: mixes an X25519 DH shared secret with the
+ *        current root key via HKDF-SHA256 to yield `(new_root_key, new_chain_key)`.
+ */
 std::optional<std::pair<SecureByteBuffer, SecureByteBuffer>> kdf_root_step(
     std::span<const uint8_t> root_key,
     std::span<const uint8_t> dh_secret) {
@@ -44,6 +58,10 @@ std::optional<std::pair<SecureByteBuffer, SecureByteBuffer>> kdf_root_step(
   return std::make_pair(std::move(new_rk), std::move(new_ck));
 }
 
+/**
+ * @brief Symmetric chain-KDF step: derives a one-time 32-byte message key and
+ *        the successor 32-byte chain key using domain-separated HKDF labels.
+ */
 std::optional<std::pair<SecureByteBuffer, SecureByteBuffer>> kdf_chain_step(
     std::span<const uint8_t> chain_key) {
   static constexpr std::array<uint8_t, 4> kSalt = {'t','n','k','b'};
@@ -83,6 +101,8 @@ std::optional<TrackBDoubleRatchetSession> TrackBDoubleRatchetSession::create_ini
   s.peer_dh_pub_ = peer_initial_dh_pub;
   s.has_peer_dh_ = true;
 
+  // Initiator immediately performs its first DH step against the responder's
+  // initial public key so it can start encrypting right away.
   auto dh = x25519_shared_secret(s.own_dh_.secret_key, s.peer_dh_pub_);
   if (!dh.has_value()) return std::nullopt;
   auto step = kdf_root_step(s.root_key_.span(), dh->span());
@@ -135,6 +155,8 @@ bool TrackBDoubleRatchetSession::perform_dh_ratchet_step(
   has_peer_dh_ = true;
   recv_msg_num_ = 0;
 
+  // Step 1: Derive the new receiving chain key using our current DH private key
+  // and the peer's newly advertised DH public key.
   auto dh_recv = x25519_shared_secret(own_dh_.secret_key, peer_dh_pub_);
   if (!dh_recv.has_value()) return false;
   auto recv_step = kdf_root_step(root_key_.span(), dh_recv->span());
@@ -142,7 +164,8 @@ bool TrackBDoubleRatchetSession::perform_dh_ratchet_step(
   root_key_ = std::move(recv_step->first);
   recv_chain_key_ = std::move(recv_step->second);
 
-  // Rotate own ephemeral DH keypair for next outgoing chain.
+  // Step 2: Wipe and rotate our own ephemeral DH keypair to obtain post-compromise
+  // security (PCS) for the next outgoing sending chain.
   own_dh_.secret_key.wipe();
   own_dh_ = X25519KeyPair::generate();
   send_msg_num_ = 0;
@@ -162,11 +185,13 @@ std::optional<TrackBRatchetPacket> TrackBDoubleRatchetSession::encrypt_message(
     return std::nullopt;
   }
 
+  // Advance the symmetric sending chain to derive a single-use message key.
   auto step = kdf_chain_step(send_chain_key_.span());
   if (!step.has_value()) return std::nullopt;
   SecureByteBuffer msg_key = std::move(step->first);
   send_chain_key_ = std::move(step->second);
 
+  // Encrypt with a fresh random 192-bit nonce and canonical session/device AAD.
   const uint32_t num = send_msg_num_++;
   const auto nonce = XChaCha20Poly1305Cipher::generate_nonce();
   const auto aad = build_aad(num);
@@ -186,16 +211,19 @@ std::optional<TrackBRatchetPacket> TrackBDoubleRatchetSession::encrypt_message(
 std::optional<uint64_t> TrackBDoubleRatchetSession::decrypt_into_volatile_buffer(
     const TrackBRatchetPacket& packet,
     int64_t now_ms) {
+  // Reject packets after emergency wipe or from mismatched sessions.
   if (wiped_ || packet.session_id != session_id_) {
     return std::nullopt;
   }
 
+  // Perform a DH ratchet step whenever the peer advertises a new ephemeral key.
   if (!has_peer_dh_ || packet.dh_pub != peer_dh_pub_) {
     if (!perform_dh_ratchet_step(packet.dh_pub)) {
       return std::nullopt;
     }
   }
 
+  // Reject replayed/out-of-order message numbers that have already been consumed.
   if (recv_chain_key_.size() != 32 || packet.msg_num < recv_msg_num_) {
     return std::nullopt;
   }
@@ -214,12 +242,14 @@ std::optional<uint64_t> TrackBDoubleRatchetSession::decrypt_into_volatile_buffer
     ++recv_msg_num_;
   }
 
+  // Verify AEAD tag against session/endpoint/sequence AAD before storing in RAM.
   const auto aad = build_aad(packet.msg_num);
   auto pt = XChaCha20Poly1305Cipher::decrypt(msg_key.span(), packet.nonce, packet.ciphertext, aad);
   if (!pt.has_value()) {
     return std::nullopt;
   }
 
+  // Place decrypted plaintext in the volatile RAM-only burn buffer with TTL.
   const uint64_t vid = next_volatile_id_++;
   EphemeralBurnMessage msg;
   msg.volatile_id = vid;
@@ -231,9 +261,11 @@ std::optional<uint64_t> TrackBDoubleRatchetSession::decrypt_into_volatile_buffer
 
 std::optional<SecureByteBuffer> TrackBDoubleRatchetSession::read_and_burn(uint64_t volatile_id,
                                                                           int64_t now_ms) {
+  // Always purge expired entries before attempting lookup.
   sweep_expired_messages(now_ms);
   for (auto it = volatile_messages_.begin(); it != volatile_messages_.end(); ++it) {
     if (it->volatile_id == volatile_id && !it->burned) {
+      // Transfer ownership of the SecureByteBuffer to the caller and erase the slot.
       SecureByteBuffer out = std::move(it->plaintext);
       it->burned = true;
       volatile_messages_.erase(it);
@@ -258,6 +290,7 @@ size_t TrackBDoubleRatchetSession::sweep_expired_messages(int64_t now_ms) noexce
 }
 
 void TrackBDoubleRatchetSession::emergency_shutdown_wipe() noexcept {
+  // Latch wiped_ first and zeroize every key buffer, peer public key, and volatile message.
   wiped_ = true;
   root_key_.wipe();
   send_chain_key_.wipe();

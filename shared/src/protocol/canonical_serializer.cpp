@@ -1,3 +1,8 @@
+/**
+ * @file canonical_serializer.cpp
+ * @brief Implementation of CanonicalSerializer big-endian transcript encoding.
+ */
+
 #include "teleneko/shared/protocol/canonical_serializer.hpp"
 
 #include <algorithm>
@@ -7,8 +12,10 @@
 namespace teleneko::shared::protocol {
 
 CanonicalSerializer::CanonicalSerializer(std::string_view domain_tag) {
+  // Pre-allocate space for the domain tag, NUL terminator, and typical payload fields.
   buffer_.reserve(domain_tag.size() + 128);
   buffer_.insert(buffer_.end(), domain_tag.begin(), domain_tag.end());
+  // Trailing 0x00 ensures domain tag boundaries cannot collide with subsequent fields.
   buffer_.push_back(0x00);
 }
 

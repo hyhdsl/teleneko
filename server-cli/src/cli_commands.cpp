@@ -1,3 +1,10 @@
+/**
+ * @file cli_commands.cpp
+ * @brief Implementation of lifecycle commands (`init`, `backup`, `prune`),
+ *        offline Track A audit decryption (`audit decrypt`), and the CLI11
+ *        command-tree router (`run_cli_argv`).
+ */
+
 #include "cli_commands.hpp"
 
 #include <CLI/CLI.hpp>
@@ -21,6 +28,10 @@ namespace teleneko::cli {
 
 namespace {
 
+/**
+ * @brief Merges legacy direct `db_path`/`media_root` struct fields into a
+ *        StoreConnectionConfig and backfills unset values from `TELENEKO_*` env vars.
+ */
 StoreConnectionConfig merge_conn(StoreConnectionConfig base,
                                  const std::filesystem::path& legacy_db,
                                  const std::filesystem::path& legacy_media) {
@@ -57,6 +68,7 @@ CliExitCode run_cmd_init(const InitOptions& opts,
     std::filesystem::create_directories(opts.offline_tak_priv_out.parent_path(), ec);
   }
 
+  // Load backend-specific initial Track A schema SQL and apply migrations.
   const std::filesystem::path mig_path =
       std::filesystem::path(TELENEKO_MIGRATIONS_DIR) /
       (conn.uses_mysql() ? "mysql/0001_initial_track_a_schema.sql"
@@ -160,6 +172,8 @@ CliExitCode run_cmd_backup(const BackupOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Execute a consistent hot backup using the SQLite Online Backup API so
+  // concurrent readers/writers (WAL mode) do not corrupt the snapshot.
   sqlite3_backup* backup = sqlite3_backup_init(dst, "main", src, "main");
   if (backup == nullptr) {
     err << style.err_tag() << "sqlite3_backup_init failed\n";
@@ -206,6 +220,7 @@ CliExitCode run_cmd_prune(const PruneOptions& opts,
   using shared::identity::EntityPrefix;
   using shared::identity::PrefixedUuidV7;
 
+  // Track B invariant: ephemeral sessions have zero DB persistence and cannot be pruned.
   if (opts.chat_id.rfind("s_", 0) == 0) {
     err << style.err_tag() << "Track B sessions (s_*) have no persistent storage to prune\n";
     return CliExitCode::PolicyOrTrackViolation;
@@ -273,6 +288,7 @@ CliExitCode run_cmd_audit_decrypt(const AuditDecryptOptions& opts,
   using shared::identity::EntityPrefix;
   using shared::identity::PrefixedUuidV7;
 
+  // Track B invariant: refuse any attempt to run offline audit decryption on s_* sessions.
   if (opts.chat_id.rfind("s_", 0) == 0 ||
       PrefixedUuidV7::parse_expecting(opts.chat_id, EntityPrefix::SecretB).has_value()) {
     err << style.err_tag() << "Track B sessions (s_*) are excluded from audit decryption\n";
@@ -305,6 +321,7 @@ CliExitCode run_cmd_audit_decrypt(const AuditDecryptOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Decrypt the retained Track A envelope offline and immediately wipe TAK_priv from RAM.
   auto plaintext = server::audit::decrypt_retained_message_offline(*retained.value, *tak_priv);
   tak_priv->wipe();
   if (!plaintext.has_value()) {
@@ -312,6 +329,7 @@ CliExitCode run_cmd_audit_decrypt(const AuditDecryptOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Record a tamper-evident audit_logs entry documenting this offline decryption.
   server::track_a::TrackAChatService audit_recorder(*store, shared::crypto::Ed25519KeyPair::generate());
   (void)audit_recorder.record_audit_event(
       opts.operator_id, "cli", "CLI_AUDIT_DECRYPT_RETAINED",
@@ -319,6 +337,7 @@ CliExitCode run_cmd_audit_decrypt(const AuditDecryptOptions& opts,
       "{\"recall_event_id\":\"" + retained.value->recall_event_id + "\"}",
       current_utc_ms());
 
+  // Copy plaintext for output emission and wipe the SecureByteBuffer immediately.
   const std::string pt_str(reinterpret_cast<const char*>(plaintext->data()), plaintext->size());
   plaintext->wipe();
   if (style.json_output) {
@@ -535,6 +554,7 @@ int run_cli_argv(int argc,
     return (rc == 0) ? 0 : static_cast<int>(CliExitCode::InvalidArguments);
   }
 
+  // Resolve connection defaults with precedence: CLI flags > env vars > TOML > defaults.
   std::string cfg_err;
   if (!global_conn.apply_config_and_env_defaults(&cfg_err)) {
     err << base_style.err_tag() << cfg_err << "\n";

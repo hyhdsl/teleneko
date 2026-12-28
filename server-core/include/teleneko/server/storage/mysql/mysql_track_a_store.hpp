@@ -1,3 +1,13 @@
+/**
+ * @file mysql_track_a_store.hpp
+ * @brief Thread-safe MySQL 8.0+ / MariaDB Connector/C implementation of `ITrackAStore`.
+ *
+ * Persists Track A (`c_<uuidv7>`) accounts, devices, chats, messages, recall
+ * tombstones, retained audit messages, CAS media references, Merkle checkpoints,
+ * and hash-chained audit logs using the InnoDB transactional engine.
+ *
+ * @security Track B (`s_<uuidv7>`) is structurally absent from this store.
+ */
 #pragma once
 
 #include <mysql.h>
@@ -10,26 +20,50 @@
 
 namespace teleneko::server::storage {
 
+/**
+ * @brief Connection parameters for `MysqlTrackAStore`.
+ */
 struct MysqlConnectionConfig {
-  std::string host = "127.0.0.1";
-  uint16_t port = 3306;
-  std::string user = "teleneko";
-  std::string password;
-  std::string database = "teleneko";
-  bool require_tls = false;
+  std::string host = "127.0.0.1";     ///< MySQL server hostname or IP address.
+  uint16_t port = 3306;               ///< MySQL TCP port.
+  std::string user = "teleneko";      ///< Database login username.
+  std::string password;               ///< Database login password.
+  std::string database = "teleneko";  ///< Target MySQL database/schema name.
+  bool require_tls = false;           ///< When true, enforces TLS for the MySQL client connection.
 };
 
-// Thread-safe MySQL 8.0+ / MariaDB Connector/C (LGPL-2.1) implementation of ITrackAStore.
-// Uses dedicated MySQL InnoDB dialect; Track B (s_<uuidv7>) is structurally absent.
+/**
+ * @brief Thread-safe MySQL 8.0+ / MariaDB Connector/C (LGPL-2.1) implementation of `ITrackAStore`.
+ *
+ * Serializes access to the underlying `MYSQL*` handle via an internal `std::mutex`
+ * and uses InnoDB transactions (`START TRANSACTION` / `COMMIT` / `ROLLBACK`) to
+ * guarantee atomicity for sequence allocation, recall-to-retained migration,
+ * audit-log hash chaining, and CAS garbage collection.
+ *
+ * @security Track B (`s_<uuidv7>`) is structurally absent from all tables and queries.
+ */
 class MysqlTrackAStore final : public ITrackAStore {
  public:
+  /**
+   * @brief Connects to the configured MySQL server and sets UTF-8mb4 session defaults.
+   *
+   * Check `is_connected()` and `last_connect_error()` after construction.
+   *
+   * @param cfg  MySQL host, credentials, database, and TLS settings.
+   */
   explicit MysqlTrackAStore(const MysqlConnectionConfig& cfg);
+
+  /**
+   * @brief Closes the underlying `MYSQL*` connection handle.
+   */
   ~MysqlTrackAStore() override;
 
   MysqlTrackAStore(const MysqlTrackAStore&) = delete;
   MysqlTrackAStore& operator=(const MysqlTrackAStore&) = delete;
 
+  /// @brief Returns true if the MySQL connection was established successfully.
   bool is_connected() const noexcept { return conn_ != nullptr; }
+  /// @brief Returns the last connection error string if `is_connected()` is false.
   const std::string& last_connect_error() const noexcept { return connect_error_; }
 
   StorageStatus apply_migrations(std::string_view migration_sql) override;
@@ -107,13 +141,16 @@ class MysqlTrackAStore final : public ITrackAStore {
   StorageResult<std::vector<AuditLogRecord>> list_audit_logs(uint32_t limit) override;
 
  private:
+  /// @brief Escapes and single-quotes a UTF-8 string using `mysql_real_escape_string` (caller must hold `mutex_`).
   std::string quote_str_unlocked(std::string_view s) const;
+  /// @brief Encodes raw binary bytes as a MySQL hex literal (`X'...'` or `X''`).
   static std::string quote_blob(const uint8_t* ptr, size_t len);
+  /// @brief Executes a single SQL statement while `mutex_` is held and returns a `StorageStatus`.
   StorageStatus exec_unlocked(const std::string& sql);
 
-  std::mutex mutex_;
-  MYSQL* conn_ = nullptr;
-  std::string connect_error_;
+  std::mutex mutex_;          ///< Serializes all queries and transactions on `conn_`.
+  MYSQL* conn_ = nullptr;     ///< Owned MariaDB/MySQL C client connection handle.
+  std::string connect_error_; ///< Diagnostic captured if `mysql_real_connect()` failed.
 };
 
 }  // namespace teleneko::server::storage

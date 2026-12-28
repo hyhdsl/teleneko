@@ -1,3 +1,8 @@
+/**
+ * @file toml_config_parser.cpp
+ * @brief Implementation of the zero-dependency TOML v1.0 subset parser.
+ */
+
 #include "teleneko/shared/config/toml_config_parser.hpp"
 
 #include <cctype>
@@ -9,6 +14,9 @@ namespace teleneko::shared::config {
 
 namespace {
 
+/**
+ * @brief Trims leading and trailing ASCII whitespace from a string view.
+ */
 std::string_view trim_sv(std::string_view sv) {
   while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
     sv.remove_prefix(1);
@@ -19,7 +27,12 @@ std::string_view trim_sv(std::string_view sv) {
   return sv;
 }
 
-// Strips trailing '#' comments outside of quoted string literals.
+/**
+ * @brief Strips trailing '#' comments outside of quoted string literals.
+ *
+ * Tracks quote state and backslash escapes inside double-quoted strings so that
+ * `#` characters embedded inside string values are preserved verbatim.
+ */
 std::string_view strip_comment(std::string_view line) {
   bool in_double = false;
   bool in_single = false;
@@ -51,10 +64,19 @@ std::string_view strip_comment(std::string_view line) {
   return line;
 }
 
+/**
+ * @brief Checks whether a character is allowed in bare TOML keys or section headers.
+ */
 bool is_valid_key_char(char c) {
   return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.';
 }
 
+/**
+ * @brief Parses either a single-quoted literal string or a double-quoted basic string.
+ *
+ * Single-quoted strings are copied verbatim without escape interpretation.
+ * Double-quoted strings decode the subset `\"`, `\\`, `\n`, `\r`, and `\t`.
+ */
 bool parse_quoted_string(std::string_view raw, std::string& out, std::string& err) {
   if (raw.size() < 2) {
     err = "unterminated string literal";
@@ -95,6 +117,11 @@ bool parse_quoted_string(std::string_view raw, std::string& out, std::string& er
   return true;
 }
 
+/**
+ * @brief Parses a base-10 signed 64-bit integer with optional interior '_' separators.
+ *
+ * Rejects leading/trailing underscores and trailing garbage after the numeric token.
+ */
 bool parse_int_value(std::string_view raw, int64_t& out) {
   if (raw.empty()) return false;
   std::string cleaned;
@@ -166,12 +193,14 @@ TomlParseResult TomlConfigParser::parse_string(std::string_view content) {
     size_t end = content.find('\n', start);
     if (end == std::string_view::npos) end = content.size();
     std::string_view line = content.substr(start, end - start);
+    // Normalize CRLF endings on Windows-edited configuration files.
     if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
     start = end + 1;
 
     line = trim_sv(strip_comment(line));
     if (line.empty()) continue;
 
+    // Parse `[section]` or `[section.subsection]` table headers.
     if (line.front() == '[') {
       if (line.back() != ']' || line.size() < 3) {
         res.error = "TOML line " + std::to_string(line_no) + ": malformed section header";
@@ -211,9 +240,11 @@ TomlParseResult TomlConfigParser::parse_string(std::string_view content) {
       }
     }
 
+    // Flatten nested sections into a single dotted key namespace.
     const std::string full_key =
         current_section.empty() ? std::string(key) : (current_section + "." + std::string(key));
 
+    // Dispatch value parsing by leading delimiter or literal keyword.
     if (raw_val.front() == '"' || raw_val.front() == '\'') {
       std::string parsed_str;
       std::string str_err;

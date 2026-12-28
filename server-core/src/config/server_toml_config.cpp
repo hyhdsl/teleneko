@@ -1,3 +1,7 @@
+/**
+ * @file server_toml_config.cpp
+ * @brief Implementation of TOML server configuration loading and `TELENEKO_*` env overrides.
+ */
 #include "teleneko/server/config/server_toml_config.hpp"
 
 #include <cstdlib>
@@ -8,6 +12,7 @@ namespace teleneko::server::config {
 
 namespace {
 
+// Returns the value of an environment variable, or an empty string if unset.
 std::string env_str(const char* name) {
   const char* v = std::getenv(name);
   return v != nullptr ? std::string(v) : std::string();
@@ -24,6 +29,7 @@ bool load_server_config_toml(const std::filesystem::path& path,
     return false;
   }
 
+  // [storage] section (SQLite default; MySQL activated when mysql_host is non-empty).
   if (auto v = parsed.get_string("storage.db_path")) out_cfg.sqlite_db_path = *v;
   if (auto v = parsed.get_string("storage.media_root")) out_cfg.media_root = *v;
   if (auto v = parsed.get_string("storage.mysql_host")) out_cfg.mysql_host = *v;
@@ -32,14 +38,17 @@ bool load_server_config_toml(const std::filesystem::path& path,
   if (auto v = parsed.get_string("storage.mysql_password")) out_cfg.mysql_password = *v;
   if (auto v = parsed.get_string("storage.mysql_db")) out_cfg.mysql_db = *v;
 
+  // [tls] section for the TLS 1.3 binary frame gateway.
   if (auto v = parsed.get_string("tls.bind")) out_cfg.tls_bind = *v;
   if (auto v = parsed.get_u16("tls.port")) out_cfg.tls_port = *v;
   if (auto v = parsed.get_string("tls.cert_pem")) out_cfg.tls_cert_pem = *v;
   if (auto v = parsed.get_string("tls.key_pem")) out_cfg.tls_key_pem = *v;
 
+  // [control_plane] section for the HTTP/1.1 review & MCP server.
   if (auto v = parsed.get_string("control_plane.bind")) out_cfg.control_bind = *v;
   if (auto v = parsed.get_u16("control_plane.port")) out_cfg.control_port = *v;
 
+  // [logging] section for structured JSONL / text logger.
   if (auto v = parsed.get_string("logging.format")) {
     out_cfg.logging.format = logging::StructuredJsonlLogger::parse_format(*v);
   }
@@ -50,6 +59,7 @@ bool load_server_config_toml(const std::filesystem::path& path,
   if (auto v = parsed.get_u32("logging.max_size_mb")) out_cfg.logging.max_size_mb = *v;
   if (auto v = parsed.get_u32("logging.max_files")) out_cfg.logging.max_files = *v;
 
+  // [hardening] section (production defaults to false).
   if (auto v = parsed.get_bool("hardening.allow_unhardened_dev")) {
     out_cfg.allow_unhardened_dev = *v;
   }
@@ -58,6 +68,7 @@ bool load_server_config_toml(const std::filesystem::path& path,
 }
 
 void apply_server_config_env(ServerRuntimeConfig& cfg) {
+  // Environment variables override TOML defaults; invalid numeric values are ignored safely.
   if (auto v = env_str("TELENEKO_DB"); !v.empty()) cfg.sqlite_db_path = v;
   if (auto v = env_str("TELENEKO_MEDIA_ROOT"); !v.empty()) cfg.media_root = v;
   if (auto v = env_str("TELENEKO_MYSQL_HOST"); !v.empty()) cfg.mysql_host = v;

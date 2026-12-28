@@ -1,3 +1,8 @@
+/**
+ * @file x25519_key_exchange.cpp
+ * @brief Implementation of X25519 key agreement (libsodium), HKDF-SHA256, and SHA-256 (OpenSSL 3.x).
+ */
+
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 
 #include <openssl/core_names.h>
@@ -14,6 +19,9 @@ namespace {
 
 constexpr char kHexDigits[] = "0123456789abcdef";
 
+/**
+ * @brief Thread-safe one-time initialization of libsodium.
+ */
 void ensure_sodium() {
   static const bool kReady = []() {
     if (sodium_init() < 0) {
@@ -24,9 +32,11 @@ void ensure_sodium() {
   (void)kReady;
 }
 
+/// @brief RAII deleter for OpenSSL `EVP_KDF` algorithm objects.
 struct EvpKdfDeleter {
   void operator()(EVP_KDF* p) const noexcept { EVP_KDF_free(p); }
 };
+/// @brief RAII deleter for OpenSSL `EVP_KDF_CTX` derivation contexts.
 struct EvpKdfCtxDeleter {
   void operator()(EVP_KDF_CTX* p) const noexcept { EVP_KDF_CTX_free(p); }
 };
@@ -64,6 +74,7 @@ std::optional<SecureByteBuffer> hkdf_sha256(
     std::span<const uint8_t> salt,
     std::span<const uint8_t> info,
     size_t output_len) {
+  // RFC 5869 Section 2.3 caps HKDF-Expand output at 255 * HashLen (255 * 32 = 8160 bytes).
   if (output_len == 0 || output_len > 255 * 32) {
     return std::nullopt;
   }

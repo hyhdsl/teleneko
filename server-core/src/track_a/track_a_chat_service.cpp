@@ -1,3 +1,11 @@
+/**
+ * @file track_a_chat_service.cpp
+ * @brief Implementation of Track A (`c_<uuidv7>`) messaging, sync, recall, epoch rotation, and Merkle checkpoints.
+ *
+ * Enforces Ed25519 sender signature verification, RBAC permission masks, per-chat
+ * retention cutoffs, X25519 epoch key distribution on member kick, atomic recall
+ * sealing into `messages_retained`, and hash-chained `audit_logs`.
+ */
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 
 #include "teleneko/server/policy/retention_policy_engine.hpp"
@@ -84,6 +92,7 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
         ProtocolErrorCode::InvalidIdentifier, "unsupported sender principal type");
   }
 
+  // Verify canonical Ed25519 signature before persisting, then attach any CAS media references.
   const auto canonical_msg = shared::crypto::canonical_track_a_message_payload(
       msg.chat_id, msg.message_id, msg.sender_id, msg.sender_device_id, msg.epoch,
       msg.created_at_ms, msg.ciphertext, msg.content_nonce, msg.wrapped_dek_group,
@@ -130,6 +139,8 @@ storage::StorageResult<storage::SyncPageResult> TrackAChatService::sync_messages
         ProtocolErrorCode::NotFound, "chat or server policy not found");
   }
 
+  // Compute effective retention cutoff (clamped by global max_retention_days) so
+  // expired messages are never returned during pagination (HTTP 410 Gone semantics).
   const policy::RetentionPolicyConfig cfg{pol.value->default_retention_days,
                                           pol.value->max_retention_days};
   const int64_t cutoff_ms = policy::RetentionPolicyEngine::compute_effective_cutoff_ms(
@@ -171,6 +182,7 @@ storage::StorageResult<storage::RecallEventRecord> TrackAChatService::recall_mes
   rec.reason_code = reason_code;
   rec.recalled_at_ms = now_ms;
 
+  // Build canonical recall tombstone, sign with server checkpoint key, and compute Merkle leaf.
   CanonicalSerializer ser("teleneko.v1.track_a.recall");
   ser.write_string(rec.chat_id);
   ser.write_string(rec.recall_event_id);
@@ -190,11 +202,13 @@ storage::StorageResult<storage::RecallEventRecord> TrackAChatService::recall_mes
       rec.chat_id, 0, shared::crypto::MerkleLeafKind::TrackARecallTombstone,
       rec.recall_event_id, digest, rec.tombstone_sig);
 
+  // Atomically copy ciphertext to messages_retained, scrub live message, and insert tombstone.
   const auto st = store_.recall_message_atomic(rec);
   if (!st.ok()) {
     return storage::StorageResult<storage::RecallEventRecord>::failure(st.code, st.message);
   }
 
+  // Record immutable audit trail entry for administrative recall.
   (void)record_audit_event(actor_user_id, "admin", "TRACK_A_MESSAGE_RECALL",
                            std::string(chat_id), std::string(target_message_id),
                            "{\"recall_event_id\":\"" + rec.recall_event_id + "\"}", now_ms);
@@ -318,6 +332,7 @@ storage::StorageResult<storage::MerkleCheckpointRecord> TrackAChatService::creat
   ckpt.range_end_seq = range_end_seq;
   ckpt.created_at_ms = now_ms;
 
+  // Chain to the preceding checkpoint hash (all zeros for checkpoint_seq == 1).
   if (prev.value->has_value()) {
     CanonicalSerializer prev_ser("teleneko.v1.merkle.ckpt");
     prev_ser.write_string((*prev.value)->chat_id);
@@ -370,6 +385,7 @@ storage::StorageStatus TrackAChatService::record_audit_event(
   rec.prev_log_hash = last_audit_hash_;
   rec.created_at_ms = now_ms;
 
+  // Compute SHA-256 hash-chain link over canonical audit fields and update cached chain tip.
   CanonicalSerializer ser("teleneko.v1.audit.log");
   ser.write_string(rec.audit_id);
   ser.write_string(rec.actor_id);

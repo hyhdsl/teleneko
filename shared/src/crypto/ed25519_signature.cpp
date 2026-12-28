@@ -1,3 +1,8 @@
+/**
+ * @file ed25519_signature.cpp
+ * @brief Implementation of libsodium Ed25519 signing/verification and canonical Track A/B preimages.
+ */
+
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
 
 #include <sodium.h>
@@ -10,6 +15,9 @@ namespace teleneko::shared::crypto {
 
 namespace {
 
+/**
+ * @brief Thread-safe one-time initialization of libsodium.
+ */
 void ensure_sodium() {
   static const bool kReady = []() {
     if (sodium_init() < 0) {

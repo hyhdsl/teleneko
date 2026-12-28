@@ -1,3 +1,8 @@
+/**
+ * @file secure_byte_buffer.cpp
+ * @brief Implementation of SecureByteBuffer and compiler-resistant memory zeroization.
+ */
+
 #include "teleneko/shared/crypto/secure_byte_buffer.hpp"
 
 #include <openssl/crypto.h>
@@ -10,6 +15,9 @@ namespace teleneko::shared::crypto {
 
 namespace {
 
+/**
+ * @brief Thread-safe one-time initialization of libsodium.
+ */
 void ensure_sodium_ready() {
   static const bool kInit = []() {
     if (sodium_init() < 0) {
@@ -26,6 +34,7 @@ void wipe_memory(void* ptr, size_t len) noexcept {
   if (ptr == nullptr || len == 0) {
     return;
   }
+  // Dual-backend zeroization prevents dead-store elimination across compilers/platforms.
   sodium_memzero(ptr, len);
   OPENSSL_cleanse(ptr, len);
 }

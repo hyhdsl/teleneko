@@ -1,3 +1,7 @@
+/**
+ * @file authentication_service.cpp
+ * @brief Implementation of registered user login, TOTP/recovery 2FA, device management, and guest leases.
+ */
 #include "teleneko/server/auth/authentication_service.hpp"
 
 #include <nlohmann/json.hpp>
@@ -23,6 +27,7 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authentica
     const std::array<uint8_t, 32>& device_sign_pub,
     const std::array<uint8_t, 32>& device_dh_pub,
     int64_t now_ms) {
+  // 1. Lookup active registered user (avoid distinguishing missing user vs. wrong password).
   const auto user_res = store_.find_user_by_username(username);
   if (!user_res.ok() || user_res.value->status != "active") {
     return storage::StorageResult<AuthenticatedPrincipal>::failure(
@@ -30,11 +35,13 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authentica
   }
   const auto& user = *user_res.value;
 
+  // 2. Verify Argon2id password hash via libsodium constant-time verification.
   if (!TotpAuthenticator::verify_secret_argon2id(user.password_hash, password)) {
     return storage::StorageResult<AuthenticatedPrincipal>::failure(
         ProtocolErrorCode::AuthenticationFailed, "invalid credentials");
   }
 
+  // 3. Enforce RFC 6238 TOTP 2FA with replay protection or single-use recovery code fallback.
   if (user.totp_enabled) {
     if (totp_code.empty()) {
       return storage::StorageResult<AuthenticatedPrincipal>::failure(
@@ -43,6 +50,7 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authentica
     const auto accepted_step = TotpAuthenticator::verify_code(
         user.totp_secret_enc, totp_code, now_ms / 1000LL, user.totp_last_step, 1);
     if (accepted_step.has_value()) {
+      // Advance last_step monotonically so the same 30s TOTP code cannot be replayed.
       (void)store_.update_user_totp_step(user.user_id, *accepted_step);
     } else {
       // Fallback: check single-use Argon2id-hashed TOTP recovery codes and atomically consume on hit.
@@ -56,6 +64,7 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authentica
             }
             const std::string encoded = hashes[i].get<std::string>();
             if (TotpAuthenticator::verify_secret_argon2id(encoded, totp_code)) {
+              // Remove matched hash immediately and persist updated array before granting access.
               hashes.erase(hashes.begin() + static_cast<ptrdiff_t>(i));
               const auto st = store_.update_user_recovery_codes_json(user.user_id, hashes.dump());
               if (!st.ok()) {
@@ -77,6 +86,7 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authentica
     }
   }
 
+  // 4. Enroll a new device if device_id is empty, or verify an existing device is active (not revoked).
   std::string resolved_device_id(device_id);
   if (resolved_device_id.empty()) {
     resolved_device_id = PrefixedUuidV7::generate(EntityPrefix::Device).str();
@@ -120,6 +130,7 @@ storage::StorageResult<storage::GuestLeaseRecord> AuthenticationService::issue_g
     std::string_view display_name,
     const std::array<uint8_t, 32>& ephemeral_ed25519_pub,
     int64_t now_ms) {
+  // Enforce tenant policy gate before issuing any Track A guest lease.
   const auto pol = store_.get_policy();
   if (!pol.ok() || !pol.value->guest_enabled) {
     return storage::StorageResult<storage::GuestLeaseRecord>::failure(
@@ -142,6 +153,7 @@ storage::StorageResult<storage::GuestLeaseRecord> AuthenticationService::issue_g
 storage::StorageStatus AuthenticationService::revoke_user_device(std::string_view user_id,
                                                                  std::string_view target_device_id,
                                                                  int64_t now_ms) {
+  // Verify ownership: a user may only revoke devices registered to their own account.
   const auto devs = store_.list_active_devices(user_id);
   if (!devs.ok()) {
     return devs.status;
@@ -163,6 +175,7 @@ storage::StorageResult<std::vector<std::string>> AuthenticationService::provisio
         ProtocolErrorCode::NotFound, "active user not found");
   }
 
+  // Generate fresh high-entropy codes, hash each with Argon2id, and store only the hashes.
   auto plaintext_codes = TotpAuthenticator::generate_recovery_codes(count);
   nlohmann::json hashed = nlohmann::json::array();
   for (const auto& code : plaintext_codes) {
@@ -178,6 +191,7 @@ storage::StorageResult<std::vector<std::string>> AuthenticationService::provisio
   if (!st.ok()) {
     return storage::StorageResult<std::vector<std::string>>::failure(st.code, st.message);
   }
+  // Plaintext codes are returned once to the caller and never stored in plaintext.
   return storage::StorageResult<std::vector<std::string>>::success(std::move(plaintext_codes));
 }
 

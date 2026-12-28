@@ -1,3 +1,13 @@
+/**
+ * @file sqlite_track_a_store.hpp
+ * @brief Thread-safe SQLite3 implementation of `ITrackAStore`.
+ *
+ * Operates in WAL journal mode with `PRAGMA foreign_keys = ON` and serialized
+ * mutex locking to provide transactional durability for Track A (`c_<uuidv7>`)
+ * chats, messages, recall-to-retained isolation, CAS media refs, and audit logs.
+ *
+ * @security Track B (`s_<uuidv7>`) is structurally absent from this store.
+ */
 #pragma once
 
 #include <sqlite3.h>
@@ -9,16 +19,37 @@
 
 namespace teleneko::server::storage {
 
-// Thread-safe SQLite3 implementation of ITrackAStore (WAL mode, foreign_keys=ON).
-// Track B (s_<uuidv7>) is structurally absent from this store.
+/**
+ * @brief Thread-safe SQLite3 implementation of `ITrackAStore` (WAL mode, `foreign_keys = ON`).
+ *
+ * All public methods acquire `mutex_` before interacting with `sqlite3*` and use
+ * explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` transactions for multi-step
+ * atomic operations (sequence allocation, recall-to-retained migration, audit log
+ * hash chaining, and CAS garbage collection).
+ *
+ * @security Track B (`s_<uuidv7>`) is structurally absent from all tables and queries.
+ */
 class SqliteTrackAStore final : public ITrackAStore {
  public:
+  /**
+   * @brief Opens or creates a SQLite3 database at @p db_path (or `":memory:"`).
+   *
+   * Configures WAL mode, `synchronous = NORMAL`, busy timeout, and `foreign_keys = ON`.
+   * Check `is_open()` after construction.
+   *
+   * @param db_path  Filesystem path to the SQLite database file or `":memory:"`.
+   */
   explicit SqliteTrackAStore(const std::string& db_path);
+
+  /**
+   * @brief Closes the underlying `sqlite3*` database handle.
+   */
   ~SqliteTrackAStore() override;
 
   SqliteTrackAStore(const SqliteTrackAStore&) = delete;
   SqliteTrackAStore& operator=(const SqliteTrackAStore&) = delete;
 
+  /// @brief Returns true if the SQLite3 database handle was opened successfully.
   bool is_open() const noexcept { return db_ != nullptr; }
 
   StorageStatus apply_migrations(std::string_view migration_sql) override;
@@ -96,10 +127,11 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageResult<std::vector<AuditLogRecord>> list_audit_logs(uint32_t limit) override;
 
  private:
+  /// @brief Executes one or more SQL statements via `sqlite3_exec` (caller must hold `mutex_`).
   StorageStatus exec_sql_unlocked(std::string_view sql);
 
-  std::mutex mutex_;
-  sqlite3* db_ = nullptr;
+  std::mutex mutex_;       ///< Serializes all SQLite statements and transactions on `db_`.
+  sqlite3* db_ = nullptr;  ///< Owned SQLite3 connection handle.
 };
 
 }  // namespace teleneko::server::storage
