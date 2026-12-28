@@ -1,0 +1,128 @@
+#include "teleneko/shared/crypto/totp_authenticator.hpp"
+
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <sodium.h>
+
+#include <array>
+#include <cstdio>
+#include <stdexcept>
+
+namespace teleneko::shared::crypto {
+
+namespace {
+
+void ensure_sodium() {
+  static const bool kReady = []() {
+    if (sodium_init() < 0) {
+      throw std::runtime_error("libsodium initialization failed");
+    }
+    return true;
+  }();
+  (void)kReady;
+}
+
+std::optional<std::string> hotp_sha1_6digit(std::span<const uint8_t> secret, uint64_t counter) {
+  if (secret.empty()) {
+    return std::nullopt;
+  }
+
+  std::array<uint8_t, 8> counter_be{};
+  for (int i = 7; i >= 0; --i) {
+    counter_be[static_cast<size_t>(i)] = static_cast<uint8_t>(counter & 0xFFU);
+    counter >>= 8U;
+  }
+
+  std::array<uint8_t, EVP_MAX_MD_SIZE> digest{};
+  unsigned int digest_len = 0;
+  if (HMAC(EVP_sha1(),
+           secret.data(),
+           static_cast<int>(secret.size()),
+           counter_be.data(),
+           counter_be.size(),
+           digest.data(),
+           &digest_len) == nullptr ||
+      digest_len < 20) {
+    return std::nullopt;
+  }
+
+  const size_t offset = static_cast<size_t>(digest[19] & 0x0FU);
+  const uint32_t binary = ((static_cast<uint32_t>(digest[offset]) & 0x7FU) << 24U) |
+                          ((static_cast<uint32_t>(digest[offset + 1]) & 0xFFU) << 16U) |
+                          ((static_cast<uint32_t>(digest[offset + 2]) & 0xFFU) << 8U) |
+                          (static_cast<uint32_t>(digest[offset + 3]) & 0xFFU);
+
+  const uint32_t otp = binary % 1000000U;
+  char buf[7];
+  std::snprintf(buf, sizeof(buf), "%06u", otp);
+  wipe_memory(digest.data(), digest.size());
+  return std::string(buf, 6);
+}
+
+}  // namespace
+
+SecureByteBuffer TotpAuthenticator::generate_secret(size_t num_bytes) {
+  return SecureByteBuffer::random(num_bytes);
+}
+
+std::optional<std::string> TotpAuthenticator::generate_code(
+    std::span<const uint8_t> secret,
+    int64_t unix_sec,
+    uint32_t period_sec) {
+  if (unix_sec < 0 || period_sec == 0) {
+    return std::nullopt;
+  }
+  const uint64_t step = static_cast<uint64_t>(unix_sec) / static_cast<uint64_t>(period_sec);
+  return hotp_sha1_6digit(secret, step);
+}
+
+std::optional<int64_t> TotpAuthenticator::verify_code(
+    std::span<const uint8_t> secret,
+    std::string_view code,
+    int64_t unix_sec,
+    int64_t last_accepted_step,
+    int64_t allowed_skew_steps,
+    uint32_t period_sec) {
+  ensure_sodium();
+  if (code.size() != kDefaultDigits || unix_sec < 0 || period_sec == 0 || allowed_skew_steps < 0) {
+    return std::nullopt;
+  }
+
+  const int64_t current_step = unix_sec / static_cast<int64_t>(period_sec);
+  for (int64_t delta = -allowed_skew_steps; delta <= allowed_skew_steps; ++delta) {
+    const int64_t candidate_step = current_step + delta;
+    if (candidate_step < 0 || candidate_step <= last_accepted_step) {
+      continue;
+    }
+    const auto expected = hotp_sha1_6digit(secret, static_cast<uint64_t>(candidate_step));
+    if (expected.has_value() &&
+        sodium_memcmp(expected->data(), code.data(), kDefaultDigits) == 0) {
+      return candidate_step;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> TotpAuthenticator::hash_secret_argon2id(std::string_view plaintext) {
+  ensure_sodium();
+  std::array<char, crypto_pwhash_STRBYTES> out{};
+  if (crypto_pwhash_str(out.data(),
+                        plaintext.data(),
+                        plaintext.size(),
+                        crypto_pwhash_OPSLIMIT_INTERACTIVE,
+                        crypto_pwhash_MEMLIMIT_INTERACTIVE) != 0) {
+    return std::nullopt;
+  }
+  return std::string(out.data());
+}
+
+bool TotpAuthenticator::verify_secret_argon2id(std::string_view encoded_hash,
+                                               std::string_view plaintext) noexcept {
+  if (encoded_hash.empty()) {
+    return false;
+  }
+  const std::string null_terminated(encoded_hash);
+  return crypto_pwhash_str_verify(null_terminated.c_str(), plaintext.data(), plaintext.size()) == 0;
+}
+
+}  // namespace teleneko::shared::crypto
