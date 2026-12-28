@@ -1,0 +1,93 @@
+syntax = "proto3";
+
+package teleneko.proto.track_a;
+
+// Dual-key wrapped DEK + AEAD ciphertext for Track A messages.
+// Server never possesses DEK or TAK_priv at runtime.
+message DualKeyEnvelopePayload {
+  bytes ciphertext = 1;          // XChaCha20-Poly1305(DEK, nonce, plaintext, AAD)
+  bytes content_nonce = 2;       // 24 bytes
+  bytes wrapped_dek_group = 3;   // XChaCha20-Poly1305(epoch_sender_wrap_key, group_nonce, DEK, AAD)
+  bytes group_wrap_nonce = 4;    // 24 bytes
+  bytes wrapped_dek_audit = 5;   // eph_x25519_pk(32) || iv(12) || tag(16) || aes256gcm_ct(32)
+  uint32 audit_key_version = 6;
+}
+
+message SendMessageRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  string message_id = 2;         // m_<uuidv7>
+  uint64 epoch = 3;
+  int64 created_at_ms = 4;
+  DualKeyEnvelopePayload envelope = 5;
+  repeated string media_sha256_refs = 6;
+  bytes sig_sender = 7;          // Ed25519 over Canonical("teleneko.v1.track_a.msg", ...)
+}
+
+message SendMessageAck {
+  string chat_id = 1;
+  string message_id = 2;
+  uint64 chat_seq = 3;
+  bytes merkle_leaf_hash = 4;
+}
+
+message RecallTombstoneEvent {
+  string chat_id = 1;            // c_<uuidv7>
+  string recall_event_id = 2;    // r_<uuidv7>
+  string target_message_id = 3;  // m_<uuidv7>
+  string actor_role = 4;
+  uint32 reason_code = 5;
+  int64 recalled_at_ms = 6;
+  bytes tombstone_leaf_hash = 7;
+  bytes tombstone_sig = 8;
+}
+
+message SyncMessageItem {
+  string chat_id = 1;
+  string message_id = 2;
+  uint64 chat_seq = 3;
+  string sender_id = 4;          // u_<uuidv7> or g_<uuidv7>
+  string sender_device_id = 5;   // d_<uuidv7> (empty for guest)
+  uint64 epoch = 6;
+  int64 created_at_ms = 7;
+  bool is_recalled = 8;
+  // Exactly one of envelope (when !is_recalled) or recall_tombstone (when is_recalled).
+  DualKeyEnvelopePayload envelope = 9;
+  RecallTombstoneEvent recall_tombstone = 10;
+  repeated string media_sha256_refs = 11;
+  bytes sig_sender = 12;
+  bytes merkle_leaf_hash = 13;
+}
+
+message SyncPageRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  uint64 after_chat_seq = 2;
+  uint32 limit = 3;
+}
+
+message SyncPageResponse {
+  string chat_id = 1;
+  repeated SyncMessageItem items = 2;
+  uint64 next_after_chat_seq = 3;
+  bool has_more = 4;
+  int64 effective_cutoff_ms = 5;
+}
+
+message RecallMessageRequest {
+  string chat_id = 1;
+  string target_message_id = 2;
+  uint32 reason_code = 3;
+  bytes actor_sig = 4;
+}
+
+message MerkleCheckpointPayload {
+  string checkpoint_id = 1;      // k_<uuidv7>
+  string chat_id = 2;
+  uint64 checkpoint_seq = 3;
+  uint64 epoch = 4;
+  uint64 range_start_seq = 5;
+  uint64 range_end_seq = 6;
+  bytes prev_checkpoint_hash = 7;
+  bytes merkle_root = 8;
+  int64 created_at_ms = 9;
+  bytes server_sig = 10;
+}

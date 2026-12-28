@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package teleneko.proto.media;
+
+// Track A CAS media upload/download frames. Never used by Track B.
+message MediaUploadChunkRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  uint64 epoch = 2;
+  string sha256_hex = 3;         // 64 lowercase hex chars of encrypted blob
+  uint64 total_size_bytes = 4;
+  uint64 chunk_offset = 5;
+  bytes chunk_data = 6;
+  string mime_hint = 7;
+}
+
+message MediaUploadChunkAck {
+  string sha256_hex = 1;
+  uint64 accepted_offset = 2;
+  bool upload_complete = 3;
+}
+
+message MediaDownloadRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  string sha256_hex = 2;
+  uint64 offset = 3;
+  uint32 max_bytes = 4;
+}
+
+message MediaDownloadChunkResponse {
+  string sha256_hex = 1;
+  uint64 offset = 2;
+  uint64 total_size_bytes = 3;
+  bytes chunk_data = 4;
+  bool is_final_chunk = 5;
+}

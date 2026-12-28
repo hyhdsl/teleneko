@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package teleneko.proto.control;
+
+// Error response payload for any track or control operation.
+message ErrorResponse {
+  uint32 error_code = 1;
+  string message = 2;
+  string correlation_id = 3;
+}
+
+// Registered user login request (step 1 or combined with TOTP code).
+message LoginRequest {
+  string username = 1;
+  bytes password_proof = 2;
+  string device_id = 3;          // d_<uuidv7> (optional on initial enrollment)
+  string device_name = 4;
+  bytes device_sign_ed25519_pub = 5;
+  bytes device_dh_x25519_pub = 6;
+  string totp_code = 7;          // 6-digit TOTP or recovery code when 2FA enabled
+}
+
+message LoginResponse {
+  string user_id = 1;            // u_<uuidv7>
+  string device_id = 2;          // d_<uuidv7>
+  bool totp_required = 3;
+  uint32 active_audit_key_version = 4;
+  bytes active_tak_x25519_pub = 5;
+  bytes server_checkpoint_ed25519_pub = 6;
+}
+
+// Guest lease request (Track A only, gated by server_policies.guest_enabled).
+message GuestLeaseRequest {
+  string display_name = 1;
+  bytes ephemeral_ed25519_pub = 2;
+}
+
+message GuestLeaseResponse {
+  string guest_id = 1;           // g_<uuidv7>
+  int64 expires_at_ms = 2;
+  uint32 active_audit_key_version = 3;
+  bytes active_tak_x25519_pub = 4;
+}
+
+message DeviceRevokeRequest {
+  string target_device_id = 1;   // d_<uuidv7>
+  string totp_code = 2;
+}
+
+message Heartbeat {
+  int64 client_time_ms = 1;
+  uint64 seq = 2;
+}

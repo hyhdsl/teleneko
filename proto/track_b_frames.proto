@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package teleneko.proto.track_b;
+
+// Strict 1-to-1, registered-users-only, device-bound, online-only, RAM-only frames.
+// Server never persists any Track B payload or metadata to disk or database.
+
+message SessionBindOffer {
+  string session_id = 1;         // s_<uuidv7>
+  string initiator_user_id = 2;  // u_<uuidv7>
+  string initiator_device_id = 3;// d_<uuidv7>
+  string peer_user_id = 4;       // u_<uuidv7>
+  string peer_device_id = 5;     // d_<uuidv7>
+  bytes ephemeral_x25519_pub = 6;// 32 bytes
+  int64 created_at_ms = 7;
+  bytes bind_sig = 8;            // Ed25519 over Canonical("teleneko.v1.track_b.bind", ...)
+}
+
+message SessionBindAccept {
+  string session_id = 1;         // s_<uuidv7>
+  string peer_user_id = 2;       // u_<uuidv7>
+  string peer_device_id = 3;     // d_<uuidv7>
+  bytes ephemeral_x25519_pub = 4;// 32 bytes
+  int64 accepted_at_ms = 5;
+  bytes bind_sig = 6;
+}
+
+message RatchetMessageFrame {
+  string session_id = 1;         // s_<uuidv7>
+  bytes ratchet_dh_pub = 2;      // 32 bytes X25519
+  uint32 prev_chain_len = 3;
+  uint32 msg_num = 4;
+  bytes nonce = 5;               // 24 bytes XChaCha20-Poly1305
+  bytes ciphertext = 6;
+  uint32 burn_after_read_sec = 7;// Client-enforced volatile TTL after read
+}
+
+message EphemeralMediaChunkFrame {
+  string session_id = 1;         // s_<uuidv7>
+  string stream_id = 2;
+  uint32 chunk_index = 3;
+  bool is_final_chunk = 4;
+  bytes nonce = 5;
+  bytes ciphertext = 6;
+}
+
+// Broadcast by server on graceful shutdown so clients immediately zero Track B RAM state.
+message ShutdownWipeBroadcast {
+  int64 server_time_ms = 1;
+  string reason = 2;
+}

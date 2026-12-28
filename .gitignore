@@ -1,0 +1,22 @@
+# Build directories
+build/
+out/
+cmake-build-*/
+
+# IDE & OS artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Runtime data, keys & local secrets
+*.pem
+*.key
+*.db
+*.db-wal
+*.db-shm
+blobs/
+data/
+.env

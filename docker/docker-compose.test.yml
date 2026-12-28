@@ -1,0 +1,15 @@
+services:
+  mysql-test:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: teleneko_test_root
+      MYSQL_DATABASE: teleneko_test
+      MYSQL_USER: teleneko
+      MYSQL_PASSWORD: teleneko_test_pass
+    ports:
+      - "13306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-pteleneko_test_root"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
