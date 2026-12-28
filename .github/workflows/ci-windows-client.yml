@@ -1,0 +1,38 @@
+name: CI — Windows x86-64 MSYS2 UCRT64 (Client + Shared)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-libsodium
+            mingw-w64-ucrt-x86_64-protobuf
+            mingw-w64-ucrt-x86_64-asio
+            mingw-w64-ucrt-x86_64-gtest
+
+      - name: Configure, build, and test (Windows Client)
+        run: |
+          cmake --preset win-ucrt64-debug
+          cmake --build --preset win-ucrt64-debug
+          ctest --preset win-ucrt64-debug --output-on-failure
