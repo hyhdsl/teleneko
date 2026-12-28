@@ -6,6 +6,7 @@
 #include <openssl/x509v3.h>
 
 #include <asio.hpp>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -157,7 +158,9 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
     ASSERT_TRUE(store.apply_migrations(oss.str()).ok());
   }
 
-  const int64_t now = 1'700'000'000'000LL;
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
   const auto tak_kp = X25519KeyPair::generate();
   ServerPolicyRecord pol;
   pol.guest_enabled = true;
@@ -228,10 +231,14 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
   ASSERT_TRUE(alice_cli.connect("127.0.0.1", port, &err)) << err;
   ASSERT_TRUE(bob_cli.connect("127.0.0.1", port, &err)) << err;
 
+  const auto alice_sign = Ed25519KeyPair::generate();
+  const auto bob_sign = Ed25519KeyPair::generate();
   const auto alice_dh = X25519KeyPair::generate();
   const auto bob_dh = X25519KeyPair::generate();
-  const auto alice_login = alice_cli.login("alice", "alice-secret", "", "", "alice-pc", {}, alice_dh.public_key);
-  const auto bob_login = bob_cli.login("bob", "bob-secret", "", "", "bob-pc", {}, bob_dh.public_key);
+  const auto alice_login = alice_cli.login("alice", "alice-secret", "", "", "alice-pc",
+                                           alice_sign.public_key, alice_dh.public_key);
+  const auto bob_login = bob_cli.login("bob", "bob-secret", "", "", "bob-pc",
+                                       bob_sign.public_key, bob_dh.public_key);
   ASSERT_TRUE(alice_login.has_value());
   ASSERT_TRUE(bob_login.has_value());
   EXPECT_EQ(alice_login->user_id(), alice_id);
@@ -251,6 +258,7 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
   send_req.set_chat_id(chat_a_id);
   send_req.set_message_id(msg_id);
   send_req.set_epoch(1);
+  send_req.set_created_at_ms(now);
   auto* pe = send_req.mutable_envelope();
   pe->set_ciphertext(env->ciphertext.data(), env->ciphertext.size());
   pe->set_content_nonce(env->content_nonce.data(), env->content_nonce.size());
@@ -258,6 +266,15 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
   pe->set_group_wrap_nonce(env->group_wrap_nonce.data(), env->group_wrap_nonce.size());
   pe->set_wrapped_dek_audit(env->wrapped_dek_audit.data(), env->wrapped_dek_audit.size());
   pe->set_audit_key_version(1);
+  {
+    const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
+        chat_a_id, msg_id, alice_id, alice_login->device_id(), 1, now, env->ciphertext,
+        env->content_nonce, env->wrapped_dek_group, env->group_wrap_nonce,
+        env->wrapped_dek_audit, 1, {});
+    const auto sig = teleneko::shared::crypto::ed25519_sign(pre, alice_sign.secret_key);
+    ASSERT_TRUE(sig.has_value());
+    send_req.set_sig_sender(sig->data(), sig->size());
+  }
   std::string send_wire;
   ASSERT_TRUE(send_req.SerializeToString(&send_wire));
   ASSERT_TRUE(alice_cli.send_frame(FrameTrack::TrackA, FrameMsgType::TrackASendMessage,
@@ -310,12 +327,23 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
   ASSERT_TRUE(alice_ratchet.has_value());
   ASSERT_TRUE(bob_ratchet.has_value());
 
+  const auto alice_eph_b = X25519KeyPair::generate();
   teleneko::proto::track_b::SessionBindOffer offer;
   offer.set_session_id(sid);
   offer.set_initiator_user_id(alice_id);
   offer.set_initiator_device_id(alice_login->device_id());
   offer.set_peer_user_id(bob_id);
   offer.set_peer_device_id(bob_login->device_id());
+  offer.set_ephemeral_x25519_pub(alice_eph_b.public_key.data(), alice_eph_b.public_key.size());
+  offer.set_created_at_ms(now);
+  {
+    const auto pre = teleneko::shared::crypto::canonical_track_b_bind_offer_payload(
+        sid, alice_id, alice_login->device_id(), bob_id, bob_login->device_id(),
+        alice_eph_b.public_key, now);
+    const auto sig = teleneko::shared::crypto::ed25519_sign(pre, alice_sign.secret_key);
+    ASSERT_TRUE(sig.has_value());
+    offer.set_bind_sig(sig->data(), sig->size());
+  }
   std::string offer_wire;
   ASSERT_TRUE(offer.SerializeToString(&offer_wire));
   ASSERT_TRUE(alice_cli.send_frame(FrameTrack::TrackB, FrameMsgType::TrackBSessionOffer,

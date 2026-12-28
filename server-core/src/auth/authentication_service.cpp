@@ -1,5 +1,7 @@
 #include "teleneko/server/auth/authentication_service.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include "teleneko/shared/crypto/totp_authenticator.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
 
@@ -40,11 +42,39 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authentica
     }
     const auto accepted_step = TotpAuthenticator::verify_code(
         user.totp_secret_enc, totp_code, now_ms / 1000LL, user.totp_last_step, 1);
-    if (!accepted_step.has_value()) {
-      return storage::StorageResult<AuthenticatedPrincipal>::failure(
-          ProtocolErrorCode::TotpInvalid, "invalid or replayed TOTP code");
+    if (accepted_step.has_value()) {
+      (void)store_.update_user_totp_step(user.user_id, *accepted_step);
+    } else {
+      // Fallback: check single-use Argon2id-hashed TOTP recovery codes and atomically consume on hit.
+      bool consumed_recovery = false;
+      try {
+        auto hashes = nlohmann::json::parse(user.recovery_codes_hash_json);
+        if (hashes.is_array()) {
+          for (size_t i = 0; i < hashes.size(); ++i) {
+            if (!hashes[i].is_string()) {
+              continue;
+            }
+            const std::string encoded = hashes[i].get<std::string>();
+            if (TotpAuthenticator::verify_secret_argon2id(encoded, totp_code)) {
+              hashes.erase(hashes.begin() + static_cast<ptrdiff_t>(i));
+              const auto st = store_.update_user_recovery_codes_json(user.user_id, hashes.dump());
+              if (!st.ok()) {
+                return storage::StorageResult<AuthenticatedPrincipal>::failure(
+                    st.code, st.message);
+              }
+              consumed_recovery = true;
+              break;
+            }
+          }
+        }
+      } catch (...) {
+        consumed_recovery = false;
+      }
+      if (!consumed_recovery) {
+        return storage::StorageResult<AuthenticatedPrincipal>::failure(
+            ProtocolErrorCode::TotpInvalid, "invalid or replayed TOTP / recovery code");
+      }
     }
-    (void)store_.update_user_totp_step(user.user_id, *accepted_step);
   }
 
   std::string resolved_device_id(device_id);
@@ -122,6 +152,33 @@ storage::StorageStatus AuthenticationService::revoke_user_device(std::string_vie
     }
   }
   return storage::StorageStatus::error(ProtocolErrorCode::NotFound, "active device not found for user");
+}
+
+storage::StorageResult<std::vector<std::string>> AuthenticationService::provision_totp_recovery_codes(
+    std::string_view user_id,
+    size_t count) {
+  const auto user_res = store_.find_user_by_id(user_id);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageResult<std::vector<std::string>>::failure(
+        ProtocolErrorCode::NotFound, "active user not found");
+  }
+
+  auto plaintext_codes = TotpAuthenticator::generate_recovery_codes(count);
+  nlohmann::json hashed = nlohmann::json::array();
+  for (const auto& code : plaintext_codes) {
+    const auto h = TotpAuthenticator::hash_secret_argon2id(code);
+    if (!h.has_value()) {
+      return storage::StorageResult<std::vector<std::string>>::failure(
+          ProtocolErrorCode::InternalError, "failed to hash recovery code");
+    }
+    hashed.push_back(*h);
+  }
+
+  const auto st = store_.update_user_recovery_codes_json(user_id, hashed.dump());
+  if (!st.ok()) {
+    return storage::StorageResult<std::vector<std::string>>::failure(st.code, st.message);
+  }
+  return storage::StorageResult<std::vector<std::string>>::success(std::move(plaintext_codes));
 }
 
 }  // namespace teleneko::server::auth

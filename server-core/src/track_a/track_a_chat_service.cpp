@@ -1,6 +1,7 @@
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 
 #include "teleneko/server/policy/retention_policy_engine.hpp"
+#include "teleneko/shared/crypto/epoch_key_distributor.hpp"
 #include "teleneko/shared/crypto/merkle_hash_tree.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
@@ -36,6 +37,61 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
       !has_permission(member.value->permission_mask, PermissionBit::SendMessage)) {
     return storage::StorageResult<uint64_t>::failure(
         ProtocolErrorCode::Forbidden, "sender is not an active member with SendMessage permission");
+  }
+
+  // Enforce Ed25519 sender signature verification over Canonical("teleneko.v1.track_a.msg").
+  const auto parsed_sender = PrefixedUuidV7::parse(msg.sender_id);
+  if (!parsed_sender.has_value()) {
+    return storage::StorageResult<uint64_t>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "invalid sender_id format");
+  }
+
+  std::array<uint8_t, 32> signer_pub{};
+  if (parsed_sender->is_registered_user()) {
+    if (!msg.sender_device_id.empty()) {
+      const auto devs = store_.list_active_devices(msg.sender_id);
+      bool found = false;
+      if (devs.ok()) {
+        for (const auto& d : *devs.value) {
+          if (d.device_id == msg.sender_device_id) {
+            signer_pub = d.sign_ed25519_pub;
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) {
+        return storage::StorageResult<uint64_t>::failure(
+            ProtocolErrorCode::DeviceRevoked, "sender device is revoked or not registered");
+      }
+    } else {
+      const auto user = store_.find_user_by_id(msg.sender_id);
+      if (!user.ok() || user.value->status != "active") {
+        return storage::StorageResult<uint64_t>::failure(
+            ProtocolErrorCode::AuthenticationFailed, "sender user account not active");
+      }
+      signer_pub = user.value->identity_ed25519_pub;
+    }
+  } else if (parsed_sender->is_guest()) {
+    const auto guest = store_.find_valid_guest(msg.sender_id, now_ms);
+    if (!guest.ok()) {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::GuestLeaseExpired, "guest lease expired or revoked");
+    }
+    signer_pub = guest.value->ephemeral_ed25519_pub;
+  } else {
+    return storage::StorageResult<uint64_t>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "unsupported sender principal type");
+  }
+
+  const auto canonical_msg = shared::crypto::canonical_track_a_message_payload(
+      msg.chat_id, msg.message_id, msg.sender_id, msg.sender_device_id, msg.epoch,
+      msg.created_at_ms, msg.ciphertext, msg.content_nonce, msg.wrapped_dek_group,
+      msg.group_wrap_nonce, msg.wrapped_dek_audit, msg.audit_key_version,
+      msg.media_sha256_refs);
+  if (!shared::crypto::ed25519_verify(canonical_msg, msg.sig_sender, signer_pub)) {
+    return storage::StorageResult<uint64_t>::failure(
+        ProtocolErrorCode::InvalidSignature, "Track A message Ed25519 sig_sender verification failed");
   }
 
   auto seq_res = store_.append_message(msg);
@@ -162,18 +218,78 @@ storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch
     return storage::StorageResult<uint64_t>::failure(ProtocolErrorCode::NotFound, "target not in chat");
   }
   target.value->join_state = "kicked";
+  target.value->wrapped_epoch_key_for_devices.clear();
   target.value->updated_at_ms = now_ms;
   if (auto st = store_.upsert_chat_member(*target.value); !st.ok()) {
     return storage::StorageResult<uint64_t>::failure(st.code, st.message);
   }
 
   auto new_epoch = store_.increment_chat_epoch(chat_id);
-  if (new_epoch.ok()) {
-    (void)record_audit_event(actor_user_id, "admin", "TRACK_A_MEMBER_KICK_EPOCH_ROTATE",
-                             std::string(chat_id), std::string(target_principal_id),
-                             "{\"new_epoch\":" + std::to_string(*new_epoch.value) + "}", now_ms);
+  if (!new_epoch.ok()) {
+    return new_epoch;
   }
+
+  // Generate fresh 256-bit epoch key and seal it via X25519 to each remaining active device.
+  const auto fresh_epoch_key =
+      shared::crypto::SecureByteBuffer::random(shared::crypto::EpochKeyDistributor::kEpochKeyBytes);
+  size_t sealed_device_count = 0;
+  const auto active_members = store_.list_active_chat_members(chat_id);
+  if (active_members.ok()) {
+    for (auto member : *active_members.value) {
+      const auto parsed = PrefixedUuidV7::parse(member.principal_id);
+      if (!parsed.has_value() || !parsed->is_registered_user()) {
+        continue;
+      }
+      const auto devs = store_.list_active_devices(member.principal_id);
+      if (!devs.ok()) {
+        continue;
+      }
+      std::vector<shared::crypto::DeviceWrappedEpochKey> wrapped;
+      wrapped.reserve(devs.value->size());
+      for (const auto& dev : *devs.value) {
+        const auto sealed = shared::crypto::EpochKeyDistributor::seal_for_device(
+            chat_id, *new_epoch.value, dev.device_id, fresh_epoch_key.span(), dev.dh_x25519_pub);
+        if (sealed.has_value()) {
+          wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{dev.device_id, *sealed});
+          ++sealed_device_count;
+        }
+      }
+      member.wrapped_epoch_key_for_devices =
+          shared::crypto::EpochKeyDistributor::encode_device_key_bundle(wrapped);
+      member.updated_at_ms = now_ms;
+      (void)store_.upsert_chat_member(member);
+    }
+  }
+
+  (void)record_audit_event(
+      actor_user_id, "admin", "TRACK_A_MEMBER_KICK_EPOCH_ROTATE",
+      std::string(chat_id), std::string(target_principal_id),
+      "{\"new_epoch\":" + std::to_string(*new_epoch.value) +
+          ",\"sealed_devices\":" + std::to_string(sealed_device_count) + "}",
+      now_ms);
   return new_epoch;
+}
+
+storage::StorageStatus TrackAChatService::verify_device_signature(
+    std::string_view user_id,
+    std::string_view device_id,
+    std::span<const uint8_t> message,
+    std::span<const uint8_t> signature) {
+  const auto devs = store_.list_active_devices(user_id);
+  if (!devs.ok()) {
+    return devs.status;
+  }
+  for (const auto& d : *devs.value) {
+    if (d.device_id == device_id) {
+      if (!shared::crypto::ed25519_verify(message, signature, d.sign_ed25519_pub)) {
+        return storage::StorageStatus::error(
+            ProtocolErrorCode::InvalidSignature, "device Ed25519 signature verification failed");
+      }
+      return storage::StorageStatus::success();
+    }
+  }
+  return storage::StorageStatus::error(
+      ProtocolErrorCode::DeviceRevoked, "device is revoked or not registered");
 }
 
 storage::StorageResult<storage::MerkleCheckpointRecord> TrackAChatService::create_signed_checkpoint(

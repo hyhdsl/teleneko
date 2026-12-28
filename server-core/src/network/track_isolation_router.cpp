@@ -4,6 +4,7 @@
 
 #include "control_frames.pb.h"
 #include "media_frames.pb.h"
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
 #include "track_a_frames.pb.h"
 #include "track_b_frames.pb.h"
 
@@ -62,6 +63,24 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
           offer.initiator_device_id() != principal.device_id) {
         return make_error(ProtocolErrorCode::Forbidden, "spoofed Track B initiator");
       }
+      if (offer.ephemeral_x25519_pub().size() != 32 || offer.bind_sig().size() != 64) {
+        return make_error(ProtocolErrorCode::InvalidSignature,
+                          "Track B offer requires 32-byte X25519 pubkey and 64-byte Ed25519 bind_sig");
+      }
+      const auto offer_preimage = shared::crypto::canonical_track_b_bind_offer_payload(
+          offer.session_id(), offer.initiator_user_id(), offer.initiator_device_id(),
+          offer.peer_user_id(), offer.peer_device_id(),
+          std::span<const uint8_t>(
+              reinterpret_cast<const uint8_t*>(offer.ephemeral_x25519_pub().data()),
+              offer.ephemeral_x25519_pub().size()),
+          offer.created_at_ms());
+      const auto sig_st = track_a_.verify_device_signature(
+          offer.initiator_user_id(), offer.initiator_device_id(), offer_preimage,
+          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(offer.bind_sig().data()),
+                                   offer.bind_sig().size()));
+      if (!sig_st.ok()) {
+        return make_error(sig_st.code, sig_st.message);
+      }
       const track_b::DeviceEndpointKey peer{offer.peer_user_id(), offer.peer_device_id()};
       const auto rc = track_b_.bind_session(offer.session_id(), sender, peer);
       if (rc != ProtocolErrorCode::Ok) {
@@ -77,6 +96,27 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       teleneko::proto::track_b::SessionBindAccept accept;
       if (!accept.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
         return make_error(ProtocolErrorCode::BadFrameHeader, "malformed Track B accept");
+      }
+      if (accept.peer_user_id() != principal.principal_id ||
+          accept.peer_device_id() != principal.device_id) {
+        return make_error(ProtocolErrorCode::Forbidden, "spoofed Track B accept peer");
+      }
+      if (accept.ephemeral_x25519_pub().size() != 32 || accept.bind_sig().size() != 64) {
+        return make_error(ProtocolErrorCode::InvalidSignature,
+                          "Track B accept requires 32-byte X25519 pubkey and 64-byte Ed25519 bind_sig");
+      }
+      const auto accept_preimage = shared::crypto::canonical_track_b_bind_accept_payload(
+          accept.session_id(), accept.peer_user_id(), accept.peer_device_id(),
+          std::span<const uint8_t>(
+              reinterpret_cast<const uint8_t*>(accept.ephemeral_x25519_pub().data()),
+              accept.ephemeral_x25519_pub().size()),
+          accept.accepted_at_ms());
+      const auto sig_st = track_a_.verify_device_signature(
+          accept.peer_user_id(), accept.peer_device_id(), accept_preimage,
+          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(accept.bind_sig().data()),
+                                   accept.bind_sig().size()));
+      if (!sig_st.ok()) {
+        return make_error(sig_st.code, sig_st.message);
       }
       const auto rc = track_b_.forward_frame(
           accept.session_id(), sender, FrameMsgType::TrackBSessionAccept,

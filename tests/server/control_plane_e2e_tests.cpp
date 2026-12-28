@@ -82,6 +82,15 @@ TEST(ControlPlaneHttpAndMcpE2ETest, LiveHttpReviewApiAndStreamableHttpPlusStdioM
   const std::string chat_a_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
   const std::string secret_b_id = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
   const std::string msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const auto admin_sign_kp = Ed25519KeyPair::generate();
+
+  UserRecord admin_user;
+  admin_user.user_id = admin_id;
+  admin_user.username = "cp_admin";
+  admin_user.password_hash = "unused";
+  admin_user.identity_ed25519_pub = admin_sign_kp.public_key;
+  admin_user.created_at_ms = now;
+  ASSERT_TRUE(store.create_user(admin_user).ok());
 
   ASSERT_TRUE(store.create_chat(ChatRecord{chat_a_id, "group", "AuditRoom", 1, std::nullopt, std::nullopt, {}, {}, now}).ok());
   ASSERT_TRUE(store.upsert_chat_member(ChatMemberRecord{
@@ -101,6 +110,11 @@ TEST(ControlPlaneHttpAndMcpE2ETest, LiveHttpReviewApiAndStreamableHttpPlusStdioM
   m.wrapped_dek_group = {0x11, 0x22};
   m.group_wrap_nonce.assign(24, 2);
   m.wrapped_dek_audit.assign(92, 3);
+  const auto m_preimage = teleneko::shared::crypto::canonical_track_a_message_payload(
+      m.chat_id, m.message_id, m.sender_id, m.sender_device_id, m.epoch, m.created_at_ms,
+      m.ciphertext, m.content_nonce, m.wrapped_dek_group, m.group_wrap_nonce,
+      m.wrapped_dek_audit, m.audit_key_version, m.media_sha256_refs);
+  m.sig_sender = *teleneko::shared::crypto::ed25519_sign(m_preimage, admin_sign_kp.secret_key);
   ASSERT_TRUE(track_a.send_message(m, now).ok());
   ASSERT_TRUE(track_a.recall_message(chat_a_id, msg_id, admin_id, 1, now + 500).ok());
 

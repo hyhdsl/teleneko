@@ -5,6 +5,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "teleneko/shared/crypto/secure_byte_buffer.hpp"
 
@@ -41,6 +42,9 @@ class TotpAuthenticator {
   static std::optional<std::string> hash_secret_argon2id(std::string_view plaintext);
   static bool verify_secret_argon2id(std::string_view encoded_hash,
                                      std::string_view plaintext) noexcept;
+
+  // Generates high-entropy single-use TOTP recovery codes in XXXX-XXXX format.
+  static std::vector<std::string> generate_recovery_codes(size_t count = 8);
 };
 
 }  // namespace teleneko::shared::crypto

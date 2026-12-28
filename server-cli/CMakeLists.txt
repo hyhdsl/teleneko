@@ -19,7 +19,8 @@ target_compile_definitions(teleneko_server_cli_lib PRIVATE
 
 target_link_libraries(teleneko_server_cli_lib
   PUBLIC
-    teleneko_server_core
+    teleneko_server_track_a
+    teleneko_server_hardening
     CLI11::CLI11
   PRIVATE
     teleneko_project_options

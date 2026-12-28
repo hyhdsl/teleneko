@@ -125,4 +125,26 @@ bool TotpAuthenticator::verify_secret_argon2id(std::string_view encoded_hash,
   return crypto_pwhash_str_verify(null_terminated.c_str(), plaintext.data(), plaintext.size()) == 0;
 }
 
+std::vector<std::string> TotpAuthenticator::generate_recovery_codes(size_t count) {
+  ensure_sodium();
+  // Unambiguous Crockford-like 32-char alphabet (excludes 0/O/1/I/L).
+  static constexpr char kAlphabet[] = "ABCDEFGHJKMNPQRSTVWXYZ23456789";
+  static constexpr uint32_t kAlphabetLen = sizeof(kAlphabet) - 1;
+
+  std::vector<std::string> codes;
+  codes.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    std::string code;
+    code.reserve(9);
+    for (int c = 0; c < 8; ++c) {
+      if (c == 4) {
+        code.push_back('-');
+      }
+      code.push_back(kAlphabet[randombytes_uniform(kAlphabetLen)]);
+    }
+    codes.push_back(std::move(code));
+  }
+  return codes;
+}
+
 }  // namespace teleneko::shared::crypto

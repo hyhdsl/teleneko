@@ -8,37 +8,47 @@ find_package(spdlog REQUIRED)
 find_package(CLI11 REQUIRED)
 pkg_check_modules(MARIADB REQUIRED IMPORTED_TARGET libmariadb)
 
-add_library(teleneko_server_core STATIC
+# 1. Process hardening (Linux RLIMIT_CORE=0 / PR_SET_DUMPABLE=0)
+add_library(teleneko_server_hardening STATIC
   src/hardening/linux_process_hardening.cpp
+)
+target_include_directories(teleneko_server_hardening PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(teleneko_server_hardening
+  PRIVATE
+    teleneko_project_options
+)
+
+# 2. Track B RAM-only forwarder (compile/link-time isolated from SQLite/MySQL/CAS)
+add_library(teleneko_server_track_b STATIC
+  src/track_b/ram_only_frame_forwarder.cpp
+)
+target_include_directories(teleneko_server_track_b PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(teleneko_server_track_b
+  PUBLIC
+    teleneko_shared
+    spdlog::spdlog
+    pthread
+  PRIVATE
+    teleneko_project_options
+)
+
+# 3. Track A storage, retention policy, and CAS media persistence
+add_library(teleneko_server_storage STATIC
   src/policy/retention_policy_engine.cpp
   src/storage/sqlite/sqlite_track_a_store.cpp
   src/storage/mysql/mysql_track_a_store.cpp
   src/track_a/cas_media_storage.cpp
-  src/track_a/track_a_chat_service.cpp
-  src/track_b/ram_only_frame_forwarder.cpp
-  src/auth/authentication_service.cpp
-  src/network/track_isolation_router.cpp
-  src/network/tls_frame_gateway.cpp
-  src/api/review_http_api.cpp
-  src/api/mcp_server_adapter.cpp
-  src/api/control_plane_http_server.cpp
-  src/audit/offline_audit_decryptor.cpp
 )
-
-target_include_directories(teleneko_server_core PUBLIC
+target_include_directories(teleneko_server_storage PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
-
-target_compile_definitions(teleneko_server_core PUBLIC
-  ASIO_STANDALONE
-  ASIO_NO_DEPRECATED
-)
-
-target_link_libraries(teleneko_server_core
+target_link_libraries(teleneko_server_storage
   PUBLIC
     teleneko_shared
-    OpenSSL::SSL
-    OpenSSL::Crypto
     SQLite::SQLite3
     PkgConfig::MARIADB
     nlohmann_json::nlohmann_json
@@ -46,6 +56,77 @@ target_link_libraries(teleneko_server_core
     pthread
   PRIVATE
     teleneko_project_options
+)
+
+# 4. Track A domain services, authentication, and offline audit decryption
+add_library(teleneko_server_track_a STATIC
+  src/track_a/track_a_chat_service.cpp
+  src/auth/authentication_service.cpp
+  src/audit/offline_audit_decryptor.cpp
+)
+target_include_directories(teleneko_server_track_a PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(teleneko_server_track_a
+  PUBLIC
+    teleneko_server_storage
+  PRIVATE
+    teleneko_project_options
+)
+
+# 5. Control-plane HTTP Review API & MCP adapter (compile/link-time isolated from Track B)
+add_library(teleneko_server_api STATIC
+  src/api/review_http_api.cpp
+  src/api/mcp_server_adapter.cpp
+  src/api/control_plane_http_server.cpp
+)
+target_include_directories(teleneko_server_api PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_compile_definitions(teleneko_server_api PUBLIC
+  ASIO_STANDALONE
+  ASIO_NO_DEPRECATED
+)
+target_link_libraries(teleneko_server_api
+  PUBLIC
+    teleneko_server_track_a
+  PRIVATE
+    teleneko_project_options
+)
+
+# 6. Network gateway & track isolation router (bridges Track A and Track B over TLS 1.3)
+add_library(teleneko_server_network STATIC
+  src/network/track_isolation_router.cpp
+  src/network/tls_frame_gateway.cpp
+)
+target_include_directories(teleneko_server_network PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_compile_definitions(teleneko_server_network PUBLIC
+  ASIO_STANDALONE
+  ASIO_NO_DEPRECATED
+)
+target_link_libraries(teleneko_server_network
+  PUBLIC
+    teleneko_server_track_a
+    teleneko_server_track_b
+    teleneko_server_hardening
+    OpenSSL::SSL
+    OpenSSL::Crypto
+  PRIVATE
+    teleneko_project_options
+)
+
+# Aggregate interface target for daemon & integration tests
+add_library(teleneko_server_core INTERFACE)
+target_link_libraries(teleneko_server_core
+  INTERFACE
+    teleneko_server_hardening
+    teleneko_server_storage
+    teleneko_server_track_a
+    teleneko_server_track_b
+    teleneko_server_api
+    teleneko_server_network
 )
 
 add_executable(teleneko-server
