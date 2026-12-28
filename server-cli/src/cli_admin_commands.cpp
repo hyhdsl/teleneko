@@ -1,0 +1,864 @@
+#include "cli_admin_commands.hpp"
+
+#include <algorithm>
+#include <nlohmann/json.hpp>
+
+#include "teleneko/server/auth/authentication_service.hpp"
+#include "teleneko/server/track_a/track_a_chat_service.hpp"
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/totp_authenticator.hpp"
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
+#include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "teleneko/shared/identity/rbac_permission_mask.hpp"
+#include "teleneko/shared/protocol/canonical_serializer.hpp"
+
+namespace teleneko::cli {
+
+namespace {
+
+using shared::crypto::Ed25519KeyPair;
+using shared::crypto::TotpAuthenticator;
+using shared::identity::ChatRole;
+using shared::identity::EntityPrefix;
+using shared::identity::PrefixedUuidV7;
+using shared::identity::default_permission_mask;
+using shared::identity::role_to_string;
+
+bool is_track_b_id(std::string_view id) {
+  return id.rfind("s_", 0) == 0 ||
+         PrefixedUuidV7::parse_expecting(id, EntityPrefix::SecretB).has_value();
+}
+
+CliExitCode reject_if_not_track_a_chat(std::string_view chat_id,
+                                       const OutputStyle& style,
+                                       std::ostream& err) {
+  if (is_track_b_id(chat_id)) {
+    err << style.err_tag() << "Track B sessions (s_*) are RAM-only and cannot be managed via CLI\n";
+    return CliExitCode::PolicyOrTrackViolation;
+  }
+  if (!PrefixedUuidV7::parse_expecting(chat_id, EntityPrefix::ChatA).has_value()) {
+    err << style.err_tag() << "invalid Track A chat_id (expected c_<uuidv7>)\n";
+    return CliExitCode::InvalidArguments;
+  }
+  return CliExitCode::Ok;
+}
+
+std::string resolve_user_id_unlocked(server::storage::ITrackAStore& store,
+                                     std::string_view user_id,
+                                     std::string_view username,
+                                     std::string* err_out) {
+  if (!user_id.empty()) {
+    return std::string(user_id);
+  }
+  if (username.empty()) {
+    if (err_out) *err_out = "--user-id or --username is required";
+    return {};
+  }
+  const auto res = store.find_user_by_username(username);
+  if (!res.ok()) {
+    if (err_out) *err_out = "user not found: " + std::string(username);
+    return {};
+  }
+  return res.value->user_id;
+}
+
+}  // namespace
+
+CliExitCode run_cmd_user_create(const UserCreateOptions& opts,
+                                const OutputStyle& style,
+                                std::ostream& out,
+                                std::ostream& err) {
+  if (opts.username.empty() || opts.password.empty()) {
+    err << style.err_tag() << "--username and --password are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto pw_hash = TotpAuthenticator::hash_secret_argon2id(opts.password);
+  if (!pw_hash.has_value()) {
+    err << style.err_tag() << "failed to hash password with Argon2id\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto id_kp = Ed25519KeyPair::generate();
+  const int64_t now = current_utc_ms();
+
+  server::storage::UserRecord u;
+  u.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  u.username = opts.username;
+  u.password_hash = *pw_hash;
+  u.identity_ed25519_pub = id_kp.public_key;
+  u.totp_enabled = opts.enable_totp;
+  u.status = "active";
+  u.created_at_ms = now;
+
+  std::string totp_secret_hex;
+  if (opts.enable_totp) {
+    auto sec = TotpAuthenticator::generate_secret();
+    u.totp_secret_enc.assign(sec.span().begin(), sec.span().end());
+    totp_secret_hex = bytes_to_hex(sec.span());
+  }
+
+  if (auto st = store->create_user(u); !st.ok()) {
+    err << style.err_tag() << "create user failed: " << st.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  std::vector<std::string> recovery_codes;
+  if (opts.enable_totp && opts.recovery_code_count > 0) {
+    server::auth::AuthenticationService auth(*store);
+    auto rc = auth.provision_totp_recovery_codes(u.user_id, opts.recovery_code_count);
+    if (!rc.ok()) {
+      err << style.err_tag() << "failed to provision recovery codes: " << rc.status.message << "\n";
+      return CliExitCode::RuntimeError;
+    }
+    recovery_codes = std::move(*rc.value);
+  }
+
+  if (style.json_output) {
+    nlohmann::json j = {
+        {"user_id", u.user_id},
+        {"username", u.username},
+        {"status", u.status},
+        {"totp_enabled", u.totp_enabled},
+        {"created_at_ms", u.created_at_ms},
+    };
+    if (opts.enable_totp) {
+      j["totp_secret_hex"] = totp_secret_hex;
+      j["recovery_codes"] = recovery_codes;
+    }
+    out << j.dump(2) << "\n";
+  } else {
+    out << style.ok_tag() << "Created user " << u.username << " (" << u.user_id << ")\n";
+    if (opts.enable_totp) {
+      out << style.warn_tag() << "TOTP secret (hex, save once): " << totp_secret_hex << "\n";
+      out << style.warn_tag() << "Single-use recovery codes (" << recovery_codes.size() << "):\n";
+      for (const auto& c : recovery_codes) {
+        out << "  " << c << "\n";
+      }
+    }
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_user_list(const UserListOptions& opts,
+                              const OutputStyle& style,
+                              std::ostream& out,
+                              std::ostream& err) {
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto res = store->list_users(opts.limit);
+  if (!res.ok()) {
+    err << style.err_tag() << "list users failed: " << res.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& u : *res.value) {
+      arr.push_back({
+          {"user_id", u.user_id},
+          {"username", u.username},
+          {"status", u.status},
+          {"totp_enabled", u.totp_enabled},
+          {"created_at_ms", u.created_at_ms},
+      });
+    }
+    out << arr.dump(2) << "\n";
+  } else {
+    out << "USER_ID\tUSERNAME\tSTATUS\tTOTP\tCREATED_AT_MS\n";
+    for (const auto& u : *res.value) {
+      out << u.user_id << "\t" << u.username << "\t" << u.status << "\t"
+          << (u.totp_enabled ? "on" : "off") << "\t" << u.created_at_ms << "\n";
+    }
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_user_info(const UserInfoOptions& opts,
+                              const OutputStyle& style,
+                              std::ostream& out,
+                              std::ostream& err) {
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  std::string resolve_err;
+  const std::string uid = resolve_user_id_unlocked(*store, opts.user_id, opts.username, &resolve_err);
+  if (uid.empty()) {
+    err << style.err_tag() << resolve_err << "\n";
+    return opts.user_id.empty() && opts.username.empty() ? CliExitCode::InvalidArguments
+                                                         : CliExitCode::RuntimeError;
+  }
+
+  const auto res = store->find_user_by_id(uid);
+  if (!res.ok()) {
+    err << style.err_tag() << "user not found: " << uid << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  const auto& u = *res.value;
+  size_t remaining_codes = 0;
+  try {
+    auto parsed = nlohmann::json::parse(u.recovery_codes_hash_json);
+    if (parsed.is_array()) remaining_codes = parsed.size();
+  } catch (...) {
+  }
+
+  if (style.json_output) {
+    nlohmann::json j = {
+        {"user_id", u.user_id},
+        {"username", u.username},
+        {"status", u.status},
+        {"totp_enabled", u.totp_enabled},
+        {"remaining_recovery_codes", remaining_codes},
+        {"identity_ed25519_pub", bytes_to_hex(u.identity_ed25519_pub)},
+        {"created_at_ms", u.created_at_ms},
+    };
+    out << j.dump(2) << "\n";
+  } else {
+    out << "user_id: " << u.user_id << "\n"
+        << "username: " << u.username << "\n"
+        << "status: " << u.status << "\n"
+        << "totp_enabled: " << (u.totp_enabled ? "true" : "false") << "\n"
+        << "remaining_recovery_codes: " << remaining_codes << "\n"
+        << "identity_ed25519_pub: " << bytes_to_hex(u.identity_ed25519_pub) << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts,
+                                    const OutputStyle& style,
+                                    std::ostream& out,
+                                    std::ostream& err) {
+  if (opts.user_id.empty() || (opts.status != "active" && opts.status != "disabled")) {
+    err << style.err_tag() << "--user-id and --status (active|disabled) are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto st = store->update_user_status(opts.user_id, opts.status);
+  if (!st.ok()) {
+    err << style.err_tag() << "update user status failed: " << st.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    out << nlohmann::json{{"user_id", opts.user_id}, {"status", opts.status}}.dump(2) << "\n";
+  } else {
+    out << style.ok_tag() << "Updated user " << opts.user_id << " status -> " << opts.status << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_user_reset_recovery_codes(const UserResetRecoveryCodesOptions& opts,
+                                              const OutputStyle& style,
+                                              std::ostream& out,
+                                              std::ostream& err) {
+  if (opts.user_id.empty() || opts.count == 0) {
+    err << style.err_tag() << "--user-id and --count (>0) are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  server::auth::AuthenticationService auth(*store);
+  const auto res = auth.provision_totp_recovery_codes(opts.user_id, opts.count);
+  if (!res.ok()) {
+    err << style.err_tag() << "reset recovery codes failed: " << res.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    out << nlohmann::json{{"user_id", opts.user_id}, {"recovery_codes", *res.value}}.dump(2) << "\n";
+  } else {
+    out << style.ok_tag() << "Provisioned " << res.value->size()
+        << " single-use recovery codes for " << opts.user_id << ":\n";
+    for (const auto& c : *res.value) {
+      out << "  " << c << "\n";
+    }
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_device_list(const DeviceListOptions& opts,
+                                const OutputStyle& style,
+                                std::ostream& out,
+                                std::ostream& err) {
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  std::string resolve_err;
+  const std::string uid = resolve_user_id_unlocked(*store, opts.user_id, opts.username, &resolve_err);
+  if (uid.empty()) {
+    err << style.err_tag() << resolve_err << "\n";
+    return opts.user_id.empty() && opts.username.empty() ? CliExitCode::InvalidArguments
+                                                         : CliExitCode::RuntimeError;
+  }
+
+  const auto devs = store->list_active_devices(uid);
+  if (!devs.ok()) {
+    err << style.err_tag() << "list devices failed: " << devs.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& d : *devs.value) {
+      arr.push_back({
+          {"device_id", d.device_id},
+          {"user_id", d.user_id},
+          {"device_name", d.device_name},
+          {"last_seen_ms", d.last_seen_ms},
+          {"created_at_ms", d.created_at_ms},
+      });
+    }
+    out << arr.dump(2) << "\n";
+  } else {
+    out << "DEVICE_ID\tNAME\tLAST_SEEN_MS\n";
+    for (const auto& d : *devs.value) {
+      out << d.device_id << "\t" << d.device_name << "\t" << d.last_seen_ms << "\n";
+    }
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_device_revoke(const DeviceRevokeOptions& opts,
+                                  const OutputStyle& style,
+                                  std::ostream& out,
+                                  std::ostream& err) {
+  if (opts.user_id.empty() || opts.device_id.empty()) {
+    err << style.err_tag() << "--user-id and --device-id are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  server::auth::AuthenticationService auth(*store);
+  const auto st = auth.revoke_user_device(opts.user_id, opts.device_id, current_utc_ms());
+  if (!st.ok()) {
+    err << style.err_tag() << "revoke device failed: " << st.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    out << nlohmann::json{{"user_id", opts.user_id}, {"device_id", opts.device_id}, {"revoked", true}}.dump(2) << "\n";
+  } else {
+    out << style.ok_tag() << "Revoked device " << opts.device_id << " for user " << opts.user_id << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_create(const ChatCreateOptions& opts,
+                                const OutputStyle& style,
+                                std::ostream& out,
+                                std::ostream& err) {
+  if (opts.title.empty()) {
+    err << style.err_tag() << "--title is required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  if (opts.chat_type != "direct" && opts.chat_type != "group" &&
+      opts.chat_type != "public_channel" && opts.chat_type != "private_room") {
+    err << style.err_tag() << "invalid --type (expected direct|group|public_channel|private_room)\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const int64_t now = current_utc_ms();
+  server::storage::ChatRecord chat;
+  chat.chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  chat.chat_type = opts.chat_type;
+  chat.title = opts.title;
+  chat.current_epoch = 1;
+  chat.retention_days_override = opts.retention_days_override;
+  chat.created_at_ms = now;
+
+  if (auto st = store->create_chat(chat); !st.ok()) {
+    err << style.err_tag() << "create chat failed: " << st.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (!opts.owner_user_id.empty()) {
+    if (!PrefixedUuidV7::parse_expecting(opts.owner_user_id, EntityPrefix::User).has_value()) {
+      err << style.err_tag() << "invalid --owner (expected u_<uuidv7>)\n";
+      return CliExitCode::InvalidArguments;
+    }
+    server::storage::ChatMemberRecord owner;
+    owner.chat_id = chat.chat_id;
+    owner.principal_id = opts.owner_user_id;
+    owner.role = ChatRole::Owner;
+    owner.permission_mask = default_permission_mask(ChatRole::Owner);
+    owner.joined_epoch = 1;
+    owner.join_state = "active";
+    owner.updated_at_ms = now;
+    if (auto st = store->upsert_chat_member(owner); !st.ok()) {
+      err << style.err_tag() << "failed to add owner member: " << st.message << "\n";
+      return CliExitCode::RuntimeError;
+    }
+  }
+
+  if (style.json_output) {
+    nlohmann::json j = {
+        {"chat_id", chat.chat_id},
+        {"chat_type", chat.chat_type},
+        {"title", chat.title},
+        {"current_epoch", chat.current_epoch},
+        {"created_at_ms", chat.created_at_ms},
+    };
+    if (chat.retention_days_override.has_value()) {
+      j["retention_days_override"] = *chat.retention_days_override;
+    }
+    out << j.dump(2) << "\n";
+  } else {
+    out << style.ok_tag() << "Created Track A chat " << chat.chat_id << " (" << chat.title << ")\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_info(const ChatInfoOptions& opts,
+                              const OutputStyle& style,
+                              std::ostream& out,
+                              std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto res = store->find_chat(opts.chat_id);
+  if (!res.ok()) {
+    err << style.err_tag() << "chat not found: " << opts.chat_id << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  const auto& c = *res.value;
+  if (style.json_output) {
+    nlohmann::json j = {
+        {"chat_id", c.chat_id},
+        {"chat_type", c.chat_type},
+        {"title", c.title},
+        {"current_epoch", c.current_epoch},
+        {"created_at_ms", c.created_at_ms},
+    };
+    if (c.retention_days_override.has_value()) {
+      j["retention_days_override"] = *c.retention_days_override;
+    } else {
+      j["retention_days_override"] = nullptr;
+    }
+    out << j.dump(2) << "\n";
+  } else {
+    out << "chat_id: " << c.chat_id << "\n"
+        << "chat_type: " << c.chat_type << "\n"
+        << "title: " << c.title << "\n"
+        << "current_epoch: " << c.current_epoch << "\n"
+        << "retention_days_override: "
+        << (c.retention_days_override.has_value() ? std::to_string(*c.retention_days_override) : "default")
+        << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_members(const ChatMembersOptions& opts,
+                                 const OutputStyle& style,
+                                 std::ostream& out,
+                                 std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto res = store->list_active_chat_members(opts.chat_id);
+  if (!res.ok()) {
+    err << style.err_tag() << "list members failed: " << res.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& m : *res.value) {
+      arr.push_back({
+          {"principal_id", m.principal_id},
+          {"role", std::string(role_to_string(m.role))},
+          {"permission_mask", m.permission_mask},
+          {"joined_epoch", m.joined_epoch},
+          {"join_state", m.join_state},
+      });
+    }
+    out << arr.dump(2) << "\n";
+  } else {
+    out << "PRINCIPAL_ID\tROLE\tJOINED_EPOCH\tSTATE\n";
+    for (const auto& m : *res.value) {
+      out << m.principal_id << "\t" << role_to_string(m.role) << "\t" << m.joined_epoch << "\t"
+          << m.join_state << "\n";
+    }
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_add_member(const ChatAddMemberOptions& opts,
+                                    const OutputStyle& style,
+                                    std::ostream& out,
+                                    std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  const auto role = parse_chat_role(opts.role);
+  if (!role.has_value()) {
+    err << style.err_tag() << "invalid --role (expected owner|admin|moderator|member|guest)\n";
+    return CliExitCode::InvalidArguments;
+  }
+  const auto parsed_p = PrefixedUuidV7::parse(opts.principal_id);
+  if (!parsed_p.has_value() || (!parsed_p->is_registered_user() && !parsed_p->is_guest())) {
+    err << style.err_tag() << "invalid --principal-id (expected u_<uuidv7> or g_<uuidv7>)\n";
+    return CliExitCode::InvalidArguments;
+  }
+  if (parsed_p->is_guest() && *role != ChatRole::Guest) {
+    err << style.err_tag() << "guests can only be assigned the 'guest' role\n";
+    return CliExitCode::PolicyOrTrackViolation;
+  }
+
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto chat = store->find_chat(opts.chat_id);
+  if (!chat.ok()) {
+    err << style.err_tag() << "chat not found: " << opts.chat_id << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  server::storage::ChatMemberRecord m;
+  m.chat_id = opts.chat_id;
+  m.principal_id = opts.principal_id;
+  m.role = *role;
+  m.permission_mask = default_permission_mask(*role);
+  m.joined_epoch = chat.value->current_epoch;
+  m.join_state = "active";
+  m.updated_at_ms = current_utc_ms();
+
+  if (auto st = store->upsert_chat_member(m); !st.ok()) {
+    err << style.err_tag() << "add member failed: " << st.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    out << nlohmann::json{{"chat_id", m.chat_id},
+                          {"principal_id", m.principal_id},
+                          {"role", std::string(role_to_string(m.role))},
+                          {"joined_epoch", m.joined_epoch}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Added " << m.principal_id << " to " << m.chat_id << " as "
+        << role_to_string(m.role) << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_kick(const ChatKickOptions& opts,
+                              const OutputStyle& style,
+                              std::ostream& out,
+                              std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  if (opts.actor_user_id.empty() || opts.target_principal_id.empty()) {
+    err << style.err_tag() << "--actor and --target are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  server::track_a::TrackAChatService svc(*store, Ed25519KeyPair::generate());
+  const auto res = svc.kick_member_and_rotate_epoch(
+      opts.chat_id, opts.actor_user_id, opts.target_principal_id, current_utc_ms());
+  if (!res.ok()) {
+    err << style.err_tag() << "kick failed: " << res.status.message << "\n";
+    return res.status.code == shared::protocol::ProtocolErrorCode::Forbidden
+               ? CliExitCode::PolicyOrTrackViolation
+               : CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    out << nlohmann::json{{"chat_id", opts.chat_id},
+                          {"kicked", opts.target_principal_id},
+                          {"new_epoch", *res.value}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Kicked " << opts.target_principal_id << " from " << opts.chat_id
+        << "; rotated to epoch " << *res.value << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_set_retention(const ChatSetRetentionOptions& opts,
+                                       const OutputStyle& style,
+                                       std::ostream& out,
+                                       std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  if (!opts.clear_override && !opts.retention_days.has_value()) {
+    err << style.err_tag() << "specify --days <N> or --clear\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const std::optional<uint32_t> val = opts.clear_override ? std::nullopt : opts.retention_days;
+  const auto st = store->update_chat_retention_override(opts.chat_id, val);
+  if (!st.ok()) {
+    err << style.err_tag() << "update retention failed: " << st.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    nlohmann::json j = {{"chat_id", opts.chat_id}};
+    if (val.has_value()) j["retention_days_override"] = *val;
+    else j["retention_days_override"] = nullptr;
+    out << j.dump(2) << "\n";
+  } else {
+    out << style.ok_tag() << "Updated retention override for " << opts.chat_id << " -> "
+        << (val.has_value() ? std::to_string(*val) + " days" : "default") << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts,
+                                const OutputStyle& style,
+                                std::ostream& out,
+                                std::ostream& err) {
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto pol = store->get_policy();
+  if (!pol.ok()) {
+    err << style.err_tag() << "policy not found: " << pol.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto& p = *pol.value;
+  if (style.json_output) {
+    out << nlohmann::json{
+               {"guest_enabled", p.guest_enabled},
+               {"guest_ttl_sec", p.guest_ttl_sec},
+               {"default_retention_days", p.default_retention_days},
+               {"max_retention_days", p.max_retention_days},
+               {"active_audit_key_version", p.active_audit_key_version},
+               {"active_tak_pub", bytes_to_hex(p.active_tak_pub)},
+               {"updated_at_ms", p.updated_at_ms},
+           }
+               .dump(2)
+        << "\n";
+  } else {
+    out << "guest_enabled: " << (p.guest_enabled ? "true" : "false") << "\n"
+        << "guest_ttl_sec: " << p.guest_ttl_sec << "\n"
+        << "default_retention_days: " << p.default_retention_days << "\n"
+        << "max_retention_days: " << p.max_retention_days << "\n"
+        << "active_audit_key_version: " << p.active_audit_key_version << "\n"
+        << "active_tak_pub: " << bytes_to_hex(p.active_tak_pub) << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_policy_set(const PolicySetOptions& opts,
+                               const OutputStyle& style,
+                               std::ostream& out,
+                               std::ostream& err) {
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  auto pol = store->get_policy();
+  if (!pol.ok()) {
+    err << style.err_tag() << "policy not initialized (run `teleneko init` first)\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  auto p = *pol.value;
+  if (opts.guest_enabled.has_value()) p.guest_enabled = *opts.guest_enabled;
+  if (opts.guest_ttl_sec.has_value()) p.guest_ttl_sec = *opts.guest_ttl_sec;
+  if (opts.default_retention_days.has_value()) p.default_retention_days = *opts.default_retention_days;
+  if (opts.max_retention_days.has_value()) p.max_retention_days = *opts.max_retention_days;
+  if (p.default_retention_days > p.max_retention_days) {
+    err << style.err_tag() << "default_retention_days cannot exceed max_retention_days\n";
+    return CliExitCode::InvalidArguments;
+  }
+  p.updated_at_ms = current_utc_ms();
+
+  if (auto st = store->upsert_policy(p); !st.ok()) {
+    err << style.err_tag() << "update policy failed: " << st.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    out << nlohmann::json{
+               {"guest_enabled", p.guest_enabled},
+               {"guest_ttl_sec", p.guest_ttl_sec},
+               {"default_retention_days", p.default_retention_days},
+               {"max_retention_days", p.max_retention_days},
+               {"updated_at_ms", p.updated_at_ms},
+           }
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Updated server policy (guest=" << (p.guest_enabled ? "on" : "off")
+        << ", retention=" << p.default_retention_days << "/" << p.max_retention_days << "d)\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_audit_list(const AuditListOptions& opts,
+                               const OutputStyle& style,
+                               std::ostream& out,
+                               std::ostream& err) {
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto logs = store->list_audit_logs(opts.limit);
+  if (!logs.ok()) {
+    err << style.err_tag() << "list audit logs failed: " << logs.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& l : *logs.value) {
+      arr.push_back({
+          {"audit_id", l.audit_id},
+          {"actor_id", l.actor_id},
+          {"actor_kind", l.actor_kind},
+          {"action_type", l.action_type},
+          {"target_chat_id", l.target_chat_id.value_or("")},
+          {"target_entity_id", l.target_entity_id.value_or("")},
+          {"entry_hash", bytes_to_hex(l.entry_hash)},
+          {"created_at_ms", l.created_at_ms},
+      });
+    }
+    out << arr.dump(2) << "\n";
+  } else {
+    out << "AUDIT_ID\tACTOR_KIND\tACTOR_ID\tACTION\tTARGET_CHAT\tCREATED_AT_MS\n";
+    for (const auto& l : *logs.value) {
+      out << l.audit_id << "\t" << l.actor_kind << "\t" << l.actor_id << "\t" << l.action_type
+          << "\t" << l.target_chat_id.value_or("-") << "\t" << l.created_at_ms << "\n";
+    }
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts,
+                                       const OutputStyle& style,
+                                       std::ostream& out,
+                                       std::ostream& err) {
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto logs = store->list_audit_logs(opts.limit);
+  if (!logs.ok()) {
+    err << style.err_tag() << "failed to read audit logs: " << logs.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  // Recompute every entry_hash over Canonical("teleneko.v1.audit.log").
+  size_t verified = 0;
+  for (const auto& rec : *logs.value) {
+    shared::protocol::CanonicalSerializer ser("teleneko.v1.audit.log");
+    ser.write_string(rec.audit_id);
+    ser.write_string(rec.actor_id);
+    ser.write_string(rec.actor_kind);
+    ser.write_string(rec.action_type);
+    ser.write_string(rec.target_chat_id.value_or(""));
+    ser.write_string(rec.target_entity_id.value_or(""));
+    ser.write_string(rec.metadata_json);
+    ser.write_fixed_bytes(rec.prev_log_hash);
+    ser.write_i64(rec.created_at_ms);
+    const auto expected = shared::crypto::sha256_digest(ser.span());
+    if (expected != rec.entry_hash) {
+      if (style.json_output) {
+        out << nlohmann::json{{"valid", false}, {"tampered_audit_id", rec.audit_id}}.dump(2) << "\n";
+      } else {
+        err << style.err_tag() << "Audit log hash mismatch detected at " << rec.audit_id << "\n";
+      }
+      return CliExitCode::PolicyOrTrackViolation;
+    }
+    ++verified;
+  }
+
+  if (style.json_output) {
+    out << nlohmann::json{{"valid", true}, {"verified_entries", verified}}.dump(2) << "\n";
+  } else {
+    out << style.ok_tag() << "Verified " << verified << " audit log entries (intact)\n";
+  }
+  return CliExitCode::Ok;
+}
+
+}  // namespace teleneko::cli

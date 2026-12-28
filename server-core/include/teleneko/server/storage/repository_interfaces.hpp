@@ -215,6 +215,8 @@ class ITrackAStore {
   virtual StorageStatus create_user(const UserRecord& user) = 0;
   virtual StorageResult<UserRecord> find_user_by_id(std::string_view user_id) = 0;
   virtual StorageResult<UserRecord> find_user_by_username(std::string_view username) = 0;
+  virtual StorageResult<std::vector<UserRecord>> list_users(uint32_t limit) = 0;
+  virtual StorageStatus update_user_status(std::string_view user_id, std::string_view status) = 0;
   virtual StorageStatus update_user_totp_step(std::string_view user_id, int64_t last_step) = 0;
   virtual StorageStatus update_user_recovery_codes_json(
       std::string_view user_id,
@@ -234,6 +236,9 @@ class ITrackAStore {
   virtual StorageResult<std::vector<ChatMemberRecord>> list_active_chat_members(
       std::string_view chat_id) = 0;
   virtual StorageResult<uint64_t> increment_chat_epoch(std::string_view chat_id) = 0;
+  virtual StorageStatus update_chat_retention_override(
+      std::string_view chat_id,
+      std::optional<uint32_t> retention_days) = 0;
   virtual StorageStatus set_chat_announcement(std::string_view chat_id,
                                               std::string_view announcement_id,
                                               const std::vector<uint8_t>& blob,

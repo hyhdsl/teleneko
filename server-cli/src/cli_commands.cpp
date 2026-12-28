@@ -3,21 +3,17 @@
 #include <CLI/CLI.hpp>
 #include <sqlite3.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
-#include <chrono>
-#include <cstdlib>
 #include <fstream>
-#include <sstream>
+#include <nlohmann/json.hpp>
 #include <vector>
 
+#include "cli_admin_commands.hpp"
 #include "teleneko/server/audit/offline_audit_decryptor.hpp"
 #include "teleneko/server/policy/retention_policy_engine.hpp"
-#include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
 #include "teleneko/server/track_a/cas_media_storage.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
-#include "teleneko/shared/crypto/secure_byte_buffer.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
 
@@ -25,96 +21,59 @@ namespace teleneko::cli {
 
 namespace {
 
-int64_t current_utc_ms() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
-
-std::string load_text_file(const std::filesystem::path& path) {
-  std::ifstream ifs(path);
-  if (!ifs) return {};
-  std::ostringstream oss;
-  oss << ifs.rdbuf();
-  return oss.str();
-}
-
-std::string bytes_to_hex(std::span<const uint8_t> data) {
-  static constexpr char kHex[] = "0123456789abcdef";
-  std::string out;
-  out.reserve(data.size() * 2);
-  for (uint8_t b : data) {
-    out.push_back(kHex[(b >> 4U) & 0x0FU]);
-    out.push_back(kHex[b & 0x0FU]);
+StoreConnectionConfig merge_conn(StoreConnectionConfig base,
+                                 const std::filesystem::path& legacy_db,
+                                 const std::filesystem::path& legacy_media) {
+  if (base.sqlite_db_path.empty() && !legacy_db.empty()) {
+    base.sqlite_db_path = legacy_db;
   }
-  return out;
-}
-
-std::optional<shared::crypto::SecureByteBuffer> hex_to_secure_bytes(std::string_view hex) {
-  // Trim trailing whitespace/newlines
-  while (!hex.empty() && (hex.back() == '\n' || hex.back() == '\r' || hex.back() == ' ')) {
-    hex.remove_suffix(1);
+  if (base.media_root.empty() && !legacy_media.empty()) {
+    base.media_root = legacy_media;
   }
-  if ((hex.size() % 2) != 0 || hex.empty()) return std::nullopt;
-  shared::crypto::SecureByteBuffer buf(hex.size() / 2);
-  auto nibble = [](char c) -> int {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
-  };
-  for (size_t i = 0; i < buf.size(); ++i) {
-    const int hi = nibble(hex[2 * i]);
-    const int lo = nibble(hex[2 * i + 1]);
-    if (hi < 0 || lo < 0) return std::nullopt;
-    buf.data()[i] = static_cast<uint8_t>((hi << 4) | lo);
-  }
-  return buf;
+  base.apply_env_defaults();
+  return base;
 }
 
 }  // namespace
-
-bool detect_ansi_enabled() noexcept {
-  if (std::getenv("NO_COLOR") != nullptr) {
-    return false;
-  }
-  return isatty(STDOUT_FILENO) == 1;
-}
 
 CliExitCode run_cmd_init(const InitOptions& opts,
                          const OutputStyle& style,
                          std::ostream& out,
                          std::ostream& err) {
-  if (opts.db_path.empty() || opts.offline_tak_priv_out.empty()) {
-    err << style.err_tag() << "--db and --tak-priv-out are required\n";
+  const auto conn = merge_conn(opts.conn, opts.db_path, opts.media_root);
+  if ((!conn.uses_mysql() && conn.sqlite_db_path.empty()) || opts.offline_tak_priv_out.empty()) {
+    err << style.err_tag() << "--db (or --mysql-host) and --tak-priv-out are required\n";
     return CliExitCode::InvalidArguments;
   }
 
   std::error_code ec;
-  if (opts.db_path.has_parent_path()) {
-    std::filesystem::create_directories(opts.db_path.parent_path(), ec);
+  if (!conn.uses_mysql() && conn.sqlite_db_path.has_parent_path()) {
+    std::filesystem::create_directories(conn.sqlite_db_path.parent_path(), ec);
   }
-  if (!opts.media_root.empty()) {
-    std::filesystem::create_directories(opts.media_root / "blobs", ec);
+  if (!conn.media_root.empty()) {
+    std::filesystem::create_directories(conn.media_root / "blobs", ec);
   }
   if (opts.offline_tak_priv_out.has_parent_path()) {
     std::filesystem::create_directories(opts.offline_tak_priv_out.parent_path(), ec);
   }
 
   const std::filesystem::path mig_path =
-      std::filesystem::path(TELENEKO_MIGRATIONS_DIR) / "sqlite/0001_initial_track_a_schema.sql";
+      std::filesystem::path(TELENEKO_MIGRATIONS_DIR) /
+      (conn.uses_mysql() ? "mysql/0001_initial_track_a_schema.sql"
+                         : "sqlite/0001_initial_track_a_schema.sql");
   const std::string mig_sql = load_text_file(mig_path);
   if (mig_sql.empty()) {
     err << style.err_tag() << "failed to read migration SQL: " << mig_path.string() << "\n";
     return CliExitCode::RuntimeError;
   }
 
-  server::storage::SqliteTrackAStore store(opts.db_path.string());
-  if (!store.is_open()) {
-    err << style.err_tag() << "failed to open SQLite database: " << opts.db_path.string() << "\n";
+  std::string open_err;
+  auto store = open_track_a_store(conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
     return CliExitCode::RuntimeError;
   }
-  if (auto st = store.apply_migrations(mig_sql); !st.ok()) {
+  if (auto st = store->apply_migrations(mig_sql); !st.ok()) {
     err << style.err_tag() << "migration failed: " << st.message << "\n";
     return CliExitCode::RuntimeError;
   }
@@ -141,15 +100,30 @@ CliExitCode run_cmd_init(const InitOptions& opts,
   pol.active_audit_key_version = 1;
   pol.active_tak_pub = tak_kp.public_key;
   pol.updated_at_ms = current_utc_ms();
-  if (auto st = store.upsert_policy(pol); !st.ok()) {
+  if (auto st = store->upsert_policy(pol); !st.ok()) {
     err << style.err_tag() << "failed to store initial server_policies: " << st.message << "\n";
     return CliExitCode::RuntimeError;
   }
 
-  out << style.ok_tag() << "Initialized Track A database at " << opts.db_path.string() << "\n";
-  out << style.ok_tag() << "TAK_pub (v1): " << bytes_to_hex(tak_kp.public_key) << "\n";
-  out << style.warn_tag() << "Move offline TAK_priv (" << opts.offline_tak_priv_out.string()
-      << ") to air-gapped storage before starting server-core.\n";
+  if (style.json_output) {
+    out << nlohmann::json{
+               {"backend", conn.uses_mysql() ? "mysql" : "sqlite"},
+               {"target", conn.uses_mysql() ? conn.mysql_host : conn.sqlite_db_path.string()},
+               {"audit_key_version", 1},
+               {"tak_pub", bytes_to_hex(tak_kp.public_key)},
+               {"tak_priv_path", opts.offline_tak_priv_out.string()},
+           }
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Initialized Track A database ("
+        << (conn.uses_mysql() ? ("mysql://" + conn.mysql_host + "/" + conn.mysql_db)
+                              : conn.sqlite_db_path.string())
+        << ")\n";
+    out << style.ok_tag() << "TAK_pub (v1): " << bytes_to_hex(tak_kp.public_key) << "\n";
+    out << style.warn_tag() << "Move offline TAK_priv (" << opts.offline_tak_priv_out.string()
+        << ") to air-gapped storage before starting server-core.\n";
+  }
   return CliExitCode::Ok;
 }
 
@@ -157,7 +131,13 @@ CliExitCode run_cmd_backup(const BackupOptions& opts,
                            const OutputStyle& style,
                            std::ostream& out,
                            std::ostream& err) {
-  if (opts.db_path.empty() || opts.output_dir.empty()) {
+  const auto conn = merge_conn(opts.conn, opts.db_path, opts.media_root);
+  if (conn.uses_mysql()) {
+    err << style.err_tag()
+        << "SQLite online backup does not apply to MySQL; use mysqldump --single-transaction + CAS sync\n";
+    return CliExitCode::InvalidArguments;
+  }
+  if (conn.sqlite_db_path.empty() || opts.output_dir.empty()) {
     err << style.err_tag() << "--db and --out are required\n";
     return CliExitCode::InvalidArguments;
   }
@@ -168,7 +148,7 @@ CliExitCode run_cmd_backup(const BackupOptions& opts,
 
   sqlite3* src = nullptr;
   sqlite3* dst = nullptr;
-  if (sqlite3_open_v2(opts.db_path.c_str(), &src, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+  if (sqlite3_open_v2(conn.sqlite_db_path.c_str(), &src, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
     err << style.err_tag() << "failed to open source DB\n";
     if (src) sqlite3_close(src);
     return CliExitCode::RuntimeError;
@@ -180,7 +160,6 @@ CliExitCode run_cmd_backup(const BackupOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
-  // Consistent snapshot via SQLite Online Backup API.
   sqlite3_backup* backup = sqlite3_backup_init(dst, "main", src, "main");
   if (backup == nullptr) {
     err << style.err_tag() << "sqlite3_backup_init failed\n";
@@ -198,8 +177,8 @@ CliExitCode run_cmd_backup(const BackupOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
-  if (!opts.media_root.empty() && std::filesystem::exists(opts.media_root / "blobs", ec)) {
-    std::filesystem::copy(opts.media_root / "blobs",
+  if (!conn.media_root.empty() && std::filesystem::exists(conn.media_root / "blobs", ec)) {
+    std::filesystem::copy(conn.media_root / "blobs",
                           opts.output_dir / "blobs",
                           std::filesystem::copy_options::recursive |
                               std::filesystem::copy_options::overwrite_existing,
@@ -210,7 +189,13 @@ CliExitCode run_cmd_backup(const BackupOptions& opts,
     }
   }
 
-  out << style.ok_tag() << "Backup completed: " << opts.output_dir.string() << "\n";
+  if (style.json_output) {
+    out << nlohmann::json{{"backup_dir", opts.output_dir.string()}, {"db_file", dst_db_path.string()}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Backup completed: " << opts.output_dir.string() << "\n";
+  }
   return CliExitCode::Ok;
 }
 
@@ -230,13 +215,16 @@ CliExitCode run_cmd_prune(const PruneOptions& opts,
     return CliExitCode::InvalidArguments;
   }
 
-  server::storage::SqliteTrackAStore store(opts.db_path.string());
-  if (!store.is_open()) {
-    err << style.err_tag() << "failed to open DB\n";
+  const auto conn = merge_conn(opts.conn, opts.db_path, opts.media_root);
+  std::string open_err;
+  auto store = open_track_a_store(conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
     return CliExitCode::RuntimeError;
   }
-  const auto pol = store.get_policy();
-  const auto chat = store.find_chat(opts.chat_id);
+
+  const auto pol = store->get_policy();
+  const auto chat = store->find_chat(opts.chat_id);
   if (!pol.ok() || !chat.ok()) {
     err << style.err_tag() << "policy or chat not found\n";
     return CliExitCode::RuntimeError;
@@ -248,15 +236,15 @@ CliExitCode run_cmd_prune(const PruneOptions& opts,
   const int64_t cutoff_ms = server::policy::RetentionPolicyEngine::compute_effective_cutoff_ms(
       now_ms, cfg, chat.value->retention_days_override);
 
-  const auto pruned_msgs = store.prune_expired_messages(opts.chat_id, cutoff_ms);
+  const auto pruned_msgs = store->prune_expired_messages(opts.chat_id, cutoff_ms);
   if (!pruned_msgs.ok()) {
     err << style.err_tag() << "prune messages failed: " << pruned_msgs.status.message << "\n";
     return CliExitCode::RuntimeError;
   }
 
   uint64_t reclaimed_blobs = 0;
-  if (!opts.media_root.empty()) {
-    server::track_a::CasMediaStorage cas(opts.media_root, store);
+  if (!conn.media_root.empty()) {
+    server::track_a::CasMediaStorage cas(conn.media_root, *store);
     const auto gc = cas.prune_unreferenced_blobs();
     if (!gc.ok()) {
       err << style.err_tag() << "CAS GC failed: " << gc.status.message << "\n";
@@ -265,8 +253,16 @@ CliExitCode run_cmd_prune(const PruneOptions& opts,
     reclaimed_blobs = *gc.value;
   }
 
-  out << style.ok_tag() << "Pruned " << *pruned_msgs.value << " expired messages and reclaimed "
-      << reclaimed_blobs << " unreferenced CAS blobs\n";
+  if (style.json_output) {
+    out << nlohmann::json{{"chat_id", opts.chat_id},
+                          {"pruned_messages", *pruned_msgs.value},
+                          {"reclaimed_blobs", reclaimed_blobs}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Pruned " << *pruned_msgs.value << " expired messages and reclaimed "
+        << reclaimed_blobs << " unreferenced CAS blobs\n";
+  }
   return CliExitCode::Ok;
 }
 
@@ -295,13 +291,15 @@ CliExitCode run_cmd_audit_decrypt(const AuditDecryptOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
-  server::storage::SqliteTrackAStore store(opts.db_path.string());
-  if (!store.is_open()) {
-    err << style.err_tag() << "failed to open DB\n";
+  const auto conn = merge_conn(opts.conn, opts.db_path, {});
+  std::string open_err;
+  auto store = open_track_a_store(conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
     return CliExitCode::RuntimeError;
   }
 
-  const auto retained = store.fetch_retained_message(opts.chat_id, opts.message_id);
+  const auto retained = store->fetch_retained_message(opts.chat_id, opts.message_id);
   if (!retained.ok()) {
     err << style.err_tag() << "retained message not found\n";
     return CliExitCode::RuntimeError;
@@ -314,56 +312,220 @@ CliExitCode run_cmd_audit_decrypt(const AuditDecryptOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
-  server::track_a::TrackAChatService audit_recorder(store, shared::crypto::Ed25519KeyPair::generate());
+  server::track_a::TrackAChatService audit_recorder(*store, shared::crypto::Ed25519KeyPair::generate());
   (void)audit_recorder.record_audit_event(
       opts.operator_id, "cli", "CLI_AUDIT_DECRYPT_RETAINED",
       opts.chat_id, opts.message_id,
       "{\"recall_event_id\":\"" + retained.value->recall_event_id + "\"}",
       current_utc_ms());
 
-  out << std::string_view(reinterpret_cast<const char*>(plaintext->data()), plaintext->size())
-      << "\n";
+  const std::string pt_str(reinterpret_cast<const char*>(plaintext->data()), plaintext->size());
   plaintext->wipe();
+  if (style.json_output) {
+    out << nlohmann::json{{"chat_id", opts.chat_id},
+                          {"message_id", opts.message_id},
+                          {"plaintext", pt_str}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << pt_str << "\n";
+  }
   return CliExitCode::Ok;
 }
 
 int run_cli_argv(int argc,
                  const char* const* argv,
-                 const OutputStyle& style,
+                 const OutputStyle& base_style,
                  std::ostream& out,
                  std::ostream& err) {
-  CLI::App app{"teleneko server administration CLI"};
+  CLI::App app{"teleneko — production server operations & audit CLI"};
   app.require_subcommand(1);
+  app.fallthrough(true);
 
+  StoreConnectionConfig global_conn;
+  bool json_flag = base_style.json_output;
+  app.add_option("--db", global_conn.sqlite_db_path, "SQLite Track A database path (env: TELENEKO_DB)");
+  app.add_option("--mysql-host", global_conn.mysql_host, "MySQL 8.0 host (env: TELENEKO_MYSQL_HOST)");
+  app.add_option("--mysql-port", global_conn.mysql_port, "MySQL 8.0 port (default: 3306)");
+  app.add_option("--mysql-user", global_conn.mysql_user, "MySQL 8.0 user (default: teleneko)");
+  app.add_option("--mysql-password", global_conn.mysql_password, "MySQL 8.0 password");
+  app.add_option("--mysql-db", global_conn.mysql_db, "MySQL 8.0 database name (default: teleneko)");
+  app.add_option("--media-root", global_conn.media_root, "Track A CAS media root directory (env: TELENEKO_MEDIA_ROOT)");
+  app.add_flag("--json", json_flag, "Emit machine-readable JSON output");
+
+  // --- Top-level lifecycle commands ---
   InitOptions init_opts;
   auto* cmd_init = app.add_subcommand("init", "Initialize Track A database and offline TAK keypair");
-  cmd_init->add_option("--db", init_opts.db_path, "SQLite database path")->required();
-  cmd_init->add_option("--media-root", init_opts.media_root, "CAS media root directory");
+  cmd_init->fallthrough(true);
   cmd_init->add_option("--tak-priv-out", init_opts.offline_tak_priv_out, "Output path for offline TAK_priv")->required();
   cmd_init->add_flag("--guest-enabled", init_opts.guest_enabled, "Enable Track A guest leases");
+  cmd_init->add_option("--guest-ttl", init_opts.guest_ttl_sec, "Guest lease TTL in seconds");
   cmd_init->add_option("--default-retention-days", init_opts.default_retention_days, "Default retention days");
   cmd_init->add_option("--max-retention-days", init_opts.max_retention_days, "Max retention days");
 
   BackupOptions backup_opts;
-  auto* cmd_backup = app.add_subcommand("backup", "Consistent online backup of Track A DB and CAS media");
-  cmd_backup->add_option("--db", backup_opts.db_path, "Source SQLite DB path")->required();
-  cmd_backup->add_option("--media-root", backup_opts.media_root, "CAS media root directory");
+  auto* cmd_backup = app.add_subcommand("backup", "Consistent online backup of SQLite Track A DB and CAS media");
+  cmd_backup->fallthrough(true);
   cmd_backup->add_option("--out", backup_opts.output_dir, "Backup output directory")->required();
 
   PruneOptions prune_opts;
   auto* cmd_prune = app.add_subcommand("prune", "Prune expired Track A messages and unreferenced CAS blobs");
-  cmd_prune->add_option("--db", prune_opts.db_path, "SQLite DB path")->required();
-  cmd_prune->add_option("--media-root", prune_opts.media_root, "CAS media root directory");
+  cmd_prune->fallthrough(true);
   cmd_prune->add_option("--chat-id", prune_opts.chat_id, "Target Track A chat ID (c_<uuidv7>)")->required();
   cmd_prune->add_option("--now-ms", prune_opts.now_ms, "Override UTC epoch ms (optional)");
 
-  AuditDecryptOptions audit_opts;
-  auto* cmd_audit = app.add_subcommand("audit-decrypt", "Offline decryption of retained Track A message");
-  cmd_audit->add_option("--db", audit_opts.db_path, "SQLite DB path")->required();
-  cmd_audit->add_option("--tak-priv", audit_opts.offline_tak_priv_path, "Offline TAK_priv hex file")->required();
-  cmd_audit->add_option("--chat-id", audit_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
-  cmd_audit->add_option("--message-id", audit_opts.message_id, "Retained message ID (m_<uuidv7>)")->required();
-  cmd_audit->add_option("--operator-id", audit_opts.operator_id, "Operator ID recorded in audit_logs");
+  // --- user command tree ---
+  auto* grp_user = app.add_subcommand("user", "Manage registered Track A/B user accounts");
+  grp_user->require_subcommand(1);
+  grp_user->fallthrough(true);
+
+  UserCreateOptions user_create_opts;
+  auto* cmd_user_create = grp_user->add_subcommand("create", "Create a registered user account");
+  cmd_user_create->fallthrough(true);
+  cmd_user_create->add_option("--username", user_create_opts.username, "Unique username")->required();
+  cmd_user_create->add_option("--password", user_create_opts.password, "Account password")->required();
+  cmd_user_create->add_flag("--enable-totp", user_create_opts.enable_totp, "Enable TOTP 2FA and generate recovery codes");
+  cmd_user_create->add_option("--recovery-codes", user_create_opts.recovery_code_count, "Number of recovery codes to generate");
+
+  UserListOptions user_list_opts;
+  auto* cmd_user_list = grp_user->add_subcommand("list", "List registered users");
+  cmd_user_list->fallthrough(true);
+  cmd_user_list->add_option("--limit", user_list_opts.limit, "Maximum users to list");
+
+  UserInfoOptions user_info_opts;
+  auto* cmd_user_info = grp_user->add_subcommand("info", "Inspect a user account");
+  cmd_user_info->fallthrough(true);
+  cmd_user_info->add_option("--user-id", user_info_opts.user_id, "User ID (u_<uuidv7>)");
+  cmd_user_info->add_option("--username", user_info_opts.username, "Username");
+
+  UserSetStatusOptions user_status_opts;
+  auto* cmd_user_status = grp_user->add_subcommand("set-status", "Enable or disable a user account");
+  cmd_user_status->fallthrough(true);
+  cmd_user_status->add_option("--user-id", user_status_opts.user_id, "User ID (u_<uuidv7>)")->required();
+  cmd_user_status->add_option("--status", user_status_opts.status, "Account status (active|disabled)")->required();
+
+  UserResetRecoveryCodesOptions user_reset_rc_opts;
+  auto* cmd_user_reset_rc = grp_user->add_subcommand("reset-recovery-codes", "Regenerate single-use TOTP recovery codes");
+  cmd_user_reset_rc->fallthrough(true);
+  cmd_user_reset_rc->add_option("--user-id", user_reset_rc_opts.user_id, "User ID (u_<uuidv7>)")->required();
+  cmd_user_reset_rc->add_option("--count", user_reset_rc_opts.count, "Number of recovery codes");
+
+  // --- device command tree ---
+  auto* grp_device = app.add_subcommand("device", "Inspect and revoke user devices");
+  grp_device->require_subcommand(1);
+  grp_device->fallthrough(true);
+
+  DeviceListOptions dev_list_opts;
+  auto* cmd_dev_list = grp_device->add_subcommand("list", "List active devices for a user");
+  cmd_dev_list->fallthrough(true);
+  cmd_dev_list->add_option("--user-id", dev_list_opts.user_id, "User ID (u_<uuidv7>)");
+  cmd_dev_list->add_option("--username", dev_list_opts.username, "Username");
+
+  DeviceRevokeOptions dev_revoke_opts;
+  auto* cmd_dev_revoke = grp_device->add_subcommand("revoke", "Revoke a single device");
+  cmd_dev_revoke->fallthrough(true);
+  cmd_dev_revoke->add_option("--user-id", dev_revoke_opts.user_id, "User ID (u_<uuidv7>)")->required();
+  cmd_dev_revoke->add_option("--device-id", dev_revoke_opts.device_id, "Device ID (d_<uuidv7>)")->required();
+
+  // --- chat command tree (Track A only; rejects s_*) ---
+  auto* grp_chat = app.add_subcommand("chat", "Manage Track A chats, memberships, epochs, and retention");
+  grp_chat->require_subcommand(1);
+  grp_chat->fallthrough(true);
+
+  ChatCreateOptions chat_create_opts;
+  uint32_t chat_create_ret_val = 0;
+  auto* cmd_chat_create = grp_chat->add_subcommand("create", "Create a Track A chat (c_<uuidv7>)");
+  cmd_chat_create->fallthrough(true);
+  cmd_chat_create->add_option("--type", chat_create_opts.chat_type, "Chat type (direct|group|public_channel|private_room)");
+  cmd_chat_create->add_option("--title", chat_create_opts.title, "Chat title")->required();
+  cmd_chat_create->add_option("--owner", chat_create_opts.owner_user_id, "Optional initial owner user ID (u_<uuidv7>)");
+  auto* opt_chat_create_ret = cmd_chat_create->add_option("--retention-days", chat_create_ret_val, "Per-chat retention days override");
+
+  ChatInfoOptions chat_info_opts;
+  auto* cmd_chat_info = grp_chat->add_subcommand("info", "Inspect Track A chat metadata and epoch");
+  cmd_chat_info->fallthrough(true);
+  cmd_chat_info->add_option("--chat-id", chat_info_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+
+  ChatMembersOptions chat_members_opts;
+  auto* cmd_chat_members = grp_chat->add_subcommand("members", "List active members in a Track A chat");
+  cmd_chat_members->fallthrough(true);
+  cmd_chat_members->add_option("--chat-id", chat_members_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+
+  ChatAddMemberOptions chat_add_opts;
+  auto* cmd_chat_add = grp_chat->add_subcommand("add-member", "Add or update a Track A chat member");
+  cmd_chat_add->fallthrough(true);
+  cmd_chat_add->add_option("--chat-id", chat_add_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+  cmd_chat_add->add_option("--principal-id", chat_add_opts.principal_id, "User (u_*) or guest (g_*) ID")->required();
+  cmd_chat_add->add_option("--role", chat_add_opts.role, "Role (owner|admin|moderator|member|guest)");
+
+  ChatKickOptions chat_kick_opts;
+  auto* cmd_chat_kick = grp_chat->add_subcommand("kick", "Kick member and rotate epoch + 1 with per-device X25519 sealing");
+  cmd_chat_kick->fallthrough(true);
+  cmd_chat_kick->add_option("--chat-id", chat_kick_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+  cmd_chat_kick->add_option("--actor", chat_kick_opts.actor_user_id, "Actor user ID with KickMembers permission")->required();
+  cmd_chat_kick->add_option("--target", chat_kick_opts.target_principal_id, "Target principal ID to kick")->required();
+
+  ChatSetRetentionOptions chat_ret_opts;
+  uint32_t chat_ret_days_val = 0;
+  auto* cmd_chat_ret = grp_chat->add_subcommand("set-retention", "Set or clear per-chat retention days override");
+  cmd_chat_ret->fallthrough(true);
+  cmd_chat_ret->add_option("--chat-id", chat_ret_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+  auto* opt_chat_ret_days = cmd_chat_ret->add_option("--days", chat_ret_days_val, "Retention override in days");
+  cmd_chat_ret->add_flag("--clear", chat_ret_opts.clear_override, "Clear override and inherit global policy");
+
+  // --- policy command tree ---
+  auto* grp_policy = app.add_subcommand("policy", "Inspect and update global server policies");
+  grp_policy->require_subcommand(1);
+  grp_policy->fallthrough(true);
+
+  auto* cmd_policy_show = grp_policy->add_subcommand("show", "Show current server_policies");
+  cmd_policy_show->fallthrough(true);
+
+  PolicySetOptions policy_set_opts;
+  bool pol_guest_on = false;
+  bool pol_guest_off = false;
+  uint32_t pol_guest_ttl = 0;
+  uint32_t pol_def_ret = 0;
+  uint32_t pol_max_ret = 0;
+  auto* cmd_policy_set = grp_policy->add_subcommand("set", "Update global server_policies");
+  cmd_policy_set->fallthrough(true);
+  cmd_policy_set->add_flag("--guest-enabled", pol_guest_on, "Enable Track A guest leases");
+  cmd_policy_set->add_flag("--guest-disabled", pol_guest_off, "Disable Track A guest leases");
+  auto* opt_pol_ttl = cmd_policy_set->add_option("--guest-ttl", pol_guest_ttl, "Guest lease TTL in seconds");
+  auto* opt_pol_def = cmd_policy_set->add_option("--default-retention-days", pol_def_ret, "Default retention days");
+  auto* opt_pol_max = cmd_policy_set->add_option("--max-retention-days", pol_max_ret, "Max retention days");
+
+  // --- audit command tree ---
+  auto* grp_audit = app.add_subcommand("audit", "Inspect tamper-evident audit logs and run offline audit decryption");
+  grp_audit->require_subcommand(1);
+  grp_audit->fallthrough(true);
+
+  AuditListOptions audit_list_opts;
+  auto* cmd_audit_list = grp_audit->add_subcommand("list", "List tamper-evident audit_logs entries");
+  cmd_audit_list->fallthrough(true);
+  cmd_audit_list->add_option("--limit", audit_list_opts.limit, "Maximum entries to display");
+
+  AuditVerifyChainOptions audit_verify_opts;
+  auto* cmd_audit_verify = grp_audit->add_subcommand("verify-chain", "Verify SHA-256 hash integrity of audit_logs");
+  cmd_audit_verify->fallthrough(true);
+  cmd_audit_verify->add_option("--limit", audit_verify_opts.limit, "Maximum entries to verify");
+
+  AuditDecryptOptions audit_decrypt_opts;
+  auto* cmd_audit_decrypt_sub = grp_audit->add_subcommand("decrypt", "Offline decryption of retained Track A message");
+  cmd_audit_decrypt_sub->fallthrough(true);
+  cmd_audit_decrypt_sub->add_option("--tak-priv", audit_decrypt_opts.offline_tak_priv_path, "Offline TAK_priv hex file")->required();
+  cmd_audit_decrypt_sub->add_option("--chat-id", audit_decrypt_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+  cmd_audit_decrypt_sub->add_option("--message-id", audit_decrypt_opts.message_id, "Retained message ID (m_<uuidv7>)")->required();
+  cmd_audit_decrypt_sub->add_option("--operator-id", audit_decrypt_opts.operator_id, "Operator ID recorded in audit_logs");
+
+  // Backward-compatible top-level alias `audit-decrypt`
+  AuditDecryptOptions legacy_audit_opts;
+  auto* cmd_audit_legacy = app.add_subcommand("audit-decrypt", "Alias for `audit decrypt` (offline decryption)");
+  cmd_audit_legacy->fallthrough(true);
+  cmd_audit_legacy->add_option("--tak-priv", legacy_audit_opts.offline_tak_priv_path, "Offline TAK_priv hex file")->required();
+  cmd_audit_legacy->add_option("--chat-id", legacy_audit_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+  cmd_audit_legacy->add_option("--message-id", legacy_audit_opts.message_id, "Retained message ID (m_<uuidv7>)")->required();
+  cmd_audit_legacy->add_option("--operator-id", legacy_audit_opts.operator_id, "Operator ID recorded in audit_logs");
 
   try {
     app.parse(argc, argv);
@@ -372,17 +534,107 @@ int run_cli_argv(int argc,
     return (rc == 0) ? 0 : static_cast<int>(CliExitCode::InvalidArguments);
   }
 
+  global_conn.apply_env_defaults();
+  OutputStyle style = base_style;
+  style.json_output = json_flag;
+
   if (cmd_init->parsed()) {
+    init_opts.conn = global_conn;
     return static_cast<int>(run_cmd_init(init_opts, style, out, err));
   }
   if (cmd_backup->parsed()) {
+    backup_opts.conn = global_conn;
     return static_cast<int>(run_cmd_backup(backup_opts, style, out, err));
   }
   if (cmd_prune->parsed()) {
+    prune_opts.conn = global_conn;
     return static_cast<int>(run_cmd_prune(prune_opts, style, out, err));
   }
-  if (cmd_audit->parsed()) {
-    return static_cast<int>(run_cmd_audit_decrypt(audit_opts, style, out, err));
+  if (cmd_audit_legacy->parsed()) {
+    legacy_audit_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_audit_decrypt(legacy_audit_opts, style, out, err));
+  }
+  if (cmd_user_create->parsed()) {
+    user_create_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_user_create(user_create_opts, style, out, err));
+  }
+  if (cmd_user_list->parsed()) {
+    user_list_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_user_list(user_list_opts, style, out, err));
+  }
+  if (cmd_user_info->parsed()) {
+    user_info_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_user_info(user_info_opts, style, out, err));
+  }
+  if (cmd_user_status->parsed()) {
+    user_status_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_user_set_status(user_status_opts, style, out, err));
+  }
+  if (cmd_user_reset_rc->parsed()) {
+    user_reset_rc_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_user_reset_recovery_codes(user_reset_rc_opts, style, out, err));
+  }
+  if (cmd_dev_list->parsed()) {
+    dev_list_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_device_list(dev_list_opts, style, out, err));
+  }
+  if (cmd_dev_revoke->parsed()) {
+    dev_revoke_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_device_revoke(dev_revoke_opts, style, out, err));
+  }
+  if (cmd_chat_create->parsed()) {
+    chat_create_opts.conn = global_conn;
+    if (opt_chat_create_ret->count() > 0) chat_create_opts.retention_days_override = chat_create_ret_val;
+    return static_cast<int>(run_cmd_chat_create(chat_create_opts, style, out, err));
+  }
+  if (cmd_chat_info->parsed()) {
+    chat_info_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_chat_info(chat_info_opts, style, out, err));
+  }
+  if (cmd_chat_members->parsed()) {
+    chat_members_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_chat_members(chat_members_opts, style, out, err));
+  }
+  if (cmd_chat_add->parsed()) {
+    chat_add_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_chat_add_member(chat_add_opts, style, out, err));
+  }
+  if (cmd_chat_kick->parsed()) {
+    chat_kick_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_chat_kick(chat_kick_opts, style, out, err));
+  }
+  if (cmd_chat_ret->parsed()) {
+    chat_ret_opts.conn = global_conn;
+    if (opt_chat_ret_days->count() > 0) chat_ret_opts.retention_days = chat_ret_days_val;
+    return static_cast<int>(run_cmd_chat_set_retention(chat_ret_opts, style, out, err));
+  }
+  if (cmd_policy_show->parsed()) {
+    return static_cast<int>(run_cmd_policy_show(PolicyShowOptions{global_conn}, style, out, err));
+  }
+  if (cmd_policy_set->parsed()) {
+    policy_set_opts.conn = global_conn;
+    if (pol_guest_on && pol_guest_off) {
+      err << style.err_tag() << "cannot specify both --guest-enabled and --guest-disabled\n";
+      return static_cast<int>(CliExitCode::InvalidArguments);
+    }
+    if (pol_guest_on) policy_set_opts.guest_enabled = true;
+    if (pol_guest_off) policy_set_opts.guest_enabled = false;
+    if (opt_pol_ttl->count() > 0) policy_set_opts.guest_ttl_sec = pol_guest_ttl;
+    if (opt_pol_def->count() > 0) policy_set_opts.default_retention_days = pol_def_ret;
+    if (opt_pol_max->count() > 0) policy_set_opts.max_retention_days = pol_max_ret;
+    return static_cast<int>(run_cmd_policy_set(policy_set_opts, style, out, err));
+  }
+  if (cmd_audit_list->parsed()) {
+    audit_list_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_audit_list(audit_list_opts, style, out, err));
+  }
+  if (cmd_audit_verify->parsed()) {
+    audit_verify_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_audit_verify_chain(audit_verify_opts, style, out, err));
+  }
+  if (cmd_audit_decrypt_sub->parsed()) {
+    audit_decrypt_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_audit_decrypt(audit_decrypt_opts, style, out, err));
   }
   return static_cast<int>(CliExitCode::InvalidArguments);
 }

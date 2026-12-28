@@ -29,6 +29,8 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageStatus create_user(const UserRecord& user) override;
   StorageResult<UserRecord> find_user_by_id(std::string_view user_id) override;
   StorageResult<UserRecord> find_user_by_username(std::string_view username) override;
+  StorageResult<std::vector<UserRecord>> list_users(uint32_t limit) override;
+  StorageStatus update_user_status(std::string_view user_id, std::string_view status) override;
   StorageStatus update_user_totp_step(std::string_view user_id, int64_t last_step) override;
   StorageStatus update_user_recovery_codes_json(
       std::string_view user_id,
@@ -48,6 +50,9 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageResult<std::vector<ChatMemberRecord>> list_active_chat_members(
       std::string_view chat_id) override;
   StorageResult<uint64_t> increment_chat_epoch(std::string_view chat_id) override;
+  StorageStatus update_chat_retention_override(
+      std::string_view chat_id,
+      std::optional<uint32_t> retention_days) override;
   StorageStatus set_chat_announcement(std::string_view chat_id,
                                       std::string_view announcement_id,
                                       const std::vector<uint8_t>& blob,

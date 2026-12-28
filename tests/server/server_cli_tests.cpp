@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <nlohmann/json.hpp>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -176,6 +177,208 @@ TEST(ServerCliTest, InitBackupPruneAuditDecryptAndReplWorkflow) {
     EXPECT_NE(out.str().find("Pruned 1 expired messages and reclaimed 1 unreferenced CAS blobs"),
               std::string::npos);
     EXPECT_EQ(out.str().find("\x1b["), std::string::npos);
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
+}
+
+TEST(ServerCliOpsTreeTest, FullUserDeviceChatPolicyAuditTreeAndSessionRepl) {
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   ("teleneko_ops_cli_" + PrefixedUuidV7::generate(EntityPrefix::ChatA).str());
+  std::filesystem::create_directories(tmp);
+  const auto db_path = tmp / "ops.db";
+  const auto tak_priv_path = tmp / "tak.hex";
+
+  // 1. init --json
+  {
+    std::ostringstream out, err;
+    ASSERT_EQ(invoke_argv({"teleneko", "--json", "init", "--db", db_path.string(),
+                           "--tak-priv-out", tak_priv_path.string()},
+                          out, err),
+              0)
+        << err.str();
+    const auto j = nlohmann::json::parse(out.str());
+    EXPECT_EQ(j["backend"], "sqlite");
+    EXPECT_EQ(j["audit_key_version"], 1);
+  }
+
+  // 2. policy show & policy set
+  {
+    std::ostringstream out, err;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "policy", "set",
+                           "--guest-enabled", "--guest-ttl", "7200",
+                           "--default-retention-days", "30", "--max-retention-days", "180"},
+                          out, err),
+              0)
+        << err.str();
+    const auto j = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(j["guest_enabled"].get<bool>());
+    EXPECT_EQ(j["guest_ttl_sec"], 7200);
+    EXPECT_EQ(j["default_retention_days"], 30);
+    EXPECT_EQ(j["max_retention_days"], 180);
+  }
+
+  // 3. user create (with TOTP + recovery codes), list, info, set-status, reset-recovery-codes
+  std::string alice_id;
+  std::string bob_id;
+  {
+    std::ostringstream out, err;
+    ASSERT_EQ(invoke_argv({"teleneko", "user", "create", "--db", db_path.string(), "--json",
+                           "--username", "alice", "--password", "Pass#1234",
+                           "--enable-totp", "--recovery-codes", "4"},
+                          out, err),
+              0)
+        << err.str();
+    const auto j = nlohmann::json::parse(out.str());
+    alice_id = j["user_id"].get<std::string>();
+    EXPECT_TRUE(j["totp_enabled"].get<bool>());
+    EXPECT_EQ(j["recovery_codes"].size(), 4U);
+  }
+  {
+    std::ostringstream out, err;
+    ASSERT_EQ(invoke_argv({"teleneko", "user", "create", "--db", db_path.string(), "--json",
+                           "--username", "bob", "--password", "BobPass#1234"},
+                          out, err),
+              0)
+        << err.str();
+    bob_id = nlohmann::json::parse(out.str())["user_id"].get<std::string>();
+  }
+  {
+    std::ostringstream out, err;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "user", "list"}, out, err), 0)
+        << err.str();
+    EXPECT_EQ(nlohmann::json::parse(out.str()).size(), 2U);
+  }
+  {
+    std::ostringstream out, err;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "user", "set-status",
+                           "--user-id", bob_id, "--status", "disabled"},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_EQ(nlohmann::json::parse(out.str())["status"], "disabled");
+
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "user", "set-status",
+                           "--user-id", bob_id, "--status", "active"},
+                          out, err),
+              0)
+        << err.str();
+  }
+  {
+    std::ostringstream out, err;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "user",
+                           "reset-recovery-codes", "--user-id", alice_id, "--count", "6"},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_EQ(nlohmann::json::parse(out.str())["recovery_codes"].size(), 6U);
+  }
+
+  // 4. device list & revoke
+  std::string alice_dev_id = PrefixedUuidV7::generate(EntityPrefix::Device).str();
+  {
+    SqliteTrackAStore store(db_path.string());
+    ASSERT_TRUE(store.register_device(DeviceRecord{
+                    alice_dev_id, alice_id, "ops-laptop", {}, {}, std::nullopt, 1000, 1000}).ok());
+  }
+  {
+    std::ostringstream out, err;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "device", "list",
+                           "--username", "alice"},
+                          out, err),
+              0)
+        << err.str();
+    ASSERT_EQ(nlohmann::json::parse(out.str()).size(), 1U);
+
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "device", "revoke",
+                           "--user-id", alice_id, "--device-id", alice_dev_id},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_TRUE(nlohmann::json::parse(out.str())["revoked"].get<bool>());
+  }
+
+  // 5. chat create, info, add-member, members, kick (epoch+1), set-retention, Track B rejection
+  std::string chat_id;
+  {
+    std::ostringstream out, err;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "create",
+                           "--type", "group", "--title", "SRE-Ops", "--owner", alice_id,
+                           "--retention-days", "14"},
+                          out, err),
+              0)
+        << err.str();
+    const auto j = nlohmann::json::parse(out.str());
+    chat_id = j["chat_id"].get<std::string>();
+    EXPECT_EQ(j["retention_days_override"], 14);
+  }
+  {
+    std::ostringstream out, err;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "add-member",
+                           "--chat-id", chat_id, "--principal-id", bob_id, "--role", "member"},
+                          out, err),
+              0)
+        << err.str();
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "members",
+                           "--chat-id", chat_id},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_EQ(nlohmann::json::parse(out.str()).size(), 2U);
+
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "kick",
+                           "--chat-id", chat_id, "--actor", alice_id, "--target", bob_id},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_EQ(nlohmann::json::parse(out.str())["new_epoch"], 2);
+
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "set-retention",
+                           "--chat-id", chat_id, "--clear"},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_TRUE(nlohmann::json::parse(out.str())["retention_days_override"].is_null());
+
+    // Track B s_* MUST be rejected with exit code 3
+    const std::string secret_b = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
+    EXPECT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "chat", "info",
+                           "--chat-id", secret_b},
+                          out, err),
+              static_cast<int>(CliExitCode::PolicyOrTrackViolation));
+  }
+
+  // 6. audit list & verify-chain
+  {
+    std::ostringstream out, err;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "audit", "list"}, out, err), 0)
+        << err.str();
+    EXPECT_GE(nlohmann::json::parse(out.str()).size(), 1U);
+
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "audit", "verify-chain"},
+                          out, err),
+              0)
+        << err.str();
+    const auto j = nlohmann::json::parse(out.str());
+    EXPECT_TRUE(j["valid"].get<bool>());
+    EXPECT_GE(j["verified_entries"].get<size_t>(), 1U);
+  }
+
+  // 7. Interactive REPL with session-scoped `use-db` & `json on`
+  {
+    std::istringstream in("use-db \"" + db_path.string() + "\"\njson on\nstatus\npolicy show\nuser info --username alice\nexit\n");
+    std::ostringstream out, err;
+    ASSERT_EQ(run_interactive_shell(in, out, err, OutputStyle{false}), 0) << err.str();
+    EXPECT_NE(out.str().find("Session DB set to"), std::string::npos);
+    EXPECT_NE(out.str().find("\"guest_ttl_sec\": 7200"), std::string::npos);
+    EXPECT_NE(out.str().find("\"remaining_recovery_codes\": 6"), std::string::npos);
   }
 
   std::error_code ec;
