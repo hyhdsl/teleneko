@@ -1,6 +1,9 @@
 #include "teleneko/server/network/track_isolation_router.hpp"
 
+#include <algorithm>
+
 #include "control_frames.pb.h"
+#include "media_frames.pb.h"
 #include "track_a_frames.pb.h"
 #include "track_b_frames.pb.h"
 
@@ -12,8 +15,9 @@ using shared::protocol::FrameTrack;
 using shared::protocol::ProtocolErrorCode;
 
 TrackIsolationRouter::TrackIsolationRouter(track_a::TrackAChatService& track_a,
-                                           track_b::RamOnlyFrameForwarder& track_b)
-    : track_a_(track_a), track_b_(track_b) {}
+                                           track_b::RamOnlyFrameForwarder& track_b,
+                                           track_a::CasMediaStorage* cas_media)
+    : track_a_(track_a), track_b_(track_b), cas_media_(cas_media) {}
 
 RoutedFrameResponse TrackIsolationRouter::make_error(ProtocolErrorCode code,
                                                      std::string_view message,
@@ -28,6 +32,7 @@ RoutedFrameResponse TrackIsolationRouter::make_error(ProtocolErrorCode code,
       FrameMsgType::ControlError,
       std::vector<uint8_t>(wire.begin(), wire.end()),
       disconnect,
+      true,
   };
 }
 
@@ -39,7 +44,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     return make_error(ProtocolErrorCode::TrackViolation, "cross-track frame violation", true);
   }
 
-  // Track B hard isolation: guests are unconditionally rejected.
+  // Track B hard isolation: guests and unbound devices are unconditionally rejected.
   if (header.track == FrameTrack::TrackB) {
     if (principal.is_guest || principal.device_id.empty()) {
       return make_error(ProtocolErrorCode::TrackBGuestForbidden,
@@ -47,19 +52,6 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     }
 
     const track_b::DeviceEndpointKey sender{principal.principal_id, principal.device_id};
-    if (header.msg_type == FrameMsgType::TrackBRatchetMessage) {
-      teleneko::proto::track_b::RatchetMessageFrame msg;
-      if (!msg.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
-        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed Track B ratchet frame");
-      }
-      const auto rc = track_b_.forward_frame(
-          msg.session_id(), sender, header.msg_type,
-          std::vector<uint8_t>(payload.begin(), payload.end()));
-      if (rc != ProtocolErrorCode::Ok) {
-        return make_error(rc, shared::protocol::error_code_name(rc));
-      }
-      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false};
-    }
 
     if (header.msg_type == FrameMsgType::TrackBSessionOffer) {
       teleneko::proto::track_b::SessionBindOffer offer;
@@ -75,13 +67,107 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       if (rc != ProtocolErrorCode::Ok) {
         return make_error(rc, shared::protocol::error_code_name(rc));
       }
-      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false};
+      // Forward the offer frame to the bound peer immediately in RAM.
+      (void)track_b_.forward_frame(offer.session_id(), sender, FrameMsgType::TrackBSessionOffer,
+                                   std::vector<uint8_t>(payload.begin(), payload.end()));
+      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
+    }
+
+    if (header.msg_type == FrameMsgType::TrackBSessionAccept) {
+      teleneko::proto::track_b::SessionBindAccept accept;
+      if (!accept.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed Track B accept");
+      }
+      const auto rc = track_b_.forward_frame(
+          accept.session_id(), sender, FrameMsgType::TrackBSessionAccept,
+          std::vector<uint8_t>(payload.begin(), payload.end()));
+      if (rc != ProtocolErrorCode::Ok) {
+        return make_error(rc, shared::protocol::error_code_name(rc));
+      }
+      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
+    }
+
+    if (header.msg_type == FrameMsgType::TrackBRatchetMessage) {
+      teleneko::proto::track_b::RatchetMessageFrame msg;
+      if (!msg.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed Track B ratchet frame");
+      }
+      const auto rc = track_b_.forward_frame(
+          msg.session_id(), sender, header.msg_type,
+          std::vector<uint8_t>(payload.begin(), payload.end()));
+      if (rc != ProtocolErrorCode::Ok) {
+        return make_error(rc, shared::protocol::error_code_name(rc));
+      }
+      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
+    }
+
+    if (header.msg_type == FrameMsgType::TrackBEphemeralMediaChunk) {
+      teleneko::proto::track_b::EphemeralMediaChunkFrame chunk;
+      if (!chunk.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed Track B media chunk");
+      }
+      const auto rc = track_b_.forward_frame(
+          chunk.session_id(), sender, header.msg_type,
+          std::vector<uint8_t>(payload.begin(), payload.end()));
+      if (rc != ProtocolErrorCode::Ok) {
+        return make_error(rc, shared::protocol::error_code_name(rc));
+      }
+      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
     }
 
     return make_error(ProtocolErrorCode::TrackViolation, "unsupported Track B frame type");
   }
 
   if (header.track == FrameTrack::TrackA) {
+    if (header.msg_type == FrameMsgType::TrackASendMessage) {
+      teleneko::proto::track_a::SendMessageRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed SendMessageRequest");
+      }
+      storage::TrackAMessageRecord rec;
+      rec.message_id = req.message_id();
+      rec.chat_id = req.chat_id();
+      rec.sender_id = principal.principal_id;
+      rec.sender_device_id = principal.device_id;
+      rec.epoch = req.epoch();
+      rec.created_at_ms = (req.created_at_ms() > 0) ? req.created_at_ms() : now_ms;
+      const auto& env = req.envelope();
+      rec.ciphertext.assign(env.ciphertext().begin(), env.ciphertext().end());
+      rec.content_nonce.assign(env.content_nonce().begin(), env.content_nonce().end());
+      rec.wrapped_dek_group.assign(env.wrapped_dek_group().begin(), env.wrapped_dek_group().end());
+      rec.group_wrap_nonce.assign(env.group_wrap_nonce().begin(), env.group_wrap_nonce().end());
+      rec.wrapped_dek_audit.assign(env.wrapped_dek_audit().begin(), env.wrapped_dek_audit().end());
+      rec.audit_key_version = env.audit_key_version();
+      if (req.sig_sender().size() == 64) {
+        std::copy_n(reinterpret_cast<const uint8_t*>(req.sig_sender().data()), 64,
+                    rec.sig_sender.begin());
+      }
+      for (const auto& sha : req.media_sha256_refs()) {
+        rec.media_sha256_refs.push_back(sha);
+      }
+
+      const auto seq_res = track_a_.send_message(rec, now_ms);
+      if (!seq_res.ok()) {
+        return make_error(seq_res.status.code, seq_res.status.message,
+                          seq_res.status.code == ProtocolErrorCode::TrackViolation);
+      }
+
+      teleneko::proto::track_a::SendMessageAck ack;
+      ack.set_chat_id(rec.chat_id);
+      ack.set_message_id(rec.message_id);
+      ack.set_chat_seq(*seq_res.value);
+      ack.set_merkle_leaf_hash(rec.merkle_leaf_hash.data(), rec.merkle_leaf_hash.size());
+      std::string wire;
+      ack.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackASendMessageAck,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
     if (header.msg_type == FrameMsgType::TrackASyncRequest) {
       teleneko::proto::track_a::SyncPageRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -144,6 +230,65 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
           FrameMsgType::TrackASyncResponse,
           std::vector<uint8_t>(wire.begin(), wire.end()),
           false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackARecallRequest) {
+      teleneko::proto::track_a::RecallMessageRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed RecallMessageRequest");
+      }
+      const auto rec_res = track_a_.recall_message(
+          req.chat_id(), req.target_message_id(), principal.principal_id, req.reason_code(), now_ms);
+      if (!rec_res.ok()) {
+        return make_error(rec_res.status.code, rec_res.status.message);
+      }
+      teleneko::proto::track_a::RecallTombstoneEvent tomb;
+      tomb.set_chat_id(rec_res.value->chat_id);
+      tomb.set_recall_event_id(rec_res.value->recall_event_id);
+      tomb.set_target_message_id(rec_res.value->target_message_id);
+      tomb.set_actor_role(rec_res.value->actor_role);
+      tomb.set_reason_code(rec_res.value->reason_code);
+      tomb.set_recalled_at_ms(rec_res.value->recalled_at_ms);
+      tomb.set_tombstone_leaf_hash(rec_res.value->tombstone_leaf_hash.data(),
+                                   rec_res.value->tombstone_leaf_hash.size());
+      tomb.set_tombstone_sig(rec_res.value->tombstone_sig.data(),
+                             rec_res.value->tombstone_sig.size());
+      std::string wire;
+      tomb.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackARecallTombstone,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackAMediaUploadChunk && cas_media_ != nullptr) {
+      teleneko::proto::media::MediaUploadChunkRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed MediaUploadChunkRequest");
+      }
+      const std::span<const uint8_t> chunk(
+          reinterpret_cast<const uint8_t*>(req.chunk_data().data()), req.chunk_data().size());
+      const auto blob_res = cas_media_->store_encrypted_blob(chunk, req.mime_hint(), now_ms);
+      if (!blob_res.ok()) {
+        return make_error(blob_res.status.code, blob_res.status.message);
+      }
+      teleneko::proto::media::MediaUploadChunkAck ack;
+      ack.set_sha256_hex(blob_res.value->sha256_hex);
+      ack.set_accepted_offset(blob_res.value->size_bytes);
+      ack.set_upload_complete(true);
+      std::string wire;
+      ack.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackAMediaUploadAck,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
       };
     }
 
@@ -157,6 +302,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         FrameMsgType::ControlHeartbeat,
         std::vector<uint8_t>(payload.begin(), payload.end()),
         false,
+        true,
     };
   }
   return make_error(ProtocolErrorCode::BadFrameHeader, "unhandled control frame");
