@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "teleneko/server/auth/authentication_service.hpp"
+#include "teleneko/server/config/server_toml_config.hpp"
+#include "teleneko/server/logging/structured_jsonl_logger.hpp"
 #include "teleneko/server/network/track_isolation_router.hpp"
 #include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
@@ -419,6 +421,69 @@ TEST(M3FuzzAndStressTest, BinaryFrameHeaderFuzzingAndConcurrentTrackBBackpressur
   // Graceful shutdown wipe clears all active sessions & RAM queues cleanly
   fwd.broadcast_shutdown_wipe(1'700'000'000'000LL, "stress-test-shutdown");
   EXPECT_EQ(fwd.active_session_count(), 0U);
+}
+
+TEST(ServerTomlConfigAndJsonlLoggerTest, LoadsTomlEmitsJsonlAndRedactsTrackBAndSecrets) {
+  using namespace teleneko::server::config;
+  using namespace teleneko::server::logging;
+
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   ("teleneko_toml_log_" + PrefixedUuidV7::generate(EntityPrefix::ChatA).str());
+  std::filesystem::create_directories(tmp);
+  const auto cfg_path = tmp / "server.toml";
+  const auto log_path = tmp / "server.jsonl";
+
+  {
+    std::ofstream ofs(cfg_path);
+    ofs << "[storage]\n"
+        << "db_path = \"/tmp/custom.db\"\n"
+        << "mysql_port = 3307\n"
+        << "[tls]\n"
+        << "port = 10443\n"
+        << "[logging]\n"
+        << "format = \"jsonl\"\n"
+        << "level = \"debug\"\n"
+        << "file = \"" << log_path.string() << "\"\n"
+        << "[hardening]\n"
+        << "allow_unhardened_dev = true\n";
+  }
+
+  ServerRuntimeConfig cfg;
+  std::string err;
+  ASSERT_TRUE(load_server_config_toml(cfg_path, cfg, &err)) << err;
+  EXPECT_EQ(cfg.sqlite_db_path, "/tmp/custom.db");
+  EXPECT_EQ(cfg.mysql_port, 3307U);
+  EXPECT_EQ(cfg.tls_port, 10443U);
+  EXPECT_EQ(cfg.logging.format, LogFormat::Jsonl);
+  EXPECT_EQ(cfg.logging.level, LogLevel::Debug);
+  EXPECT_TRUE(cfg.allow_unhardened_dev);
+
+  const std::string secret_b_id = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
+  {
+    StructuredJsonlLogger logger(cfg.logging);
+    logger.info("gateway", "rejected_cross_track_" + secret_b_id,
+                {{"password", "SuperSecret!"},
+                 {"totp_secret", "JBSWY3DPEHPK3PXP"},
+                 {"session_ref", secret_b_id},
+                 {"port", 10443}});
+    logger.flush();
+  }
+
+  std::ifstream ifs(log_path);
+  std::string line;
+  ASSERT_TRUE(std::getline(ifs, line));
+  const auto parsed = nlohmann::json::parse(line);
+  EXPECT_EQ(parsed["level"], "info");
+  EXPECT_EQ(parsed["component"], "gateway");
+  EXPECT_EQ(parsed["event"].get<std::string>().find(secret_b_id), std::string::npos);
+  EXPECT_NE(parsed["event"].get<std::string>().find("[REDACTED_TRACK_B]"), std::string::npos);
+  EXPECT_EQ(parsed["fields"]["password"], "[REDACTED]");
+  EXPECT_EQ(parsed["fields"]["totp_secret"], "[REDACTED]");
+  EXPECT_EQ(parsed["fields"]["session_ref"], "[REDACTED_TRACK_B]");
+  EXPECT_EQ(parsed["fields"]["port"], 10443);
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
 }
 
 }  // namespace

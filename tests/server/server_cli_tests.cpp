@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <string>
@@ -371,7 +372,22 @@ TEST(ServerCliOpsTreeTest, FullUserDeviceChatPolicyAuditTreeAndSessionRepl) {
     EXPECT_GE(j["verified_entries"].get<size_t>(), 1U);
   }
 
-  // 7. Interactive REPL with session-scoped `use-db` & `json on`
+  // 7. --config TOML loads [storage] automatically
+  {
+    const auto toml_path = tmp / "server.toml";
+    {
+      std::ofstream ofs(toml_path);
+      ofs << "[storage]\ndb_path = \"" << db_path.string() << "\"\n";
+    }
+    std::ostringstream out, err;
+    ASSERT_EQ(invoke_argv({"teleneko", "--config", toml_path.string(), "--json", "policy", "show"},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_EQ(nlohmann::json::parse(out.str())["guest_ttl_sec"], 7200);
+  }
+
+  // 8. Interactive REPL with session-scoped `use-db` & `json on`
   {
     std::istringstream in("use-db \"" + db_path.string() + "\"\njson on\nstatus\npolicy show\nuser info --username alice\nexit\n");
     std::ostringstream out, err;

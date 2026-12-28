@@ -33,6 +33,7 @@ struct OutputStyle {
 };
 
 struct StoreConnectionConfig {
+  std::filesystem::path config_toml_path;
   std::filesystem::path sqlite_db_path;
   std::filesystem::path media_root;
   std::string mysql_host;
@@ -43,7 +44,9 @@ struct StoreConnectionConfig {
 
   bool uses_mysql() const noexcept { return !mysql_host.empty(); }
 
-  // Populates unset fields from TELENEKO_* environment variables.
+  // Populates unset fields from TOML [storage] (if provided) and TELENEKO_* env vars.
+  // Precedence: explicit CLI flags > env vars > TOML file > defaults.
+  bool apply_config_and_env_defaults(std::string* error_out = nullptr);
   void apply_env_defaults();
 };
 
