@@ -20,6 +20,24 @@ target_link_libraries(teleneko_server_hardening
     teleneko_project_options
 )
 
+# 1b. Runtime configuration (TOML) & structured JSONL logging (with Track B redaction)
+add_library(teleneko_server_runtime STATIC
+  src/logging/structured_jsonl_logger.cpp
+  src/config/server_toml_config.cpp
+)
+target_include_directories(teleneko_server_runtime PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(teleneko_server_runtime
+  PUBLIC
+    teleneko_shared
+    nlohmann_json::nlohmann_json
+    spdlog::spdlog
+    pthread
+  PRIVATE
+    teleneko_project_options
+)
+
 # 2. Track B RAM-only forwarder (compile/link-time isolated from SQLite/MySQL/CAS)
 add_library(teleneko_server_track_b STATIC
   src/track_b/ram_only_frame_forwarder.cpp
@@ -122,6 +140,7 @@ add_library(teleneko_server_core INTERFACE)
 target_link_libraries(teleneko_server_core
   INTERFACE
     teleneko_server_hardening
+    teleneko_server_runtime
     teleneko_server_storage
     teleneko_server_track_a
     teleneko_server_track_b

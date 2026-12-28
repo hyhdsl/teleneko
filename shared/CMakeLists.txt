@@ -1,4 +1,5 @@
 add_library(teleneko_shared STATIC
+  src/config/toml_config_parser.cpp
   src/identity/prefixed_uuidv7.cpp
   src/protocol/binary_frame_header.cpp
   src/protocol/canonical_serializer.cpp

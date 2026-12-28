@@ -1,0 +1,81 @@
+#include "teleneko/server/config/server_toml_config.hpp"
+
+#include <cstdlib>
+
+#include "teleneko/shared/config/toml_config_parser.hpp"
+
+namespace teleneko::server::config {
+
+namespace {
+
+std::string env_str(const char* name) {
+  const char* v = std::getenv(name);
+  return v != nullptr ? std::string(v) : std::string();
+}
+
+}  // namespace
+
+bool load_server_config_toml(const std::filesystem::path& path,
+                             ServerRuntimeConfig& out_cfg,
+                             std::string* error_out) {
+  const auto parsed = shared::config::TomlConfigParser::parse_file(path);
+  if (!parsed.ok) {
+    if (error_out) *error_out = parsed.error;
+    return false;
+  }
+
+  if (auto v = parsed.get_string("storage.db_path")) out_cfg.sqlite_db_path = *v;
+  if (auto v = parsed.get_string("storage.media_root")) out_cfg.media_root = *v;
+  if (auto v = parsed.get_string("storage.mysql_host")) out_cfg.mysql_host = *v;
+  if (auto v = parsed.get_u16("storage.mysql_port")) out_cfg.mysql_port = *v;
+  if (auto v = parsed.get_string("storage.mysql_user")) out_cfg.mysql_user = *v;
+  if (auto v = parsed.get_string("storage.mysql_password")) out_cfg.mysql_password = *v;
+  if (auto v = parsed.get_string("storage.mysql_db")) out_cfg.mysql_db = *v;
+
+  if (auto v = parsed.get_string("tls.bind")) out_cfg.tls_bind = *v;
+  if (auto v = parsed.get_u16("tls.port")) out_cfg.tls_port = *v;
+  if (auto v = parsed.get_string("tls.cert_pem")) out_cfg.tls_cert_pem = *v;
+  if (auto v = parsed.get_string("tls.key_pem")) out_cfg.tls_key_pem = *v;
+
+  if (auto v = parsed.get_string("control_plane.bind")) out_cfg.control_bind = *v;
+  if (auto v = parsed.get_u16("control_plane.port")) out_cfg.control_port = *v;
+
+  if (auto v = parsed.get_string("logging.format")) {
+    out_cfg.logging.format = logging::StructuredJsonlLogger::parse_format(*v);
+  }
+  if (auto v = parsed.get_string("logging.level")) {
+    out_cfg.logging.level = logging::StructuredJsonlLogger::parse_level(*v);
+  }
+  if (auto v = parsed.get_string("logging.file")) out_cfg.logging.file_path = *v;
+  if (auto v = parsed.get_u32("logging.max_size_mb")) out_cfg.logging.max_size_mb = *v;
+  if (auto v = parsed.get_u32("logging.max_files")) out_cfg.logging.max_files = *v;
+
+  if (auto v = parsed.get_bool("hardening.allow_unhardened_dev")) {
+    out_cfg.allow_unhardened_dev = *v;
+  }
+
+  return true;
+}
+
+void apply_server_config_env(ServerRuntimeConfig& cfg) {
+  if (auto v = env_str("TELENEKO_DB"); !v.empty()) cfg.sqlite_db_path = v;
+  if (auto v = env_str("TELENEKO_MEDIA_ROOT"); !v.empty()) cfg.media_root = v;
+  if (auto v = env_str("TELENEKO_MYSQL_HOST"); !v.empty()) cfg.mysql_host = v;
+  if (auto v = env_str("TELENEKO_MYSQL_PORT"); !v.empty()) {
+    try { cfg.mysql_port = static_cast<uint16_t>(std::stoul(v)); } catch (...) {}
+  }
+  if (auto v = env_str("TELENEKO_MYSQL_USER"); !v.empty()) cfg.mysql_user = v;
+  if (auto v = env_str("TELENEKO_MYSQL_PASSWORD"); !v.empty()) cfg.mysql_password = v;
+  if (auto v = env_str("TELENEKO_MYSQL_DB"); !v.empty()) cfg.mysql_db = v;
+  if (auto v = env_str("TELENEKO_TLS_CERT"); !v.empty()) cfg.tls_cert_pem = v;
+  if (auto v = env_str("TELENEKO_TLS_KEY"); !v.empty()) cfg.tls_key_pem = v;
+  if (auto v = env_str("TELENEKO_LOG_FORMAT"); !v.empty()) {
+    cfg.logging.format = logging::StructuredJsonlLogger::parse_format(v);
+  }
+  if (auto v = env_str("TELENEKO_LOG_LEVEL"); !v.empty()) {
+    cfg.logging.level = logging::StructuredJsonlLogger::parse_level(v);
+  }
+  if (auto v = env_str("TELENEKO_LOG_FILE"); !v.empty()) cfg.logging.file_path = v;
+}
+
+}  // namespace teleneko::server::config

@@ -9,6 +9,7 @@
 
 #include "teleneko/server/storage/mysql/mysql_track_a_store.hpp"
 #include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
+#include "teleneko/shared/config/toml_config_parser.hpp"
 
 namespace teleneko::cli {
 
@@ -20,6 +21,43 @@ std::string env_or_empty(const char* name) {
 }
 
 }  // namespace
+
+bool StoreConnectionConfig::apply_config_and_env_defaults(std::string* error_out) {
+  apply_env_defaults();
+  if (config_toml_path.empty()) {
+    const auto v = env_or_empty("TELENEKO_CONFIG");
+    if (!v.empty()) config_toml_path = v;
+  }
+  if (!config_toml_path.empty()) {
+    const auto parsed = shared::config::TomlConfigParser::parse_file(config_toml_path);
+    if (!parsed.ok) {
+      if (error_out) *error_out = parsed.error;
+      return false;
+    }
+    if (sqlite_db_path.empty()) {
+      if (auto v = parsed.get_string("storage.db_path"); v && !v->empty()) sqlite_db_path = *v;
+    }
+    if (media_root.empty()) {
+      if (auto v = parsed.get_string("storage.media_root"); v && !v->empty()) media_root = *v;
+    }
+    if (mysql_host.empty()) {
+      if (auto v = parsed.get_string("storage.mysql_host"); v && !v->empty()) mysql_host = *v;
+    }
+    if (mysql_port == 3306) {
+      if (auto v = parsed.get_u16("storage.mysql_port")) mysql_port = *v;
+    }
+    if (mysql_user == "teleneko") {
+      if (auto v = parsed.get_string("storage.mysql_user"); v && !v->empty()) mysql_user = *v;
+    }
+    if (mysql_password.empty()) {
+      if (auto v = parsed.get_string("storage.mysql_password"); v && !v->empty()) mysql_password = *v;
+    }
+    if (mysql_db == "teleneko") {
+      if (auto v = parsed.get_string("storage.mysql_db"); v && !v->empty()) mysql_db = *v;
+    }
+  }
+  return true;
+}
 
 void StoreConnectionConfig::apply_env_defaults() {
   if (sqlite_db_path.empty()) {

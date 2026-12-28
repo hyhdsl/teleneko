@@ -1,0 +1,36 @@
+# teleneko-server production configuration example (TOML)
+# Precedence: CLI flags > TELENEKO_* environment variables > TOML config > defaults.
+
+[storage]
+db_path = "./data/track_a.db"
+media_root = "./data/media"
+# Set mysql_host to switch Track A persistence from SQLite3 to MySQL 8.0:
+mysql_host = ""
+mysql_port = 3306
+mysql_user = "teleneko"
+mysql_password = ""
+mysql_db = "teleneko"
+
+[tls]
+bind = "0.0.0.0"
+port = 9443
+cert_pem = "/etc/teleneko/server.crt"
+key_pem = "/etc/teleneko/server.key"
+
+[control_plane]
+bind = "127.0.0.1"
+port = 8443
+
+[logging]
+# "jsonl" (recommended for production log pipelines) or "text" (local dev)
+format = "jsonl"
+# debug | info | warn | error
+level = "info"
+# Leave empty to write JSONL to stderr (never pollutes stdout / --mcp-stdio)
+file = ""
+max_size_mb = 50
+max_files = 5
+
+[hardening]
+# Must remain false in production so Linux RLIMIT_CORE=0 & PR_SET_DUMPABLE=0 are enforced.
+allow_unhardened_dev = false

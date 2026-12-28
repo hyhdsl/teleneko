@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "teleneko/shared/config/toml_config_parser.hpp"
 #include "teleneko/shared/crypto/aead_cipher.hpp"
 #include "teleneko/shared/crypto/dual_key_envelope.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
@@ -224,6 +225,30 @@ TEST(ProtoSmokeTest, TrackASendMessageRoundTrip) {
   ASSERT_TRUE(parsed.ParseFromString(wire));
   EXPECT_EQ(parsed.chat_id(), req.chat_id());
   EXPECT_EQ(parsed.epoch(), 3U);
+}
+
+TEST(TomlConfigParserTest, ParsesSectionsCommentsEscapesAndRejectsMalformedSyntax) {
+  using teleneko::shared::config::TomlConfigParser;
+  const std::string doc = R"(
+# Leading comment
+[storage]
+db_path = "/var/lib/teleneko/track_a.db" # trailing comment
+mysql_port = 3_306
+note = "hash # inside quotes \"escaped\""
+
+[hardening]
+allow_unhardened_dev = false
+)";
+  const auto res = TomlConfigParser::parse_string(doc);
+  ASSERT_TRUE(res.ok) << res.error;
+  EXPECT_EQ(res.get_string("storage.db_path").value_or(""), "/var/lib/teleneko/track_a.db");
+  EXPECT_EQ(res.get_u16("storage.mysql_port").value_or(0), 3306U);
+  EXPECT_EQ(res.get_string("storage.note").value_or(""), "hash # inside quotes \"escaped\"");
+  EXPECT_FALSE(res.get_bool("hardening.allow_unhardened_dev").value_or(true));
+
+  const auto bad = TomlConfigParser::parse_string("[broken\nkey = 1\n");
+  EXPECT_FALSE(bad.ok);
+  EXPECT_NE(bad.error.find("line 1"), std::string::npos);
 }
 
 }  // namespace

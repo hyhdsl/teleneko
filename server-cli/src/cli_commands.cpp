@@ -344,6 +344,7 @@ int run_cli_argv(int argc,
 
   StoreConnectionConfig global_conn;
   bool json_flag = base_style.json_output;
+  app.add_option("-c,--config", global_conn.config_toml_path, "TOML configuration file path (env: TELENEKO_CONFIG)");
   app.add_option("--db", global_conn.sqlite_db_path, "SQLite Track A database path (env: TELENEKO_DB)");
   app.add_option("--mysql-host", global_conn.mysql_host, "MySQL 8.0 host (env: TELENEKO_MYSQL_HOST)");
   app.add_option("--mysql-port", global_conn.mysql_port, "MySQL 8.0 port (default: 3306)");
@@ -534,7 +535,11 @@ int run_cli_argv(int argc,
     return (rc == 0) ? 0 : static_cast<int>(CliExitCode::InvalidArguments);
   }
 
-  global_conn.apply_env_defaults();
+  std::string cfg_err;
+  if (!global_conn.apply_config_and_env_defaults(&cfg_err)) {
+    err << base_style.err_tag() << cfg_err << "\n";
+    return static_cast<int>(CliExitCode::InvalidArguments);
+  }
   OutputStyle style = base_style;
   style.json_output = json_flag;
 
