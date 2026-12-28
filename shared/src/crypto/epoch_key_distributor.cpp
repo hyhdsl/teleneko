@@ -1,3 +1,8 @@
+/**
+ * @file epoch_key_distributor.cpp
+ * @brief Implementation of per-device Track A epoch key sealing and binary bundle codec.
+ */
+
 #include "teleneko/shared/crypto/epoch_key_distributor.hpp"
 
 #include <algorithm>
@@ -12,6 +17,9 @@ namespace teleneko::shared::crypto {
 
 namespace {
 
+/**
+ * @brief Constructs canonical AAD binding `(chat_id, epoch, device_id)` to prevent key transplantation.
+ */
 std::vector<uint8_t> build_epoch_wrap_aad(std::string_view chat_id,
                                           uint64_t epoch,
                                           std::string_view device_id) {
@@ -89,6 +97,7 @@ std::optional<std::vector<uint8_t>> EpochKeyDistributor::seal_for_device(
     return std::nullopt;
   }
 
+  // Pack fixed 104-byte wire blob: eph_pub(32) || nonce(24) || ct(32) || tag(16).
   std::vector<uint8_t> blob;
   blob.reserve(kSealedBlobBytes);
   blob.insert(blob.end(), eph.public_key.begin(), eph.public_key.end());
@@ -159,6 +168,7 @@ std::optional<std::vector<DeviceWrappedEpochKey>> EpochKeyDistributor::decode_de
   }
   size_t pos = 0;
   uint32_t count = 0;
+  // Cap decoded bundle count at 1024 devices to bound memory allocation on untrusted input.
   if (!read_u32_be(encoded, pos, count) || count > 1024U) {
     return std::nullopt;
   }

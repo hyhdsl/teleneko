@@ -1,3 +1,9 @@
+/**
+ * @file cli_context.cpp
+ * @brief Implementation of CLI configuration precedence resolution, hex/time
+ *        utilities, TTY detection, and Track A store factory.
+ */
+
 #include "cli_context.hpp"
 
 #include <unistd.h>
@@ -15,6 +21,7 @@ namespace teleneko::cli {
 
 namespace {
 
+/** @brief Null-safe environment variable lookup returning empty string if unset. */
 std::string env_or_empty(const char* name) {
   const char* val = std::getenv(name);
   return val != nullptr ? std::string(val) : std::string();
@@ -23,6 +30,7 @@ std::string env_or_empty(const char* name) {
 }  // namespace
 
 bool StoreConnectionConfig::apply_config_and_env_defaults(std::string* error_out) {
+  // Apply environment defaults first so env vars take precedence over TOML values.
   apply_env_defaults();
   if (config_toml_path.empty()) {
     const auto v = env_or_empty("TELENEKO_CONFIG");
@@ -34,6 +42,7 @@ bool StoreConnectionConfig::apply_config_and_env_defaults(std::string* error_out
       if (error_out) *error_out = parsed.error;
       return false;
     }
+    // Only backfill fields that were not already supplied by CLI flags or env vars.
     if (sqlite_db_path.empty()) {
       if (auto v = parsed.get_string("storage.db_path"); v && !v->empty()) sqlite_db_path = *v;
     }
@@ -121,10 +130,12 @@ std::string bytes_to_hex(std::span<const uint8_t> data) {
 }
 
 std::optional<shared::crypto::SecureByteBuffer> hex_to_secure_bytes(std::string_view hex) {
+  // Strip trailing CR/LF/spaces commonly present in key files (e.g., offline TAK_priv).
   while (!hex.empty() && (hex.back() == '\n' || hex.back() == '\r' || hex.back() == ' ')) {
     hex.remove_suffix(1);
   }
   if ((hex.size() % 2) != 0 || hex.empty()) return std::nullopt;
+  // Decode directly into a SecureByteBuffer so secret key bytes are wiped on destruction.
   shared::crypto::SecureByteBuffer buf(hex.size() / 2);
   auto nibble = [](char c) -> int {
     if (c >= '0' && c <= '9') return c - '0';
@@ -154,6 +165,7 @@ std::optional<shared::identity::ChatRole> parse_chat_role(std::string_view role_
 std::unique_ptr<server::storage::ITrackAStore> open_track_a_store(
     const StoreConnectionConfig& cfg,
     std::string* error_out) {
+  // Prefer MySQL 8.0 when --mysql-host / TELENEKO_MYSQL_HOST / [storage].mysql_host is set.
   if (cfg.uses_mysql()) {
     server::storage::MysqlConnectionConfig mcfg;
     mcfg.host = cfg.mysql_host;
@@ -169,6 +181,7 @@ std::unique_ptr<server::storage::ITrackAStore> open_track_a_store(
     return store;
   }
 
+  // Otherwise open the local SQLite3 Track A store.
   if (cfg.sqlite_db_path.empty()) {
     if (error_out) *error_out = "database path required (--db or --mysql-host / TELENEKO_DB)";
     return nullptr;

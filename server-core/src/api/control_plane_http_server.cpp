@@ -1,3 +1,11 @@
+/**
+ * @file control_plane_http_server.cpp
+ * @brief Implementation of the Standalone Asio HTTP/1.1 control-plane server and MCP stdio loop.
+ *
+ * Parses single-request HTTP/1.1 connections (bounded to 1 MiB request bodies),
+ * routes `/healthz`, `/mcp`, and `/v1/review/chats/...` endpoints, and enforces
+ * `Connection: close` semantics for simplicity and predictable resource release.
+ */
 #include "teleneko/server/api/control_plane_http_server.hpp"
 
 #include <algorithm>
@@ -10,12 +18,14 @@ namespace teleneko::server::api {
 
 namespace {
 
+// Returns current wall-clock time in UTC milliseconds since Unix epoch.
 int64_t current_utc_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
 }
 
+// ASCII-lowercases a string for case-insensitive HTTP header name matching.
 std::string to_lower(std::string_view s) {
   std::string out(s);
   std::transform(out.begin(), out.end(), out.begin(),
@@ -23,6 +33,7 @@ std::string to_lower(std::string_view s) {
   return out;
 }
 
+// Maps control-plane HTTP status codes to standard HTTP/1.1 reason phrases.
 std::string status_reason(int code) {
   switch (code) {
     case 200: return "OK";
@@ -34,6 +45,7 @@ std::string status_reason(int code) {
   }
 }
 
+// Splits a URL target path on '/' while discarding any trailing '?query' component.
 std::vector<std::string_view> split_path(std::string_view path) {
   std::vector<std::string_view> parts;
   size_t i = 0;
@@ -78,6 +90,7 @@ asio::awaitable<void> ControlPlaneHttpServer::accept_loop() {
     asio::error_code ec;
     asio::ip::tcp::socket sock = co_await acceptor_.async_accept(
         asio::redirect_error(asio::use_awaitable, ec));
+    // Exit loop cleanly when acceptor_.close() cancels the pending accept in stop().
     if (ec) break;
     asio::co_spawn(io_ctx_, handle_connection(std::move(sock)), asio::detached);
   }
@@ -91,16 +104,19 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
                                                       std::string_view body) {
   const int64_t now = current_utc_ms();
 
+  // Lightweight liveness probe (no storage dependency).
   if (method == "GET" && target == "/healthz") {
     return HttpApiResponse{200, {{"status", "ok"}}};
   }
 
+  // Streamable HTTP JSON-RPC 2.0 MCP endpoint (Track A only; Track B hard-filtered).
   if (method == "POST" && target == "/mcp") {
     try {
       const auto req_json = nlohmann::json::parse(body.begin(), body.end());
       const std::string_view actor = actor_header.empty() ? "mcp_http_client" : actor_header;
       return HttpApiResponse{200, mcp_adapter_.handle_jsonrpc_request(actor, req_json, now)};
     } catch (const std::exception&) {
+      // Return standard JSON-RPC 2.0 Parse Error (-32700) on malformed JSON body.
       return HttpApiResponse{
           400,
           {{"jsonrpc", "2.0"},
@@ -110,6 +126,7 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
     }
   }
 
+  // Controlled Track A audit review routes (ReviewHttpApi enforces s_* -> 403).
   const auto segs = split_path(target);
   // GET /v1/review/chats/<chat_id>/retained/<message_id>
   if (method == "GET" && segs.size() == 6 && segs[0] == "v1" && segs[1] == "review" &&
@@ -127,6 +144,7 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
 }
 
 asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::socket socket) {
+  // 1. Read up through the HTTP header terminator (\r\n\r\n).
   asio::streambuf buf;
   asio::error_code ec;
   const size_t header_bytes = co_await asio::async_read_until(
@@ -139,6 +157,7 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::s
                           asio::buffers_begin(buf.data()) + static_cast<std::ptrdiff_t>(header_bytes));
   buf.consume(header_bytes);
 
+  // 2. Parse request line ("METHOD /target HTTP/1.1") and relevant headers.
   std::istringstream iss(raw_headers);
   std::string method, target, http_ver;
   iss >> method >> target >> http_ver;
@@ -168,11 +187,12 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::s
     }
   }
 
-  // Cap control-plane HTTP body at 1 MiB.
+  // 3. Cap control-plane HTTP body at 1 MiB to prevent unbounded memory allocation.
   if (content_length > 1U * 1024U * 1024U) {
     co_return;
   }
 
+  // 4. Read any remaining body bytes not already buffered by async_read_until().
   std::string body;
   if (content_length > 0) {
     const size_t already = buf.size();
@@ -185,6 +205,7 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::s
                 asio::buffers_begin(buf.data()) + static_cast<std::ptrdiff_t>(content_length));
   }
 
+  // 5. Dispatch request and write a single HTTP/1.1 JSON response with Connection: close.
   const auto resp = route_request(method, target, reviewer_header, actor_header, body);
   const std::string json_str = resp.body.dump();
   const std::string http_resp =
@@ -202,6 +223,7 @@ void run_mcp_stdio_loop(McpServerAdapter& mcp_adapter,
                         std::string_view mcp_actor_id,
                         std::istream& in,
                         std::ostream& out) {
+  // Process newline-delimited JSON-RPC 2.0 frames until EOF, flushing each response immediately.
   std::string line;
   while (std::getline(in, line)) {
     if (line.empty()) continue;
@@ -211,6 +233,7 @@ void run_mcp_stdio_loop(McpServerAdapter& mcp_adapter,
       out << resp.dump() << "\n";
       out.flush();
     } catch (const std::exception&) {
+      // Emit JSON-RPC 2.0 Parse Error (-32700) without terminating the stdio transport loop.
       out << nlohmann::json{{"jsonrpc", "2.0"},
                             {"id", nullptr},
                             {"error", {{"code", -32700}, {"message", "Parse error"}}}}

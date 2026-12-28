@@ -1,3 +1,13 @@
+/**
+ * @file control_plane_http_server.hpp
+ * @brief Lightweight HTTP/1.1 control-plane server and MCP stdio transport loop.
+ *
+ * Exposes operator-facing Track A audit review endpoints, a liveness probe, and
+ * a Streamable HTTP JSON-RPC 2.0 MCP endpoint over Standalone Asio coroutines.
+ * All endpoints strictly enforce Track A vs. Track B isolation: any request
+ * targeting a Track B secret session (`s_<uuidv7>`) is rejected with HTTP 403
+ * or filtered out with zero metadata visibility.
+ */
 #pragma once
 
 #include <asio.hpp>
@@ -12,45 +22,110 @@
 
 namespace teleneko::server::api {
 
+/**
+ * @brief Network binding configuration for the control-plane HTTP server.
+ */
 struct ControlPlaneHttpConfig {
-  std::string bind_address = "127.0.0.1";
-  uint16_t port = 0;  // 0 => ephemeral OS port
+  std::string bind_address = "127.0.0.1";  ///< Local interface IP to bind (defaults to loopback).
+  uint16_t port = 0;                       ///< TCP listening port; `0` requests an ephemeral OS-assigned port.
 };
 
-// Lightweight Standalone Asio HTTP/1.1 control-plane server exposing:
-//   - GET  /healthz
-//   - GET  /v1/review/chats/<chat_id>/retained/<message_id>  (s_* -> 403)
-//   - GET  /v1/review/chats/<chat_id>/checkpoints/latest     (s_* -> 403)
-//   - POST /mcp  (Streamable HTTP JSON-RPC 2.0 MCP; hard-filters s_*)
+/**
+ * @brief Lightweight Standalone Asio HTTP/1.1 control-plane server.
+ *
+ * Exposes the following routes:
+ * - `GET  /healthz` — Liveness probe returning service status.
+ * - `GET  /v1/review/chats/<chat_id>/retained/<message_id>` — Track A audit review (`s_*` -> HTTP 403).
+ * - `GET  /v1/review/chats/<chat_id>/checkpoints/latest` — Latest Track A checkpoint (`s_*` -> HTTP 403).
+ * - `POST /mcp` — Streamable HTTP JSON-RPC 2.0 MCP endpoint (hard-filters `s_*` sessions).
+ *
+ * @note All asynchronous I/O runs on the caller-supplied `asio::io_context`.
+ *       Calls to `start()` and `stop()` should be serialized with the `io_context` lifecycle.
+ */
 class ControlPlaneHttpServer {
  public:
+  /**
+   * @brief Constructs the HTTP server and binds its TCP acceptor.
+   *
+   * @param io_ctx       Asio execution context driving accept and connection coroutines.
+   * @param cfg          Bind address and TCP port configuration.
+   * @param review_api   Track A review API handler (must outlive the server).
+   * @param mcp_adapter  Track A MCP JSON-RPC adapter (must outlive the server).
+   */
   ControlPlaneHttpServer(asio::io_context& io_ctx,
                          const ControlPlaneHttpConfig& cfg,
                          ReviewHttpApi& review_api,
                          McpServerAdapter& mcp_adapter);
 
+  /**
+   * @brief Begins accepting incoming TCP connections on the configured endpoint.
+   *
+   * Idempotent if the server is already running.
+   */
   void start();
+
+  /**
+   * @brief Stops accepting new connections and closes the listening acceptor.
+   */
   void stop();
+
+  /**
+   * @brief Returns the actual local TCP port bound by the acceptor.
+   *
+   * Useful when `ControlPlaneHttpConfig::port` was set to `0` (ephemeral port).
+   *
+   * @return Bound TCP port number in host byte order.
+   */
   uint16_t bound_port() const;
 
  private:
+  /**
+   * @brief Coroutine loop that accepts TCP sockets and spawns per-connection handlers.
+   */
   asio::awaitable<void> accept_loop();
+
+  /**
+   * @brief Coroutine that parses a single HTTP/1.1 request, routes it, and writes the response.
+   *
+   * @param socket Accepted client TCP socket.
+   */
   asio::awaitable<void> handle_connection(asio::ip::tcp::socket socket);
+
+  /**
+   * @brief Dispatches a parsed HTTP request to healthz, review API, or MCP handlers.
+   *
+   * @param method           HTTP method (e.g., `"GET"`, `"POST"`).
+   * @param target           Request target path (query string stripped or ignored as appropriate).
+   * @param reviewer_header  Value of `X-Teleneko-Reviewer` header for audit attribution.
+   * @param actor_header     Value of `X-Teleneko-Mcp-Actor` header for MCP attribution.
+   * @param body             Raw HTTP request body.
+   * @return Structured HTTP status code and JSON response payload.
+   */
   HttpApiResponse route_request(std::string_view method,
                                 std::string_view target,
                                 std::string_view reviewer_header,
                                 std::string_view actor_header,
                                 std::string_view body);
 
-  asio::io_context& io_ctx_;
-  asio::ip::tcp::acceptor acceptor_;
-  ReviewHttpApi& review_api_;
-  McpServerAdapter& mcp_adapter_;
-  bool running_ = false;
+  asio::io_context& io_ctx_;         ///< Execution context for async accept and socket I/O.
+  asio::ip::tcp::acceptor acceptor_; ///< Listening TCP acceptor.
+  ReviewHttpApi& review_api_;        ///< Track A controlled review API service.
+  McpServerAdapter& mcp_adapter_;    ///< Track A MCP JSON-RPC 2.0 adapter.
+  bool running_ = false;             ///< True while `accept_loop()` is active.
 };
 
-// Newline-delimited JSON-RPC 2.0 stdio transport loop for MCP clients.
-// Strictly scoped to Track A via McpServerAdapter (zero Track B visibility).
+/**
+ * @brief Runs a newline-delimited JSON-RPC 2.0 stdio transport loop for MCP clients.
+ *
+ * Reads one JSON-RPC request per line from @p in, dispatches it through @p mcp_adapter,
+ * and writes compact single-line JSON-RPC responses to @p out. Strictly scoped to
+ * Track A via `McpServerAdapter` with zero Track B visibility.
+ *
+ * @param mcp_adapter   Track A MCP JSON-RPC adapter.
+ * @param mcp_actor_id  Identifier recorded in `audit_logs` as the acting MCP principal.
+ * @param in            Input stream supplying newline-delimited JSON-RPC requests.
+ * @param out           Output stream receiving newline-delimited JSON-RPC responses.
+ */
 void run_mcp_stdio_loop(McpServerAdapter& mcp_adapter,
                         std::string_view mcp_actor_id,
                         std::istream& in,

@@ -1,3 +1,8 @@
+/**
+ * @file markdown_terminal_renderer.cpp
+ * @brief Implementation of MarkdownTerminalRenderer inline and block formatting.
+ */
+
 #include "markdown_terminal_renderer.hpp"
 
 #include <sstream>
@@ -6,6 +11,10 @@ namespace teleneko::tui {
 
 namespace {
 
+/**
+ * @brief Processes inline Markdown spans (`**bold**` and `` `code` ``) on a
+ *        single line, closing any unterminated ANSI SGR state at line end.
+ */
 std::string render_inline(std::string_view line, bool ansi) {
   std::string out;
   out.reserve(line.size() + 16);
@@ -13,6 +22,7 @@ std::string render_inline(std::string_view line, bool ansi) {
   bool in_code = false;
 
   for (size_t i = 0; i < line.size();) {
+    // Toggle bold (**...**) only outside inline code spans.
     if (!in_code && i + 1 < line.size() && line[i] == '*' && line[i + 1] == '*') {
       in_bold = !in_bold;
       if (ansi) {
@@ -21,6 +31,7 @@ std::string render_inline(std::string_view line, bool ansi) {
       i += 2;
       continue;
     }
+    // Toggle inline code (`...`) with yellow foreground when ANSI is enabled.
     if (line[i] == '`') {
       in_code = !in_code;
       if (ansi) {
@@ -31,6 +42,7 @@ std::string render_inline(std::string_view line, bool ansi) {
     }
     out.push_back(line[i++]);
   }
+  // Reset terminal attributes if the message left bold or code unclosed.
   if (ansi && (in_bold || in_code)) {
     out.append("\x1b[0m");
   }
@@ -46,6 +58,7 @@ std::string MarkdownTerminalRenderer::render(std::string_view markdown, bool ena
   bool in_fence = false;
 
   while (std::getline(iss, line)) {
+    // Toggle fenced code block state on ``` delimiters.
     if (line.rfind("```", 0) == 0) {
       in_fence = !in_fence;
       if (enable_ansi) {
@@ -56,6 +69,7 @@ std::string MarkdownTerminalRenderer::render(std::string_view markdown, bool ena
       continue;
     }
 
+    // Inside a code fence, emit lines verbatim with indentation and cyan tint.
     if (in_fence) {
       if (enable_ansi) {
         oss << "  \x1b[36m" << line << "\x1b[0m\n";
@@ -65,6 +79,7 @@ std::string MarkdownTerminalRenderer::render(std::string_view markdown, bool ena
       continue;
     }
 
+    // Block-level dispatch: headings (# / ##), blockquotes (>), bullet lists (- / *), or paragraph.
     if (line.rfind("# ", 0) == 0 || line.rfind("## ", 0) == 0) {
       const size_t pos = line.find(' ');
       const std::string_view heading = std::string_view(line).substr(pos + 1);

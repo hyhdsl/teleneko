@@ -1,3 +1,12 @@
+/**
+ * @file cas_media_storage.cpp
+ * @brief Implementation of Track A Content-Addressable Storage (CAS) for encrypted media blobs.
+ *
+ * Uses crash-safe temp-file + atomic rename writes into SHA-256 sharded paths
+ * (`<media_root>/blobs/<sha[0..1]>/<sha[2..3]>/<sha>`), enforces chat-scoped
+ * retention authorization on reads, and unlinks disk blobs only after `ITrackAStore`
+ * confirms zero `ACTIVE` and zero `RECALLED_RETAINED` references remain.
+ */
 #include "teleneko/server/track_a/cas_media_storage.hpp"
 
 #include <fstream>
@@ -16,6 +25,7 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
     std::span<const uint8_t> encrypted_bytes,
     std::string_view mime_hint,
     int64_t now_ms) {
+  // 1. Derive content-addressed sharded path from SHA-256 digest (never contains chat_id).
   const std::string sha_hex = shared::crypto::sha256_hex(encrypted_bytes);
   const auto rel_path = shared::media::derive_cas_relative_path(sha_hex);
   const auto abs_path = shared::media::resolve_cas_absolute_path(media_root_, sha_hex);
@@ -31,6 +41,8 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
         ProtocolErrorCode::InternalError, "failed to create CAS shard directory: " + ec.message());
   }
 
+  // 2. Deduplicate: skip disk write if the identical SHA-256 blob already exists.
+  //    Otherwise write to a staging .tmp file and atomically rename into place.
   if (!std::filesystem::exists(*abs_path, ec)) {
     const auto tmp_path = *abs_path;
     auto staging = tmp_path;
@@ -58,6 +70,7 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
     }
   }
 
+  // 3. Idempotently register blob metadata in media_blobs table.
   storage::MediaBlobRecord rec;
   rec.sha256_hex = sha_hex;
   rec.size_bytes = encrypted_bytes.size();
@@ -81,6 +94,7 @@ storage::StorageResult<std::vector<uint8_t>> CasMediaStorage::load_authorized_bl
         ProtocolErrorCode::InvalidIdentifier, "invalid sha256_hex");
   }
 
+  // Enforce active chat membership reference + retention cutoff (410 Gone) before disk read.
   const auto auth = store_.resolve_authorized_media_download(chat_id, sha256_hex, effective_cutoff_ms);
   if (!auth.ok()) {
     return storage::StorageResult<std::vector<uint8_t>>::failure(auth.status.code, auth.status.message);
@@ -107,6 +121,8 @@ storage::StorageResult<std::vector<uint8_t>> CasMediaStorage::load_authorized_bl
 }
 
 storage::StorageResult<uint64_t> CasMediaStorage::prune_unreferenced_blobs(uint32_t batch_limit) {
+  // Atomically delete DB rows that have zero ACTIVE and zero RECALLED_RETAINED refs first,
+  // then unlink the corresponding physical files so no live or audit-retained blob is ever lost.
   const auto reclaimed = store_.collect_and_delete_unreferenced_blobs(batch_limit);
   if (!reclaimed.ok()) {
     return storage::StorageResult<uint64_t>::failure(reclaimed.status.code, reclaimed.status.message);

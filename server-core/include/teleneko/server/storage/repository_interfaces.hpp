@@ -1,3 +1,14 @@
+/**
+ * @file repository_interfaces.hpp
+ * @brief Track A persistence domain records and pure-virtual `ITrackAStore` repository contract.
+ *
+ * Defines the backend-agnostic data transfer structs and repository interface
+ * implemented by both `SqliteTrackAStore` and `MysqlTrackAStore`.
+ *
+ * @security Structural Track B Isolation Invariant: ZERO Track B (`s_<uuidv7>`)
+ *           tables, record types, or repository methods exist anywhere in this
+ *           interface. Track B lives strictly in volatile RAM.
+ */
 #pragma once
 
 #include <array>
@@ -14,275 +25,432 @@
 
 namespace teleneko::server::storage {
 
+/**
+ * @brief Outcome status returned by Track A storage operations.
+ */
 struct StorageStatus {
-  shared::protocol::ProtocolErrorCode code = shared::protocol::ProtocolErrorCode::Ok;
-  std::string message;
+  shared::protocol::ProtocolErrorCode code = shared::protocol::ProtocolErrorCode::Ok;  ///< Canonical protocol/storage error code.
+  std::string message;  ///< Human-readable diagnostic message (empty on success).
 
+  /// @brief Returns true if `code == ProtocolErrorCode::Ok`.
   bool ok() const noexcept { return code == shared::protocol::ProtocolErrorCode::Ok; }
+  /// @brief Constructs a successful `StorageStatus`.
   static StorageStatus success() { return {}; }
+  /// @brief Constructs a failed `StorageStatus` with @p c and @p msg.
   static StorageStatus error(shared::protocol::ProtocolErrorCode c, std::string msg) {
     return StorageStatus{c, std::move(msg)};
   }
 };
 
+/**
+ * @brief Result wrapper pairing a `StorageStatus` with an optional value payload.
+ *
+ * @tparam T  Domain record or scalar returned on success.
+ */
 template <typename T>
 struct StorageResult {
-  StorageStatus status;
-  std::optional<T> value;
+  StorageStatus status;     ///< Operation outcome status.
+  std::optional<T> value;   ///< Populated value when `status.ok()` is true.
 
+  /// @brief Returns true if the operation succeeded and `value` is engaged.
   bool ok() const noexcept { return status.ok() && value.has_value(); }
+  /// @brief Constructs a successful `StorageResult` wrapping @p v.
   static StorageResult<T> success(T v) { return StorageResult<T>{StorageStatus::success(), std::move(v)}; }
+  /// @brief Constructs a failed `StorageResult` with error code @p c and message @p msg.
   static StorageResult<T> failure(shared::protocol::ProtocolErrorCode c, std::string msg) {
     return StorageResult<T>{StorageStatus::error(c, std::move(msg)), std::nullopt};
   }
 };
 
+/**
+ * @brief Singleton tenant-wide policy and active audit public key configuration.
+ */
 struct ServerPolicyRecord {
-  bool guest_enabled = false;
-  uint32_t guest_ttl_sec = 3600;
-  uint32_t default_retention_days = 90;
-  uint32_t max_retention_days = 365;
-  uint32_t active_audit_key_version = 1;
-  std::array<uint8_t, 32> active_tak_pub{};
-  int64_t updated_at_ms = 0;
+  bool guest_enabled = false;                ///< Whether Track A ephemeral guest leases may be issued.
+  uint32_t guest_ttl_sec = 3600;             ///< Lifetime in seconds of newly issued guest leases.
+  uint32_t default_retention_days = 90;      ///< Default Track A retention window (days).
+  uint32_t max_retention_days = 365;         ///< Hard upper bound for per-chat retention overrides (days).
+  uint32_t active_audit_key_version = 1;     ///< Version tag of the active Tenant Audit Public Key (`TAK_pub`).
+  std::array<uint8_t, 32> active_tak_pub{};  ///< 32-byte X25519 `TAK_pub` used by clients to seal audit DEKs.
+  int64_t updated_at_ms = 0;                 ///< Last policy update timestamp (UTC epoch ms).
 };
 
+/**
+ * @brief Persistent registered user account record (`users` table).
+ */
 struct UserRecord {
-  std::string user_id;  // u_<uuidv7>
-  std::string username;
-  std::string password_hash;
-  std::array<uint8_t, 32> identity_ed25519_pub{};
-  std::vector<uint8_t> totp_secret_enc;
-  bool totp_enabled = false;
-  int64_t totp_last_step = 0;
-  std::string recovery_codes_hash_json = "[]";
-  std::string status = "active";
-  int64_t created_at_ms = 0;
+  std::string user_id;                         ///< Prefixed UUIDv7 user identifier (`u_<uuidv7>`).
+  std::string username;                        ///< Unique login handle.
+  std::string password_hash;                   ///< libsodium Argon2id encoded password hash.
+  std::array<uint8_t, 32> identity_ed25519_pub{}; ///< Long-term 32-byte Ed25519 identity public key.
+  std::vector<uint8_t> totp_secret_enc;        ///< Stored TOTP shared secret bytes (empty if TOTP not configured).
+  bool totp_enabled = false;                   ///< True when RFC 6238 TOTP 2FA is enforced on login.
+  int64_t totp_last_step = 0;                  ///< Last accepted 30-second TOTP time step (prevents replay).
+  std::string recovery_codes_hash_json = "[]"; ///< JSON array of remaining single-use Argon2id recovery code hashes.
+  std::string status = "active";               ///< Account lifecycle state (`"active"`, `"disabled"`, etc.).
+  int64_t created_at_ms = 0;                   ///< Account creation timestamp (UTC epoch ms).
 };
 
+/**
+ * @brief Enrolled client device key bundle (`devices` table).
+ */
 struct DeviceRecord {
-  std::string device_id;  // d_<uuidv7>
-  std::string user_id;    // u_<uuidv7>
-  std::string device_name;
-  std::array<uint8_t, 32> sign_ed25519_pub{};
-  std::array<uint8_t, 32> dh_x25519_pub{};
-  std::optional<int64_t> revoked_at_ms;
-  int64_t last_seen_ms = 0;
-  int64_t created_at_ms = 0;
+  std::string device_id;                      ///< Prefixed UUIDv7 device identifier (`d_<uuidv7>`).
+  std::string user_id;                        ///< Owning user identifier (`u_<uuidv7>`).
+  std::string device_name;                    ///< Human-readable device label.
+  std::array<uint8_t, 32> sign_ed25519_pub{}; ///< 32-byte Ed25519 device signing public key.
+  std::array<uint8_t, 32> dh_x25519_pub{};    ///< 32-byte X25519 device key-agreement public key.
+  std::optional<int64_t> revoked_at_ms;       ///< Revocation timestamp if revoked; `std::nullopt` while active.
+  int64_t last_seen_ms = 0;                   ///< Last authentication/activity timestamp (UTC epoch ms).
+  int64_t created_at_ms = 0;                  ///< Initial enrollment timestamp (UTC epoch ms).
 };
 
+/**
+ * @brief Time-bounded Track A guest session lease (`guest_leases` table).
+ */
 struct GuestLeaseRecord {
-  std::string guest_id;  // g_<uuidv7>
-  std::string display_name;
-  std::array<uint8_t, 32> ephemeral_ed25519_pub{};
-  int64_t issued_at_ms = 0;
-  int64_t expires_at_ms = 0;
-  std::optional<int64_t> revoked_at_ms;
+  std::string guest_id;                             ///< Prefixed UUIDv7 guest identifier (`g_<uuidv7>`).
+  std::string display_name;                         ///< Guest display name.
+  std::array<uint8_t, 32> ephemeral_ed25519_pub{};  ///< 32-byte ephemeral Ed25519 public key bound to the lease.
+  int64_t issued_at_ms = 0;                         ///< Lease issuance timestamp (UTC epoch ms).
+  int64_t expires_at_ms = 0;                        ///< Lease expiration timestamp (UTC epoch ms).
+  std::optional<int64_t> revoked_at_ms;             ///< Early revocation timestamp if explicitly revoked.
 };
 
+/**
+ * @brief Persistent Track A chat room/channel metadata (`chats` table).
+ */
 struct ChatRecord {
-  std::string chat_id;    // c_<uuidv7>
-  std::string chat_type;  // direct | group | public_channel | private_room
-  std::string title;
-  uint64_t current_epoch = 1;
-  std::optional<uint32_t> retention_days_override;
-  std::optional<std::string> announcement_id;
-  std::vector<uint8_t> announcement_blob;
-  std::vector<uint8_t> announcement_sig;
-  int64_t created_at_ms = 0;
+  std::string chat_id;                          ///< Prefixed UUIDv7 Track A chat identifier (`c_<uuidv7>`).
+  std::string chat_type;                        ///< Room kind: `"direct"`, `"group"`, `"public_channel"`, or `"private_room"`.
+  std::string title;                            ///< Human-readable chat title.
+  uint64_t current_epoch = 1;                   ///< Monotonically increasing group key epoch (incremented on member removal/rekey).
+  std::optional<uint32_t> retention_days_override; ///< Optional per-chat retention window override (clamped by global max).
+  std::optional<std::string> announcement_id;   ///< Latest announcement identifier, if set.
+  std::vector<uint8_t> announcement_blob;       ///< Encrypted/serialized announcement payload.
+  std::vector<uint8_t> announcement_sig;        ///< Ed25519 signature over the announcement payload.
+  int64_t created_at_ms = 0;                    ///< Chat creation timestamp (UTC epoch ms).
 };
 
+/**
+ * @brief Membership, RBAC role, and epoch key distribution state (`chat_members` table).
+ */
 struct ChatMemberRecord {
-  std::string chat_id;
-  std::string principal_id;  // u_* or g_*
-  shared::identity::ChatRole role = shared::identity::ChatRole::Member;
-  uint64_t permission_mask = 0;
-  uint64_t joined_epoch = 1;
-  std::string join_state = "active";  // pending | active | kicked | left
-  std::vector<uint8_t> wrapped_epoch_key_for_devices;
-  int64_t updated_at_ms = 0;
+  std::string chat_id;        ///< Target Track A chat identifier (`c_<uuidv7>`).
+  std::string principal_id;   ///< Member identifier (`u_<uuidv7>` or `g_<uuidv7>`).
+  shared::identity::ChatRole role = shared::identity::ChatRole::Member; ///< Assigned RBAC role.
+  uint64_t permission_mask = 0;         ///< Effective RBAC permission bitmask.
+  uint64_t joined_epoch = 1;            ///< Group key epoch at which the member joined.
+  std::string join_state = "active";    ///< Membership state: `"pending"`, `"active"`, `"kicked"`, or `"left"`.
+  std::vector<uint8_t> wrapped_epoch_key_for_devices; ///< Epoch key wrapped for this member's active devices.
+  int64_t updated_at_ms = 0;            ///< Last membership update timestamp (UTC epoch ms).
 };
 
+/**
+ * @brief Active encrypted Track A message record (`messages` table).
+ */
 struct TrackAMessageRecord {
-  std::string message_id;  // m_<uuidv7>
-  std::string chat_id;     // c_<uuidv7>
-  uint64_t chat_seq = 0;
-  std::string sender_id;
-  std::string sender_device_id;
-  uint64_t epoch = 1;
-  int64_t created_at_ms = 0;
-  bool is_recalled = false;
-  std::vector<uint8_t> ciphertext;
-  std::vector<uint8_t> content_nonce;
-  std::vector<uint8_t> wrapped_dek_group;
-  std::vector<uint8_t> group_wrap_nonce;
-  std::vector<uint8_t> wrapped_dek_audit;
-  uint32_t audit_key_version = 1;
-  std::array<uint8_t, 64> sig_sender{};
-  std::array<uint8_t, 32> merkle_leaf_hash{};
-  std::vector<std::string> media_sha256_refs;
+  std::string message_id;                 ///< Prefixed UUIDv7 message identifier (`m_<uuidv7>`).
+  std::string chat_id;                    ///< Owning Track A chat identifier (`c_<uuidv7>`).
+  uint64_t chat_seq = 0;                  ///< Monotonically increasing per-chat sequence number assigned on insert.
+  std::string sender_id;                  ///< Sender principal identifier (`u_*` or `g_*`).
+  std::string sender_device_id;           ///< Sending device identifier (`d_*`, empty for guests).
+  uint64_t epoch = 1;                     ///< Chat key epoch under which the message DEK was wrapped.
+  int64_t created_at_ms = 0;              ///< Message creation timestamp (UTC epoch ms).
+  bool is_recalled = false;               ///< True once replaced by a recall tombstone (live ciphertext scrubbed).
+  std::vector<uint8_t> ciphertext;        ///< AEAD-encrypted message payload (empty when recalled).
+  std::vector<uint8_t> content_nonce;     ///< AEAD nonce used to encrypt `ciphertext`.
+  std::vector<uint8_t> wrapped_dek_group; ///< Message DEK wrapped with the chat epoch key.
+  std::vector<uint8_t> group_wrap_nonce;  ///< Nonce used to wrap `wrapped_dek_group`.
+  std::vector<uint8_t> wrapped_dek_audit; ///< Message DEK sealed to offline `TAK_pub` (X25519 ephemeral + AEAD).
+  uint32_t audit_key_version = 1;         ///< Version of `TAK_pub` used to produce `wrapped_dek_audit`.
+  std::array<uint8_t, 64> sig_sender{};   ///< Sender Ed25519 signature authenticating the message envelope.
+  std::array<uint8_t, 32> merkle_leaf_hash{}; ///< SHA-256 leaf hash committed into Track A Merkle checkpoints.
+  std::vector<std::string> media_sha256_refs; ///< SHA-256 hex digests of CAS media blobs attached to this message.
 };
 
+/**
+ * @brief Signed tombstone record emitted when a Track A message is recalled (`recall_events` table).
+ */
 struct RecallEventRecord {
-  std::string recall_event_id;    // r_<uuidv7>
-  std::string chat_id;            // c_<uuidv7>
-  std::string target_message_id;  // m_<uuidv7>
-  std::string actor_id;           // u_<uuidv7>
-  std::string actor_role;         // owner | admin | moderator
-  uint32_t reason_code = 0;
-  int64_t recalled_at_ms = 0;
-  std::array<uint8_t, 64> tombstone_sig{};
-  std::array<uint8_t, 32> tombstone_leaf_hash{};
+  std::string recall_event_id;                  ///< Prefixed UUIDv7 recall event identifier (`r_<uuidv7>`).
+  std::string chat_id;                          ///< Owning Track A chat identifier (`c_<uuidv7>`).
+  std::string target_message_id;                ///< Recalled message identifier (`m_<uuidv7>`).
+  std::string actor_id;                         ///< Principal who initiated the recall (`u_<uuidv7>`).
+  std::string actor_role;                       ///< Role under which recall was authorized (`"owner"`, `"admin"`, `"moderator"`, or sender).
+  uint32_t reason_code = 0;                     ///< Application-defined recall reason code.
+  int64_t recalled_at_ms = 0;                   ///< Recall timestamp (UTC epoch ms).
+  std::array<uint8_t, 64> tombstone_sig{};      ///< Ed25519 signature authenticating the tombstone.
+  std::array<uint8_t, 32> tombstone_leaf_hash{};///< SHA-256 leaf hash committed into Track A Merkle checkpoints.
 };
 
+/**
+ * @brief Sealed copy of a recalled Track A message preserved exclusively for offline audit (`messages_retained` table).
+ *
+ * Never returned by regular client sync, search, or media APIs; accessible only
+ * through `ReviewHttpApi` (with mandatory `audit_logs` entry) and decrypted offline
+ * via `decrypt_retained_message_offline()`.
+ */
 struct RetainedMessageRecord {
-  std::string message_id;
-  std::string chat_id;
-  std::string recall_event_id;
-  std::string sender_id;
-  uint64_t epoch = 1;
-  int64_t original_created_at_ms = 0;
-  std::vector<uint8_t> ciphertext;
-  std::vector<uint8_t> content_nonce;
-  std::vector<uint8_t> wrapped_dek_group;
-  std::vector<uint8_t> group_wrap_nonce;
-  std::vector<uint8_t> wrapped_dek_audit;
-  uint32_t audit_key_version = 1;
-  std::array<uint8_t, 64> sig_sender{};
-  std::array<uint8_t, 32> merkle_leaf_hash{};
-  int64_t retained_at_ms = 0;
+  std::string message_id;                 ///< Original message identifier (`m_<uuidv7>`).
+  std::string chat_id;                    ///< Owning Track A chat identifier (`c_<uuidv7>`).
+  std::string recall_event_id;            ///< Associated recall tombstone identifier (`r_<uuidv7>`).
+  std::string sender_id;                  ///< Original message sender identifier.
+  uint64_t epoch = 1;                     ///< Original chat key epoch.
+  int64_t original_created_at_ms = 0;     ///< Original message creation timestamp (UTC epoch ms).
+  std::vector<uint8_t> ciphertext;        ///< Original AEAD ciphertext preserved for offline audit.
+  std::vector<uint8_t> content_nonce;     ///< Original AEAD content nonce.
+  std::vector<uint8_t> wrapped_dek_group; ///< Original group-wrapped DEK.
+  std::vector<uint8_t> group_wrap_nonce;  ///< Original group wrap nonce.
+  std::vector<uint8_t> wrapped_dek_audit; ///< Audit-sealed DEK decryptable only with offline `TAK_priv`.
+  uint32_t audit_key_version = 1;         ///< Version of `TAK_pub` used for `wrapped_dek_audit`.
+  std::array<uint8_t, 64> sig_sender{};   ///< Original sender Ed25519 signature.
+  std::array<uint8_t, 32> merkle_leaf_hash{}; ///< Original Merkle leaf hash.
+  int64_t retained_at_ms = 0;             ///< Timestamp when moved into `messages_retained` (UTC epoch ms).
 };
 
+/**
+ * @brief Single entry returned by Track A paginated sync, pairing a message with any recall tombstone.
+ */
 struct SyncItemRecord {
-  TrackAMessageRecord message;
-  std::optional<RecallEventRecord> recall_tombstone;
+  TrackAMessageRecord message;                     ///< Message record (ciphertext empty if `is_recalled == true`).
+  std::optional<RecallEventRecord> recall_tombstone; ///< Present when the message has been recalled.
 };
 
+/**
+ * @brief Paginated result returned by `ITrackAStore::fetch_sync_page()`.
+ */
 struct SyncPageResult {
-  std::vector<SyncItemRecord> items;
-  uint64_t next_after_chat_seq = 0;
-  bool has_more = false;
-  int64_t effective_cutoff_ms = 0;
+  std::vector<SyncItemRecord> items;  ///< Ordered slice of messages with `chat_seq > after_chat_seq` and `created_at_ms >= effective_cutoff_ms`.
+  uint64_t next_after_chat_seq = 0;   ///< Cursor (`chat_seq` of last returned item) for fetching the next page.
+  bool has_more = false;              ///< True if additional unexpired messages exist beyond this page.
+  int64_t effective_cutoff_ms = 0;    ///< Retention cutoff timestamp enforced while building this page.
 };
 
+/**
+ * @brief Signed hash-chained Merkle checkpoint anchoring a range of Track A messages (`merkle_checkpoints` table).
+ */
 struct MerkleCheckpointRecord {
-  std::string checkpoint_id;  // k_<uuidv7>
-  std::string chat_id;
-  uint64_t checkpoint_seq = 0;
-  uint64_t epoch = 1;
-  uint64_t range_start_seq = 0;
-  uint64_t range_end_seq = 0;
-  std::array<uint8_t, 32> prev_checkpoint_hash{};
-  std::array<uint8_t, 32> merkle_root{};
-  std::array<uint8_t, 64> server_sig{};
-  int64_t created_at_ms = 0;
+  std::string checkpoint_id;                    ///< Prefixed UUIDv7 checkpoint identifier (`k_<uuidv7>`).
+  std::string chat_id;                          ///< Owning Track A chat identifier (`c_<uuidv7>`).
+  uint64_t checkpoint_seq = 0;                  ///< Monotonically increasing per-chat checkpoint sequence number.
+  uint64_t epoch = 1;                           ///< Chat epoch active when the checkpoint was sealed.
+  uint64_t range_start_seq = 0;                 ///< Inclusive start `chat_seq` covered by `merkle_root`.
+  uint64_t range_end_seq = 0;                   ///< Inclusive end `chat_seq` covered by `merkle_root`.
+  std::array<uint8_t, 32> prev_checkpoint_hash{}; ///< Hash of the preceding checkpoint (all zeros for genesis).
+  std::array<uint8_t, 32> merkle_root{};        ///< SHA-256 Merkle root over message/tombstone leaf hashes.
+  std::array<uint8_t, 64> server_sig{};         ///< Server Ed25519 signature binding the checkpoint.
+  int64_t created_at_ms = 0;                    ///< Checkpoint creation timestamp (UTC epoch ms).
 };
 
+/**
+ * @brief Metadata for a content-addressed encrypted media blob (`media_blobs` table).
+ */
 struct MediaBlobRecord {
-  std::string sha256_hex;
-  uint64_t size_bytes = 0;
-  std::string storage_rel_path;
-  std::string mime_hint = "application/octet-stream";
-  int64_t created_at_ms = 0;
+  std::string sha256_hex;                       ///< Lowercase 64-char SHA-256 digest of the encrypted blob.
+  uint64_t size_bytes = 0;                      ///< Byte length of the stored blob.
+  std::string storage_rel_path;                 ///< Sharded relative path under `media_root` (e.g., `ab/cd/<sha256>`).
+  std::string mime_hint = "application/octet-stream"; ///< Client-supplied MIME type hint.
+  int64_t created_at_ms = 0;                    ///< First upload registration timestamp (UTC epoch ms).
 };
 
+/**
+ * @brief Tamper-evident hash-chained audit log entry (`audit_logs` table).
+ */
 struct AuditLogRecord {
-  std::string audit_id;  // a_<uuidv7>
-  std::string actor_id;
-  std::string actor_kind;  // user | admin | bot | mcp | cli | system
-  std::string action_type;
-  std::optional<std::string> target_chat_id;
-  std::optional<std::string> target_entity_id;
-  std::string metadata_json = "{}";
-  std::array<uint8_t, 32> prev_log_hash{};
-  std::array<uint8_t, 32> entry_hash{};
-  int64_t created_at_ms = 0;
+  std::string audit_id;                         ///< Prefixed UUIDv7 audit entry identifier (`a_<uuidv7>`).
+  std::string actor_id;                         ///< Principal or operator who performed the action.
+  std::string actor_kind;                       ///< Actor category: `"user"`, `"admin"`, `"bot"`, `"mcp"`, `"cli"`, or `"system"`.
+  std::string action_type;                      ///< Machine-readable action name (e.g., `"review.get_retained"`, `"mcp.tools_call"`).
+  std::optional<std::string> target_chat_id;    ///< Optional Track A chat ID affected (`c_*`; never `s_*`).
+  std::optional<std::string> target_entity_id;  ///< Optional target message/user/device/checkpoint ID.
+  std::string metadata_json = "{}";             ///< Compact JSON metadata describing the event.
+  std::array<uint8_t, 32> prev_log_hash{};      ///< `entry_hash` of the preceding audit log row (hash chain).
+  std::array<uint8_t, 32> entry_hash{};         ///< SHA-256 digest committing this entry and `prev_log_hash`.
+  int64_t created_at_ms = 0;                    ///< Audit event timestamp (UTC epoch ms).
 };
 
-// Pure-virtual Track A persistence interface implemented independently for SQLite3 and MySQL 8.
-// Structural invariant: ZERO Track B (s_<uuidv7>) methods exist in this interface.
+/**
+ * @brief Pure-virtual Track A persistence interface implemented independently for SQLite3 and MySQL 8.
+ *
+ * @security Structural Invariant: ZERO Track B (`s_<uuidv7>`) methods exist in this interface.
+ *           Implementations must provide thread-safe transactional guarantees for atomic
+ *           sequence allocation, recall-to-retained migration, audit hash chaining, and CAS GC.
+ */
 class ITrackAStore {
  public:
   virtual ~ITrackAStore() = default;
 
+  /**
+   * @brief Applies raw DDL/migration SQL statements to initialize or upgrade the schema.
+   * @param migration_sql  One or more semicolon-delimited SQL statements.
+   * @return `StorageStatus::success()` on success, or an internal error status.
+   */
   virtual StorageStatus apply_migrations(std::string_view migration_sql) = 0;
 
+  // ---------------------------------------------------------------------------
   // Policy
+  // ---------------------------------------------------------------------------
+
+  /// @brief Reads the singleton tenant `ServerPolicyRecord` (returns defaults if uninitialized).
   virtual StorageResult<ServerPolicyRecord> get_policy() = 0;
+  /// @brief Inserts or updates the singleton tenant `ServerPolicyRecord`.
   virtual StorageStatus upsert_policy(const ServerPolicyRecord& policy) = 0;
 
+  // ---------------------------------------------------------------------------
   // Users, devices, guests
+  // ---------------------------------------------------------------------------
+
+  /// @brief Inserts a new registered user record; fails with `Conflict` on duplicate ID/username.
   virtual StorageStatus create_user(const UserRecord& user) = 0;
+  /// @brief Looks up a registered user by canonical `u_<uuidv7>` ID.
   virtual StorageResult<UserRecord> find_user_by_id(std::string_view user_id) = 0;
+  /// @brief Looks up a registered user by unique username.
   virtual StorageResult<UserRecord> find_user_by_username(std::string_view username) = 0;
+  /// @brief Lists up to @p limit registered users ordered by creation time.
   virtual StorageResult<std::vector<UserRecord>> list_users(uint32_t limit) = 0;
+  /// @brief Updates a user's lifecycle status (e.g., `"active"`, `"disabled"`).
   virtual StorageStatus update_user_status(std::string_view user_id, std::string_view status) = 0;
+  /// @brief Atomically advances `totp_last_step` to prevent TOTP code replay.
   virtual StorageStatus update_user_totp_step(std::string_view user_id, int64_t last_step) = 0;
+  /// @brief Replaces a user's JSON array of hashed single-use TOTP recovery codes.
   virtual StorageStatus update_user_recovery_codes_json(
       std::string_view user_id,
       std::string_view recovery_codes_hash_json) = 0;
+  /// @brief Registers or updates an enrolled device key bundle for a user.
   virtual StorageStatus register_device(const DeviceRecord& device) = 0;
+  /// @brief Marks a device as revoked at @p revoked_at_ms.
   virtual StorageStatus revoke_device(std::string_view device_id, int64_t revoked_at_ms) = 0;
+  /// @brief Returns all non-revoked devices enrolled for @p user_id.
   virtual StorageResult<std::vector<DeviceRecord>> list_active_devices(std::string_view user_id) = 0;
+  /// @brief Inserts or updates a Track A ephemeral guest lease.
   virtual StorageStatus upsert_guest_lease(const GuestLeaseRecord& lease) = 0;
+  /// @brief Resolves a guest lease if it exists, is not revoked, and `expires_at_ms > now_ms`.
   virtual StorageResult<GuestLeaseRecord> find_valid_guest(std::string_view guest_id, int64_t now_ms) = 0;
 
+  // ---------------------------------------------------------------------------
   // Chats & members
+  // ---------------------------------------------------------------------------
+
+  /// @brief Creates a new Track A chat (`c_<uuidv7>`).
   virtual StorageStatus create_chat(const ChatRecord& chat) = 0;
+  /// @brief Fetches metadata for a Track A chat by ID.
   virtual StorageResult<ChatRecord> find_chat(std::string_view chat_id) = 0;
+  /// @brief Inserts or updates a member's role, permission mask, join state, and wrapped epoch key.
   virtual StorageStatus upsert_chat_member(const ChatMemberRecord& member) = 0;
+  /// @brief Looks up a specific principal's membership record in @p chat_id.
   virtual StorageResult<ChatMemberRecord> find_chat_member(std::string_view chat_id,
                                                            std::string_view principal_id) = 0;
+  /// @brief Lists all members in @p chat_id with `join_state == "active"`.
   virtual StorageResult<std::vector<ChatMemberRecord>> list_active_chat_members(
       std::string_view chat_id) = 0;
+  /// @brief Atomically increments `chats.current_epoch` and returns the new epoch number.
   virtual StorageResult<uint64_t> increment_chat_epoch(std::string_view chat_id) = 0;
+  /// @brief Sets or clears the per-chat retention override in days.
   virtual StorageStatus update_chat_retention_override(
       std::string_view chat_id,
       std::optional<uint32_t> retention_days) = 0;
+  /// @brief Stores a signed chat announcement blob for @p chat_id.
   virtual StorageStatus set_chat_announcement(std::string_view chat_id,
                                               std::string_view announcement_id,
                                               const std::vector<uint8_t>& blob,
                                               const std::vector<uint8_t>& sig) = 0;
 
+  // ---------------------------------------------------------------------------
   // Messages, retention cutoff (410 Gone), atomic recall -> messages_retained, pins
+  // ---------------------------------------------------------------------------
+
+  /**
+   * @brief Atomically allocates the next per-chat `chat_seq` and inserts a Track A message.
+   * @param msg  Message record to persist (caller-supplied `chat_seq` is ignored/assigned by store).
+   * @return Newly assigned monotonic `chat_seq` on success.
+   */
   virtual StorageResult<uint64_t> append_message(const TrackAMessageRecord& msg) = 0;
+
+  /**
+   * @brief Fetches a paginated slice of unexpired Track A messages and recall tombstones.
+   * @param chat_id              Target Track A chat (`c_<uuidv7>`).
+   * @param after_chat_seq       Exclusive lower sequence cursor.
+   * @param effective_cutoff_ms  Minimum `created_at_ms`; older messages are excluded (410 Gone).
+   * @param limit                Maximum number of items to return.
+   * @return `SyncPageResult` with items, next cursor, and `has_more` flag.
+   */
   virtual StorageResult<SyncPageResult> fetch_sync_page(std::string_view chat_id,
                                                         uint64_t after_chat_seq,
                                                         int64_t effective_cutoff_ms,
                                                         uint32_t limit) = 0;
+
+  /**
+   * @brief Atomically recalls a Track A message within a single database transaction.
+   *
+   * Copies the original encrypted payload into `messages_retained`, scrubs live
+   * ciphertext/nonces/DEKs in `messages` (`is_recalled = 1`), removes live media
+   * references if appropriate, and inserts the signed `RecallEventRecord` tombstone.
+   *
+   * @param recall  Signed recall tombstone metadata.
+   * @return `StorageStatus::success()` on commit, or `NotFound`/`Conflict`/error on failure.
+   */
   virtual StorageStatus recall_message_atomic(const RecallEventRecord& recall) = 0;
+
+  /// @brief Pins or unpins a message in a Track A chat.
   virtual StorageStatus set_pinned_flag(std::string_view chat_id,
                                         std::string_view message_id,
                                         std::string_view pinned_by,
                                         bool pinned_flag,
                                         int64_t pinned_at_ms) = 0;
+
+  /// @brief Deletes Track A messages (and dependent refs) older than @p effective_cutoff_ms; returns deleted count.
   virtual StorageResult<uint64_t> prune_expired_messages(std::string_view chat_id,
                                                          int64_t effective_cutoff_ms) = 0;
 
+  // ---------------------------------------------------------------------------
   // Controlled Review API / Offline Audit ONLY (never called by regular sync/search/media APIs)
+  // ---------------------------------------------------------------------------
+
+  /// @brief Retrieves a sealed `RetainedMessageRecord` from `messages_retained` for controlled audit review.
   virtual StorageResult<RetainedMessageRecord> fetch_retained_message(
       std::string_view chat_id,
       std::string_view message_id) = 0;
 
+  // ---------------------------------------------------------------------------
   // CAS Media blobs & refs
+  // ---------------------------------------------------------------------------
+
+  /// @brief Idempotently registers a content-addressed media blob in `media_blobs`.
   virtual StorageStatus register_media_blob(const MediaBlobRecord& blob) = 0;
+  /// @brief Attaches a reference from a Track A message to an existing CAS media blob.
   virtual StorageStatus attach_media_ref(std::string_view chat_id,
                                          std::string_view message_id,
                                          std::string_view sha256_hex,
                                          uint64_t epoch,
                                          int64_t created_at_ms) = 0;
+  /**
+   * @brief Authorizes a media download for @p chat_id if a non-recalled, unexpired reference exists.
+   * @return `MediaBlobRecord` on success, `ExpiredGone` (410) if all refs expired, or `NotFound`/`Forbidden`.
+   */
   virtual StorageResult<MediaBlobRecord> resolve_authorized_media_download(
       std::string_view chat_id,
       std::string_view sha256_hex,
       int64_t effective_cutoff_ms) = 0;
+  /**
+   * @brief Atomically finds and deletes up to @p batch_limit `media_blobs` rows with zero `media_refs`.
+   * @return Deleted `MediaBlobRecord` entries so the caller (`CasMediaStorage`) can unlink their disk files.
+   */
   virtual StorageResult<std::vector<MediaBlobRecord>> collect_and_delete_unreferenced_blobs(
       uint32_t batch_limit) = 0;
 
+  // ---------------------------------------------------------------------------
   // Merkle checkpoints & tamper-evident audit logs
+  // ---------------------------------------------------------------------------
+
+  /// @brief Returns the latest `MerkleCheckpointRecord` for @p chat_id, or `std::nullopt` if none exist.
   virtual StorageResult<std::optional<MerkleCheckpointRecord>> latest_checkpoint(
       std::string_view chat_id) = 0;
+  /// @brief Appends a newly signed `MerkleCheckpointRecord` for a Track A chat.
   virtual StorageStatus append_checkpoint(const MerkleCheckpointRecord& ckpt) = 0;
+  /// @brief Atomically links `prev_log_hash` to the chain tip and appends a tamper-evident `AuditLogRecord`.
   virtual StorageStatus append_audit_log(const AuditLogRecord& entry) = 0;
+  /// @brief Lists up to @p limit recent audit log entries in reverse chronological order.
   virtual StorageResult<std::vector<AuditLogRecord>> list_audit_logs(uint32_t limit) = 0;
 };
 

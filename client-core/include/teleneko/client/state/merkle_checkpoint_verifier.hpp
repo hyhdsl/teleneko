@@ -1,3 +1,13 @@
+/**
+ * @file merkle_checkpoint_verifier.hpp
+ * @brief Client-side verifier for server-signed Track A Merkle checkpoints and
+ *        leaf inclusion proofs.
+ *
+ * Enables clients to independently detect silent database tampering, message
+ * omission, or checkpoint chain rollback on Track A chats without trusting
+ * server storage.
+ */
+
 #pragma once
 
 #include <array>
@@ -11,35 +21,64 @@
 
 namespace teleneko::client::state {
 
+/**
+ * @brief Client-side representation of a server-signed Track A Merkle checkpoint.
+ */
 struct ClientCheckpointView {
-  std::string chat_id;
-  uint64_t checkpoint_seq = 0;
-  uint64_t epoch = 1;
-  uint64_t range_start_seq = 0;
-  uint64_t range_end_seq = 0;
-  std::array<uint8_t, 32> prev_checkpoint_hash{};
-  std::array<uint8_t, 32> merkle_root{};
-  std::array<uint8_t, 64> server_sig{};
-  int64_t created_at_ms = 0;
+  std::string chat_id;                           ///< Track A chat identifier (`c_<uuidv7>`).
+  uint64_t checkpoint_seq = 0;                   ///< Monotonically increasing checkpoint sequence number.
+  uint64_t epoch = 1;                            ///< Chat epoch active when this checkpoint was sealed.
+  uint64_t range_start_seq = 0;                  ///< First message sequence number covered by `merkle_root`.
+  uint64_t range_end_seq = 0;                    ///< Last message sequence number covered by `merkle_root`.
+  std::array<uint8_t, 32> prev_checkpoint_hash{}; ///< SHA-256 hash linking to the immediately preceding checkpoint.
+  std::array<uint8_t, 32> merkle_root{};         ///< 32-byte SHA-256 Merkle root over the message range.
+  std::array<uint8_t, 64> server_sig{};          ///< Server's Ed25519 signature over the canonical checkpoint record.
+  int64_t created_at_ms = 0;                     ///< Server timestamp (Unix epoch milliseconds).
 };
 
-// Verifies server-signed Track A Merkle checkpoints and chain continuity on the client
-// to detect silent server DB tampering or rollback.
+/**
+ * @brief Verifies server-signed Track A Merkle checkpoints and chain continuity
+ *        on the client to detect silent server DB tampering or rollback.
+ */
 class MerkleCheckpointVerifier {
  public:
+  /**
+   * @brief Constructs a verifier pinned to the server's checkpoint Ed25519 public key.
+   * @param server_checkpoint_ed25519_pub 32-byte Ed25519 public key of the server.
+   */
   explicit MerkleCheckpointVerifier(std::array<uint8_t, 32> server_checkpoint_ed25519_pub);
 
-  // Verifies Ed25519 signature over Canonical("teleneko.v1.merkle.ckpt", ...) and optional prev link.
+  /**
+   * @brief Verifies a checkpoint's Ed25519 signature and optional hash-chain link.
+   *
+   * When `previous` is provided, verifies that `current` belongs to the same
+   * chat, increments `checkpoint_seq` by exactly 1, and carries a
+   * `prev_checkpoint_hash` equal to SHA-256 over the canonical serialization of
+   * `(previous.chat_id, previous.checkpoint_seq, previous.merkle_root)`.
+   * Then verifies `current.server_sig` over `Canonical("teleneko.v1.merkle.ckpt", ...)`.
+   *
+   * @param current Candidate checkpoint to authenticate.
+   * @param previous Optional immediately preceding verified checkpoint.
+   * @return `true` if chain linkage (when applicable) and Ed25519 signature are valid.
+   */
   bool verify_checkpoint(const ClientCheckpointView& current,
                          const std::optional<ClientCheckpointView>& previous) const noexcept;
 
+  /**
+   * @brief Verifies that a Track A message leaf hash is included in a verified checkpoint.
+   *
+   * @param leaf_hash 32-byte SHA-256 leaf digest of the message.
+   * @param proof Ordered Merkle audit path steps from leaf to root.
+   * @param checkpoint Previously verified checkpoint supplying the expected `merkle_root`.
+   * @return `true` if the recomputed root matches `checkpoint.merkle_root`.
+   */
   static bool verify_leaf_inclusion(
       const std::array<uint8_t, 32>& leaf_hash,
       const std::vector<shared::crypto::MerkleProofStep>& proof,
       const ClientCheckpointView& checkpoint) noexcept;
 
  private:
-  std::array<uint8_t, 32> server_pub_{};
+  std::array<uint8_t, 32> server_pub_{};  ///< Pinned 32-byte Ed25519 server checkpoint public key.
 };
 
 }  // namespace teleneko::client::state

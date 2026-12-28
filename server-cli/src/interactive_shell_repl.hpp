@@ -1,3 +1,12 @@
+/**
+ * @file interactive_shell_repl.hpp
+ * @brief Interactive `teleneko> ` administrative REPL shell for `server-cli`.
+ *
+ * Maintains per-session context (`use-db`, `use-media`, `json on|off`) and
+ * delegates command lines to `run_cli_argv()` so interactive and scripted
+ * invocations share identical parsing and Track A/B enforcement.
+ */
+
 #pragma once
 
 #include <istream>
@@ -7,8 +16,21 @@
 
 namespace teleneko::cli {
 
-// Runs the interactive "teleneko> " administrative shell until "exit"/"quit" or EOF.
-// Automatically suppresses ANSI escape codes when stdout is piped / non-TTY.
+/**
+ * @brief Runs the interactive `teleneko> ` administrative shell until `exit`,
+ *        `quit`, or EOF on `in`.
+ *
+ * Automatically suppresses ANSI escape codes when `style.enable_ansi` is false
+ * (e.g., piped stdout or `NO_COLOR` set). Session-scoped defaults (`use-db`,
+ * `use-media`) are automatically injected into delegated CLI invocations unless
+ * explicitly overridden on the command line.
+ *
+ * @param in Input stream supplying interactive commands (typically `std::cin`).
+ * @param out Output stream for prompts and command results.
+ * @param err Error stream for diagnostics.
+ * @param style Base output style (ANSI and initial JSON mode).
+ * @return Process exit code (`0` on normal REPL termination).
+ */
 int run_interactive_shell(std::istream& in,
                           std::ostream& out,
                           std::ostream& err,

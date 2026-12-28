@@ -1,3 +1,14 @@
+/**
+ * @file sqlite_track_a_store.cpp
+ * @brief Thread-safe SQLite3 implementation of `ITrackAStore` (WAL mode, `foreign_keys = ON`).
+ *
+ * Uses `std::mutex` serialization plus explicit `BEGIN IMMEDIATE` / `COMMIT` /
+ * `ROLLBACK` transactions to guarantee atomicity for per-chat monotonic `chat_seq`
+ * allocation, recall-to-retained ciphertext isolation (`messages_retained`),
+ * retention pruning, and reference-counted CAS media garbage collection.
+ *
+ * @security Track B (`s_<uuidv7>`) is structurally absent from every table and query.
+ */
 #include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
 
 #include <algorithm>
@@ -12,6 +23,7 @@ using shared::identity::ChatRole;
 using shared::identity::role_to_string;
 using shared::protocol::ProtocolErrorCode;
 
+// RAII wrapper guaranteeing sqlite3_finalize() on all return paths.
 struct StmtGuard {
   sqlite3_stmt* stmt = nullptr;
   ~StmtGuard() {
@@ -21,6 +33,7 @@ struct StmtGuard {
   }
 };
 
+// Extracts a UTF-8 string column from the current SQLite row (empty if NULL).
 std::string col_text(sqlite3_stmt* s, int col) {
   const auto* ptr = sqlite3_column_text(s, col);
   if (ptr == nullptr) return {};
@@ -69,6 +82,8 @@ ChatRole parse_role(std::string_view s) {
 }  // namespace
 
 SqliteTrackAStore::SqliteTrackAStore(const std::string& db_path) {
+  // Open with FULLMUTEX for defensive thread safety alongside mutex_, then enable
+  // foreign keys, WAL concurrency, and a 5s busy timeout.
   if (sqlite3_open_v2(db_path.c_str(),
                       &db_,
                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
@@ -655,6 +670,8 @@ StorageStatus SqliteTrackAStore::set_chat_announcement(std::string_view chat_id,
 }
 
 StorageResult<uint64_t> SqliteTrackAStore::append_message(const TrackAMessageRecord& msg) {
+  // BEGIN IMMEDIATE acquires a write lock up front so MAX(chat_seq)+1 allocation
+  // and INSERT execute atomically without sequence races.
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
     return StorageResult<uint64_t>::failure(st.code, st.message);
@@ -812,6 +829,11 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_vie
 }
 
 StorageStatus SqliteTrackAStore::recall_message_atomic(const RecallEventRecord& recall) {
+  // Four-step atomic recall transaction:
+  //   1. Record signed tombstone in recall_events.
+  //   2. Copy original ciphertext/DEKs into isolated messages_retained vault.
+  //   3. Null out live ciphertext/DEKs and set is_recalled=1 in messages.
+  //   4. Transition ACTIVE chat_media_refs to RECALLED_RETAINED (blocks regular downloads, preserves audit blobs).
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
     return st;
@@ -938,6 +960,8 @@ StorageStatus SqliteTrackAStore::set_pinned_flag(std::string_view chat_id,
 
 StorageResult<uint64_t> SqliteTrackAStore::prune_expired_messages(std::string_view chat_id,
                                                                   int64_t effective_cutoff_ms) {
+  // Atomically mark expired ACTIVE media refs as PURGEABLE (preserving RECALLED_RETAINED
+  // for offline audit) and delete expired non-recalled messages.
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
     return StorageResult<uint64_t>::failure(st.code, st.message);
@@ -1065,6 +1089,8 @@ StorageResult<MediaBlobRecord> SqliteTrackAStore::resolve_authorized_media_downl
     std::string_view chat_id,
     std::string_view sha256_hex,
     int64_t effective_cutoff_ms) {
+  // Prioritize ACTIVE refs over RECALLED_RETAINED/PURGEABLE in case the same blob was
+  // attached multiple times; reject non-ACTIVE (403) or expired (410 Gone) references.
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
   const char* sql =
@@ -1102,6 +1128,8 @@ StorageResult<MediaBlobRecord> SqliteTrackAStore::resolve_authorized_media_downl
 
 StorageResult<std::vector<MediaBlobRecord>> SqliteTrackAStore::collect_and_delete_unreferenced_blobs(
     uint32_t batch_limit) {
+  // CAS GC transaction: select blobs with ZERO ACTIVE and ZERO RECALLED_RETAINED refs,
+  // purge their PURGEABLE ref rows and media_blobs rows, and return them for disk unlink.
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
     return StorageResult<std::vector<MediaBlobRecord>>::failure(st.code, st.message);

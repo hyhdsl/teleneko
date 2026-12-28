@@ -1,3 +1,12 @@
+/**
+ * @file tls_frame_gateway.cpp
+ * @brief Implementation of the TLS 1.3 binary frame gateway and strand-serialized client sessions.
+ *
+ * Enforces OpenSSL TLS 1.3 minimum protocol version, performs initial Control
+ * authentication (user login or guest lease), registers registered-user devices in
+ * `RamOnlyFrameForwarder` with strand-posted async push callbacks, and runs the
+ * per-connection read/dispatch loop until disconnect or graceful shutdown.
+ */
 #include "teleneko/server/network/tls_frame_gateway.hpp"
 
 #include <openssl/ssl.h>
@@ -28,6 +37,7 @@ int64_t now_utc_ms() {
       .count();
 }
 
+// Serializes a 12-byte BinaryFrameHeader followed immediately by its protobuf payload.
 std::vector<uint8_t> pack_wire_frame(FrameTrack track,
                                      FrameMsgType msg_type,
                                      uint16_t flags,
@@ -84,6 +94,8 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
   }
 
  private:
+  // Appends a framed wire buffer onto the strand-owned write queue and starts write_loop() if idle.
+  // Must only be called on strand_.
   void queue_write_on_strand(std::vector<uint8_t> wire_frame) {
     if (closed_) return;
     write_queue_.push_back(std::move(wire_frame));
@@ -97,6 +109,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
     }
   }
 
+  // Drains write_queue_ sequentially on strand_ so Asio async_write() calls never overlap.
   asio::awaitable<void> write_loop() {
     while (!write_queue_.empty() && !closed_) {
       auto frame = std::move(write_queue_.front());
@@ -112,6 +125,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
     writing_ = false;
   }
 
+  // Reads a fixed-size BinaryFrameHeader, validates magic/version/length, and reads the payload.
   asio::awaitable<bool> read_frame(BinaryFrameHeader& out_hdr, std::vector<uint8_t>& out_payload) {
     std::array<uint8_t, BinaryFrameHeader::kEncodedSize> hdr_buf{};
     asio::error_code ec;
@@ -141,6 +155,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
     co_return true;
   }
 
+  // Enforces that the very first frame after TLS 1.3 handshake is a valid Control login or guest lease.
   asio::awaitable<bool> perform_authentication() {
     BinaryFrameHeader hdr;
     std::vector<uint8_t> payload;
@@ -254,14 +269,17 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
     co_return false;
   }
 
+  // Main session coroutine: TLS 1.3 handshake -> Control auth -> frame dispatch loop -> Track B cleanup.
   asio::awaitable<void> run() {
     asio::error_code ec;
+    // 1. Complete mandatory TLS 1.3 server handshake before reading any protocol bytes.
     co_await stream_.async_handshake(asio::ssl::stream_base::server,
                                      asio::redirect_error(asio::use_awaitable, ec));
     if (ec) {
       co_return;
     }
 
+    // 2. Authenticate principal, then enter main binary frame read/dispatch loop.
     if (co_await perform_authentication()) {
       while (!closed_) {
         BinaryFrameHeader hdr;

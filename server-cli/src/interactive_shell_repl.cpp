@@ -1,3 +1,9 @@
+/**
+ * @file interactive_shell_repl.cpp
+ * @brief Implementation of the interactive `teleneko> ` REPL loop, tokenizer,
+ *        and session-context flag injection.
+ */
+
 #include "interactive_shell_repl.hpp"
 
 #include <string>
@@ -7,6 +13,10 @@ namespace teleneko::cli {
 
 namespace {
 
+/**
+ * @brief Splits a REPL input line on spaces/tabs while preserving double-quoted
+ *        arguments as single tokens.
+ */
 std::vector<std::string> split_shell_tokens(const std::string& line) {
   std::vector<std::string> tokens;
   std::string current;
@@ -31,6 +41,7 @@ std::vector<std::string> split_shell_tokens(const std::string& line) {
   return tokens;
 }
 
+/** @brief Returns `true` if `tokens` already contains `flag` or `flag=...`. */
 bool has_flag(const std::vector<std::string>& tokens, const std::string& flag) {
   for (const auto& t : tokens) {
     if (t == flag || t.rfind(flag + "=", 0) == 0) {
@@ -40,6 +51,7 @@ bool has_flag(const std::vector<std::string>& tokens, const std::string& flag) {
   return false;
 }
 
+/** @brief Prints the interactive command tree and REPL session built-ins. */
 void print_repl_help(std::ostream& out) {
   out << "teleneko operations CLI command tree:\n"
       << "  Lifecycle:  init | backup | prune\n"
@@ -57,6 +69,7 @@ int run_interactive_shell(std::istream& in,
                           std::ostream& out,
                           std::ostream& err,
                           const OutputStyle& base_style) {
+  // Mutable REPL session context persisted across commands until overwritten.
   std::string session_db;
   std::string session_media;
   OutputStyle session_style = base_style;
@@ -78,6 +91,7 @@ int run_interactive_shell(std::istream& in,
     if (tokens.empty()) {
       continue;
     }
+    // Handle REPL-local built-in commands before delegating to CLI11.
     if (tokens[0] == "exit" || tokens[0] == "quit") {
       break;
     }
@@ -107,6 +121,8 @@ int run_interactive_shell(std::istream& in,
       continue;
     }
 
+    // Synthesize an argv vector with session DB/media defaults injected unless
+    // the user explicitly specified --db, --mysql-host, or --media-root.
     std::vector<std::string> argv_storage;
     argv_storage.reserve(tokens.size() + 6);
     argv_storage.emplace_back("teleneko");

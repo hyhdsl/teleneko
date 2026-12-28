@@ -1,3 +1,8 @@
+/**
+ * @file dual_key_envelope.cpp
+ * @brief Implementation of Track A DualKeyEnvelope sealing and member/audit unsealing.
+ */
+
 #include "teleneko/shared/crypto/dual_key_envelope.hpp"
 
 #include <sodium.h>
@@ -14,9 +19,13 @@ namespace teleneko::shared::crypto {
 namespace {
 
 constexpr size_t kDekBytes = 32;
+/// Fixed wire size of `wrapped_dek_audit`: eph_pk(32) + iv(12) + ct(32) + tag(16) = 92 bytes.
 constexpr size_t kAuditWrappedTotalBytes =
     X25519KeyPair::kKeyBytes + Aes256GcmCipher::kIvBytes + kDekBytes + Aes256GcmCipher::kTagBytes;
 
+/**
+ * @brief Constructs canonical AEAD associated data binding chat, message, epoch, and TAK version.
+ */
 std::vector<uint8_t> build_envelope_aad(const DualKeyEnvelopeContext& ctx) {
   protocol::CanonicalSerializer ser("teleneko.v1.track_a.aad");
   ser.write_string(ctx.chat_id);
@@ -26,6 +35,9 @@ std::vector<uint8_t> build_envelope_aad(const DualKeyEnvelopeContext& ctx) {
   return ser.bytes();
 }
 
+/**
+ * @brief Constructs domain-separated HKDF `info` binding the audit wrap key to this message context.
+ */
 std::vector<uint8_t> build_audit_wrap_info(const DualKeyEnvelopeContext& ctx) {
   protocol::CanonicalSerializer ser("teleneko.v1.audit.wrap");
   ser.write_string(ctx.chat_id);
@@ -35,6 +47,9 @@ std::vector<uint8_t> build_audit_wrap_info(const DualKeyEnvelopeContext& ctx) {
   return ser.bytes();
 }
 
+/**
+ * @brief Builds the 64-byte HKDF salt `eph_pk(32) || tak_pk(32)` to bind both DH public keys.
+ */
 std::array<uint8_t, 64> build_audit_salt(std::span<const uint8_t> eph_pk,
                                          std::span<const uint8_t> tak_pk) {
   std::array<uint8_t, 64> salt{};
@@ -96,6 +111,7 @@ std::optional<DualKeyEnvelope> seal_dual_key_envelope(
     return std::nullopt;
   }
 
+  // Pack the audit wrap blob: eph_x25519_pk(32) || iv(12) || aes256gcm_ct(32) || tag(16).
   std::vector<uint8_t> wrapped_audit;
   wrapped_audit.reserve(kAuditWrappedTotalBytes);
   wrapped_audit.insert(wrapped_audit.end(), eph.public_key.begin(), eph.public_key.end());

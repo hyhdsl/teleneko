@@ -1,26 +1,37 @@
+/**
+ * @file binary_frame_header.cpp
+ * @brief Big-endian wire encoding and strict validation for BinaryFrameHeader.
+ */
+
 #include "teleneko/shared/protocol/binary_frame_header.hpp"
 
 namespace teleneko::shared::protocol {
 
 std::array<uint8_t, BinaryFrameHeader::kEncodedSize> BinaryFrameHeader::encode() const noexcept {
   std::array<uint8_t, kEncodedSize> out{};
+  // Bytes 0..3: ASCII magic "TNK1".
   out[0] = kMagic[0];
   out[1] = kMagic[1];
   out[2] = kMagic[2];
   out[3] = kMagic[3];
+  // Bytes 4..5: protocol version and track discriminator.
   out[4] = version;
   out[5] = static_cast<uint8_t>(track);
 
+  // Bytes 6..7: big-endian 16-bit message type.
   const uint16_t raw_type = static_cast<uint16_t>(msg_type);
   out[6] = static_cast<uint8_t>((raw_type >> 8U) & 0xFFU);
   out[7] = static_cast<uint8_t>(raw_type & 0xFFU);
 
+  // Bytes 8..9: big-endian 16-bit frame flags.
   out[8] = static_cast<uint8_t>((flags >> 8U) & 0xFFU);
   out[9] = static_cast<uint8_t>(flags & 0xFFU);
 
+  // Bytes 10..11: big-endian 16-bit reserved field (must be 0x0000).
   out[10] = static_cast<uint8_t>((reserved >> 8U) & 0xFFU);
   out[11] = static_cast<uint8_t>(reserved & 0xFFU);
 
+  // Bytes 12..15: big-endian 32-bit payload length.
   out[12] = static_cast<uint8_t>((payload_len >> 24U) & 0xFFU);
   out[13] = static_cast<uint8_t>((payload_len >> 16U) & 0xFFU);
   out[14] = static_cast<uint8_t>((payload_len >> 8U) & 0xFFU);
@@ -30,6 +41,7 @@ std::array<uint8_t, BinaryFrameHeader::kEncodedSize> BinaryFrameHeader::encode()
 
 ProtocolErrorCode BinaryFrameHeader::decode(std::span<const uint8_t, kEncodedSize> bytes,
                                             BinaryFrameHeader& out_header) noexcept {
+  // Verify 4-byte magic before interpreting any remaining header fields.
   if (bytes[0] != kMagic[0] || bytes[1] != kMagic[1] || bytes[2] != kMagic[2] ||
       bytes[3] != kMagic[3]) {
     return ProtocolErrorCode::BadFrameHeader;
@@ -59,6 +71,7 @@ ProtocolErrorCode BinaryFrameHeader::decode(std::span<const uint8_t, kEncodedSiz
       static_cast<uint16_t>((static_cast<uint16_t>(bytes[8]) << 8U) | bytes[9]);
   const uint16_t reserved =
       static_cast<uint16_t>((static_cast<uint16_t>(bytes[10]) << 8U) | bytes[11]);
+  // Reject non-zero reserved bytes to prevent smuggling or unnegotiated extensions.
   if (reserved != 0) {
     return ProtocolErrorCode::BadFrameHeader;
   }
@@ -68,6 +81,7 @@ ProtocolErrorCode BinaryFrameHeader::decode(std::span<const uint8_t, kEncodedSiz
                                (static_cast<uint32_t>(bytes[14]) << 8U) |
                                static_cast<uint32_t>(bytes[15]);
 
+  // Enforce per-track/per-opcode payload bounds before the caller allocates a receive buffer.
   if (payload_len > max_payload_bytes_for_track(track, msg_type)) {
     return ProtocolErrorCode::PayloadTooLarge;
   }

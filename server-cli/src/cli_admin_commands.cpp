@@ -1,3 +1,9 @@
+/**
+ * @file cli_admin_commands.cpp
+ * @brief Implementation of administrative `user`, `device`, `chat` (Track A),
+ *        `policy`, and `audit` CLI command handlers.
+ */
+
 #include "cli_admin_commands.hpp"
 
 #include <algorithm>
@@ -24,11 +30,18 @@ using shared::identity::PrefixedUuidV7;
 using shared::identity::default_permission_mask;
 using shared::identity::role_to_string;
 
+/** @brief Returns `true` if `id` is a Track B secret session ID (`s_<uuidv7>`). */
 bool is_track_b_id(std::string_view id) {
   return id.rfind("s_", 0) == 0 ||
          PrefixedUuidV7::parse_expecting(id, EntityPrefix::SecretB).has_value();
 }
 
+/**
+ * @brief Enforces Track A/B isolation for CLI chat commands.
+ *
+ * Returns `PolicyOrTrackViolation` for Track B (`s_*`) IDs and
+ * `InvalidArguments` for malformed non-`c_<uuidv7>` IDs.
+ */
 CliExitCode reject_if_not_track_a_chat(std::string_view chat_id,
                                        const OutputStyle& style,
                                        std::ostream& err) {
@@ -43,6 +56,10 @@ CliExitCode reject_if_not_track_a_chat(std::string_view chat_id,
   return CliExitCode::Ok;
 }
 
+/**
+ * @brief Resolves a canonical `user_id` from either an explicit `--user-id`
+ *        or a `--username` lookup against `store`.
+ */
 std::string resolve_user_id_unlocked(server::storage::ITrackAStore& store,
                                      std::string_view user_id,
                                      std::string_view username,
@@ -79,6 +96,7 @@ CliExitCode run_cmd_user_create(const UserCreateOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Hash the account password with Argon2id before persisting any user record.
   const auto pw_hash = TotpAuthenticator::hash_secret_argon2id(opts.password);
   if (!pw_hash.has_value()) {
     err << style.err_tag() << "failed to hash password with Argon2id\n";
@@ -554,6 +572,7 @@ CliExitCode run_cmd_chat_add_member(const ChatAddMemberOptions& opts,
     err << style.err_tag() << "invalid --principal-id (expected u_<uuidv7> or g_<uuidv7>)\n";
     return CliExitCode::InvalidArguments;
   }
+  // Enforce guest RBAC boundary: guest principals (g_*) may never hold elevated roles.
   if (parsed_p->is_guest() && *role != ChatRole::Guest) {
     err << style.err_tag() << "guests can only be assigned the 'guest' role\n";
     return CliExitCode::PolicyOrTrackViolation;
@@ -618,6 +637,7 @@ CliExitCode run_cmd_chat_kick(const ChatKickOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Delegate kick + epoch+1 rotation + per-device X25519 epoch key sealing to TrackAChatService.
   server::track_a::TrackAChatService svc(*store, Ed25519KeyPair::generate());
   const auto res = svc.kick_member_and_rotate_epoch(
       opts.chat_id, opts.actor_user_id, opts.target_principal_id, current_utc_ms());
@@ -828,7 +848,8 @@ CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
-  // Recompute every entry_hash over Canonical("teleneko.v1.audit.log").
+  // Recompute every entry_hash over Canonical("teleneko.v1.audit.log") to detect
+  // any out-of-band modification or truncation of persisted audit_logs rows.
   size_t verified = 0;
   for (const auto& rec : *logs.value) {
     shared::protocol::CanonicalSerializer ser("teleneko.v1.audit.log");

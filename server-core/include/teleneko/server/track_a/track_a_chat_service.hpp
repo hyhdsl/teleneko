@@ -1,3 +1,10 @@
+/**
+ * @file track_a_chat_service.hpp
+ * @brief Track A (`c_<uuidv7>`) domain service for messaging, sync, recall, RBAC, and Merkle checkpoints.
+ *
+ * Coordinates `ITrackAStore`, `RetentionPolicyEngine`, Ed25519 device signature
+ * verification, atomic recall-to-retained isolation, and tamper-evident audit logging.
+ */
 #pragma once
 
 #include <array>
@@ -12,21 +19,56 @@
 
 namespace teleneko::server::track_a {
 
-// Orchestrates Track A (c_<uuidv7>) domain logic:
-//   - Strict c_<uuidv7> validation (rejects s_<uuidv7> with TrackViolation)
-//   - RBAC & guest restriction enforcement
-//   - Member kick/leave -> epoch + 1 rotation
-//   - Admin recall -> atomic messages_retained isolation + immutable audit_logs
-//   - Retention policy enforcement (effective_cutoff_ms & 410 Gone)
-//   - Signed segmented Merkle checkpoint generation
+/**
+ * @brief Orchestrates Track A (`c_<uuidv7>`) chat domain logic and security invariants.
+ *
+ * Enforced Invariants:
+ * - Strict `c_<uuidv7>` chat ID validation (rejects Track B `s_<uuidv7>` with `CrossTrackViolation`).
+ * - RBAC permission checks and guest lease restrictions on send/sync/recall/kick.
+ * - Member kick/removal atomically rotates `current_epoch` (`epoch + 1`) to guarantee
+ *   forward secrecy for subsequent group messages.
+ * - Message recall atomically seals the original payload into `messages_retained`
+ *   (invisible to normal sync/search) and appends an immutable `audit_logs` record.
+ * - Retention policy enforcement computes `effective_cutoff_ms` per chat and hides
+ *   expired records (HTTP 410 Gone).
+ * - Segmented Merkle checkpoints are hash-chained and signed with the server's Ed25519 key.
+ */
 class TrackAChatService {
  public:
+  /**
+   * @brief Constructs the Track A chat service.
+   *
+   * @param store                  Track A persistent repository (must outlive service).
+   * @param server_checkpoint_key  Server Ed25519 keypair used to sign Merkle checkpoints and recall tombstones.
+   */
   TrackAChatService(storage::ITrackAStore& store,
                     shared::crypto::Ed25519KeyPair server_checkpoint_key);
 
+  /**
+   * @brief Validates membership, permissions, epoch, and Track A ID, then persists a message.
+   *
+   * Also attaches any referenced CAS media blobs (`msg.media_sha256_refs`) in `chat_media_refs`.
+   *
+   * @param msg     Encrypted Track A message envelope.
+   * @param now_ms  Current wall-clock timestamp in UTC Unix epoch milliseconds.
+   * @return Newly assigned monotonic `chat_seq` on success, or an error status.
+   */
   storage::StorageResult<uint64_t> send_message(const storage::TrackAMessageRecord& msg,
                                                 int64_t now_ms);
 
+  /**
+   * @brief Returns a paginated slice of unexpired Track A messages for an active chat member.
+   *
+   * Computes `effective_cutoff_ms` from global policy + chat retention override so
+   * expired messages are never served to clients.
+   *
+   * @param chat_id                 Target Track A chat (`c_<uuidv7>`).
+   * @param requester_principal_id  Authenticated caller (`u_*` or `g_*`).
+   * @param after_chat_seq          Exclusive sequence cursor for pagination.
+   * @param limit                   Maximum number of items to return.
+   * @param now_ms                  Current wall-clock timestamp (UTC epoch ms).
+   * @return `SyncPageResult` on success, or `Forbidden`/`NotFound`/`CrossTrackViolation`.
+   */
   storage::StorageResult<storage::SyncPageResult> sync_messages(
       std::string_view chat_id,
       std::string_view requester_principal_id,
@@ -34,6 +76,20 @@ class TrackAChatService {
       uint32_t limit,
       int64_t now_ms);
 
+  /**
+   * @brief Recalls a Track A message, moving its ciphertext to `messages_retained` and emitting a signed tombstone.
+   *
+   * Requires the actor to have `PermRecallAny` (owner/admin/moderator) in @p chat_id,
+   * signs the tombstone with the server checkpoint key, executes `recall_message_atomic()`,
+   * and appends an immutable `audit_logs` entry.
+   *
+   * @param chat_id            Target Track A chat (`c_<uuidv7>`).
+   * @param target_message_id  Message ID (`m_<uuidv7>`) to recall.
+   * @param actor_user_id      Registered user ID (`u_<uuidv7>`) initiating the recall.
+   * @param reason_code        Application-defined recall reason code.
+   * @param now_ms             Recall timestamp (UTC epoch ms).
+   * @return Persisted `RecallEventRecord` tombstone on success.
+   */
   storage::StorageResult<storage::RecallEventRecord> recall_message(
       std::string_view chat_id,
       std::string_view target_message_id,
@@ -41,19 +97,49 @@ class TrackAChatService {
       uint32_t reason_code,
       int64_t now_ms);
 
+  /**
+   * @brief Kicks a chat member and increments `current_epoch` to force group key rotation.
+   *
+   * Requires `PermKickMembers` on @p actor_user_id, marks @p target_principal_id as
+   * `"kicked"`, increments `chats.current_epoch`, and logs an `audit_logs` event.
+   *
+   * @param chat_id              Target Track A chat (`c_<uuidv7>`).
+   * @param actor_user_id        Authorized moderator/admin/owner (`u_<uuidv7>`).
+   * @param target_principal_id  Member to kick (`u_*` or `g_*`).
+   * @param now_ms               Action timestamp (UTC epoch ms).
+   * @return New incremented chat epoch on success.
+   */
   storage::StorageResult<uint64_t> kick_member_and_rotate_epoch(
       std::string_view chat_id,
       std::string_view actor_user_id,
       std::string_view target_principal_id,
       int64_t now_ms);
 
-  // Verifies an Ed25519 signature against an active (non-revoked) registered device's signing key.
+  /**
+   * @brief Verifies an Ed25519 signature against an active (non-revoked) registered device's signing key.
+   *
+   * @param user_id    Owner user identifier (`u_<uuidv7>`).
+   * @param device_id  Claimed signing device identifier (`d_<uuidv7>`).
+   * @param message    Canonical message bytes that were signed.
+   * @param signature  64-byte Ed25519 signature.
+   * @return `StorageStatus::success()` if the device is active and signature is valid.
+   */
   storage::StorageStatus verify_device_signature(
       std::string_view user_id,
       std::string_view device_id,
       std::span<const uint8_t> message,
       std::span<const uint8_t> signature);
 
+  /**
+   * @brief Computes a Merkle root over @p leaf_hashes, chains it to the previous checkpoint, and signs it.
+   *
+   * @param chat_id          Target Track A chat (`c_<uuidv7>`).
+   * @param range_start_seq  Inclusive starting `chat_seq` covered by the checkpoint.
+   * @param range_end_seq    Inclusive ending `chat_seq` covered by the checkpoint.
+   * @param leaf_hashes      Ordered 32-byte leaf hashes for the sequence range.
+   * @param now_ms           Checkpoint creation timestamp (UTC epoch ms).
+   * @return Persisted `MerkleCheckpointRecord` on success.
+   */
   storage::StorageResult<storage::MerkleCheckpointRecord> create_signed_checkpoint(
       std::string_view chat_id,
       uint64_t range_start_seq,
@@ -61,6 +147,20 @@ class TrackAChatService {
       const std::vector<std::array<uint8_t, 32>>& leaf_hashes,
       int64_t now_ms);
 
+  /**
+   * @brief Appends a hash-chained tamper-evident entry to `audit_logs`.
+   *
+   * Rejects any `target_chat_id` referencing Track B (`s_*`) to preserve zero-trace isolation.
+   *
+   * @param actor_id          Acting principal or operator ID.
+   * @param actor_kind        Category (`"user"`, `"admin"`, `"bot"`, `"mcp"`, `"cli"`, `"system"`).
+   * @param action_type       Machine-readable action name.
+   * @param target_chat_id    Optional Track A chat ID (`c_*`).
+   * @param target_entity_id  Optional target entity ID.
+   * @param metadata_json     Compact JSON metadata string.
+   * @param now_ms            Event timestamp (UTC epoch ms).
+   * @return `StorageStatus::success()` on commit.
+   */
   storage::StorageStatus record_audit_event(std::string_view actor_id,
                                             std::string_view actor_kind,
                                             std::string_view action_type,
@@ -69,14 +169,15 @@ class TrackAChatService {
                                             std::string metadata_json,
                                             int64_t now_ms);
 
+  /// @brief Returns the server's 32-byte Ed25519 public key used to verify checkpoints.
   const std::array<uint8_t, 32>& checkpoint_public_key() const noexcept {
     return server_checkpoint_key_.public_key;
   }
 
  private:
-  storage::ITrackAStore& store_;
-  shared::crypto::Ed25519KeyPair server_checkpoint_key_;
-  std::array<uint8_t, 32> last_audit_hash_{};
+  storage::ITrackAStore& store_;                         ///< Track A persistence store.
+  shared::crypto::Ed25519KeyPair server_checkpoint_key_; ///< Server signing keypair for checkpoints/tombstones.
+  std::array<uint8_t, 32> last_audit_hash_{};            ///< Cached tip hash for audit-log chaining.
 };
 
 }  // namespace teleneko::server::track_a

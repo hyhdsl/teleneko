@@ -1,3 +1,10 @@
+/**
+ * @file server_toml_config.hpp
+ * @brief Runtime configuration schema, TOML parser, and environment override loader.
+ *
+ * Defines `ServerRuntimeConfig` for the Teleneko server daemon and provides a
+ * zero-dependency TOML loader plus `TELENEKO_*` environment variable overrides.
+ */
 #pragma once
 
 #include <cstdint>
@@ -8,39 +15,61 @@
 
 namespace teleneko::server::config {
 
+/**
+ * @brief Complete runtime configuration for the Teleneko server daemon.
+ *
+ * Populated by `load_server_config_toml()` from a TOML file and optionally
+ * overridden by `apply_server_config_env()` and CLI flags.
+ */
 struct ServerRuntimeConfig {
   // [storage]
-  std::string sqlite_db_path = "./data/track_a.db";
-  std::string media_root = "./data/media";
-  std::string mysql_host;
-  uint16_t mysql_port = 3306;
-  std::string mysql_user = "teleneko";
-  std::string mysql_password;
-  std::string mysql_db = "teleneko";
+  std::string sqlite_db_path = "./data/track_a.db";  ///< SQLite Track A database path (used when `mysql_host` is empty).
+  std::string media_root = "./data/media";           ///< Root directory for Track A content-addressed media blobs.
+  std::string mysql_host;                            ///< Optional MySQL hostname; when non-empty, enables MySQL Track A backend.
+  uint16_t mysql_port = 3306;                        ///< MySQL TCP port.
+  std::string mysql_user = "teleneko";               ///< MySQL authentication username.
+  std::string mysql_password;                        ///< MySQL authentication password.
+  std::string mysql_db = "teleneko";                 ///< MySQL schema/database name.
 
   // [tls]
-  std::string tls_bind = "0.0.0.0";
-  uint16_t tls_port = 9443;
-  std::string tls_cert_pem;
-  std::string tls_key_pem;
+  std::string tls_bind = "0.0.0.0";  ///< Bind IP address for the TLS 1.3 binary frame gateway.
+  uint16_t tls_port = 9443;          ///< Listening TCP port for the TLS 1.3 frame gateway.
+  std::string tls_cert_pem;          ///< Path to PEM-encoded TLS server certificate chain.
+  std::string tls_key_pem;           ///< Path to PEM-encoded TLS server private key.
 
   // [control_plane]
-  std::string control_bind = "127.0.0.1";
-  uint16_t control_port = 8443;
+  std::string control_bind = "127.0.0.1";  ///< Bind IP address for the HTTP/1.1 control-plane & MCP server.
+  uint16_t control_port = 8443;            ///< Listening TCP port for the control-plane HTTP server.
 
   // [logging]
-  logging::LoggerConfig logging;
+  logging::LoggerConfig logging;  ///< Structured JSONL logger sink, level, and rotation settings.
 
   // [hardening]
-  bool allow_unhardened_dev = false;
+  bool allow_unhardened_dev = false;  ///< If true, tolerates missing Linux process-hardening privileges (dev only).
 };
 
-// Loads ServerRuntimeConfig from a TOML file; returns false with diagnostic on syntax/IO error.
+/**
+ * @brief Parses a TOML configuration file into @p out_cfg.
+ *
+ * Only keys present in the file are modified; omitted keys retain their existing
+ * values in @p out_cfg.
+ *
+ * @param path       Filesystem path to the `.toml` configuration file.
+ * @param out_cfg    Configuration struct populated in-place on success.
+ * @param error_out  Optional pointer receiving a human-readable diagnostic on failure.
+ * @return `true` if the file was read and parsed without syntax or type errors; `false` otherwise.
+ */
 bool load_server_config_toml(const std::filesystem::path& path,
                              ServerRuntimeConfig& out_cfg,
                              std::string* error_out = nullptr);
 
-// Applies TELENEKO_* environment variable overrides onto an existing config.
+/**
+ * @brief Applies `TELENEKO_*` environment variable overrides onto an existing configuration.
+ *
+ * Unset or empty environment variables leave the corresponding fields unchanged.
+ *
+ * @param cfg  Configuration struct to update in-place.
+ */
 void apply_server_config_env(ServerRuntimeConfig& cfg);
 
 }  // namespace teleneko::server::config

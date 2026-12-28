@@ -1,3 +1,7 @@
+/**
+ * @file linux_process_hardening.cpp
+ * @brief Linux syscall implementation for core-dump disabling, `PR_SET_DUMPABLE=0`, and `mlock`.
+ */
 #include "teleneko/server/hardening/linux_process_hardening.hpp"
 
 #include <sys/mman.h>
@@ -12,6 +16,7 @@ namespace teleneko::server::hardening {
 ProcessHardeningResult apply_linux_process_hardening(bool request_mlock) noexcept {
   ProcessHardeningResult res;
 
+  // 1. Zero out RLIMIT_CORE so kernel crash dumps never flush RAM-only Track B keys to disk.
   struct rlimit zero_core{};
   zero_core.rlim_cur = 0;
   zero_core.rlim_max = 0;
@@ -23,6 +28,7 @@ ProcessHardeningResult apply_linux_process_hardening(bool request_mlock) noexcep
     res.diagnostic += "; ";
   }
 
+  // 2. Clear PR_SET_DUMPABLE to block unprivileged ptrace attach and /proc/<pid>/mem reads.
   if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0) {
     res.dumpable_cleared = true;
   } else {
@@ -31,6 +37,7 @@ ProcessHardeningResult apply_linux_process_hardening(bool request_mlock) noexcep
     res.diagnostic += "; ";
   }
 
+  // 3. Best-effort mlockall() to pin current and future memory pages in RAM (prevent swap-out).
   if (request_mlock) {
     res.mlock_attempted = true;
     if (mlockall(MCL_CURRENT | MCL_FUTURE) == 0) {

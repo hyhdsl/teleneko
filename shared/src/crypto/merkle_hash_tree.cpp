@@ -1,3 +1,8 @@
+/**
+ * @file merkle_hash_tree.cpp
+ * @brief Implementation of domain-separated SHA-256 Merkle root and inclusion proof verification.
+ */
+
 #include "teleneko/shared/crypto/merkle_hash_tree.hpp"
 
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
@@ -12,6 +17,7 @@ std::array<uint8_t, 32> MerkleHashTree::compute_leaf_hash(
     std::string_view entity_id,
     std::span<const uint8_t> canonical_digest_32,
     std::span<const uint8_t> sig_sender_64) {
+  // Leading 0x00 byte separates leaf preimages from interior nodes (0x01).
   protocol::CanonicalSerializer ser("teleneko.v1.merkle.leaf");
   ser.write_u8(0x00);
   ser.write_string(chat_id);
@@ -68,6 +74,8 @@ std::optional<std::vector<MerkleProofStep>> MerkleHashTree::generate_inclusion_p
   size_t idx = leaf_index;
 
   while (level.size() > 1) {
+    // Record the sibling of `idx` when one exists; an unpaired trailing even node is promoted
+    // without a sibling step, matching compute_root().
     if ((idx % 2) == 0) {
       if (idx + 1 < level.size()) {
         proof.push_back(MerkleProofStep{level[idx + 1], true});

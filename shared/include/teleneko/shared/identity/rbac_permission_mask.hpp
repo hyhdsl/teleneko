@@ -1,3 +1,12 @@
+/**
+ * @file rbac_permission_mask.hpp
+ * @brief Role-based access control (RBAC) hierarchy and bitmask helpers for Track A chats.
+ *
+ * Defines the five-tier Track A role lattice (`Owner > Admin > Moderator > Member > Guest`),
+ * fine-grained 64-bit permission flags, and compile-time/runtime security invariants that
+ * prevent guest principals (`g_*`) from ever holding administrative roles or privileges.
+ */
+
 #pragma once
 
 #include <cstdint>
@@ -7,34 +16,56 @@
 
 namespace teleneko::shared::identity {
 
-// Track A role hierarchy: Owner > Admin > Moderator > Member > Guest.
-// Guests (g_<uuidv7>) are strictly prohibited from holding Moderator/Admin/Owner roles.
+/**
+ * @brief Ordered Track A chat role hierarchy: `Owner > Admin > Moderator > Member > Guest`.
+ *
+ * Numeric values increase strictly with privilege level so roles can be compared directly.
+ * Security invariant: Guest principals (`g_<uuidv7>`) are strictly prohibited from holding
+ * `Member`, `Moderator`, `Admin`, or `Owner` roles (see is_role_allowed_for_principal()).
+ */
 enum class ChatRole : uint8_t {
-  Guest = 1,
-  Member = 2,
-  Moderator = 3,
-  Admin = 4,
-  Owner = 5,
+  Guest = 1,      ///< Unregistered guest participant with minimal messaging capability.
+  Member = 2,     ///< Registered user with standard messaging and media upload rights.
+  Moderator = 3,  ///< Can pin/recall messages, kick members, and approve join requests.
+  Admin = 4,      ///< Can manage announcements, invites, retention overrides, and audit reviews.
+  Owner = 5,      ///< Full chat control, including role assignment (`ManageRoles`).
 };
 
-// Fine-grained RBAC bitmask for Track A chats.
+/**
+ * @brief Fine-grained 64-bit RBAC permission flags for Track A chats.
+ *
+ * Stored as a bitmask in persistence and wire frames; bits 11..63 are reserved for future use.
+ */
 enum class PermissionBit : uint64_t {
-  None = 0ULL,
-  SendMessage = 1ULL << 0,
-  UploadMedia = 1ULL << 1,
-  PinMessage = 1ULL << 2,
-  RecallAnyMessage = 1ULL << 3,
-  UpdateAnnouncement = 1ULL << 4,
-  InviteMembers = 1ULL << 5,
-  ApproveJoinRequests = 1ULL << 6,
-  KickMembers = 1ULL << 7,
-  ManageRetentionOverride = 1ULL << 8,
-  ManageRoles = 1ULL << 9,
-  TriggerAuditReview = 1ULL << 10,
+  None = 0ULL,                         ///< No permissions granted.
+  SendMessage = 1ULL << 0,             ///< Post messages to the chat.
+  UploadMedia = 1ULL << 1,             ///< Upload media blobs associated with the chat.
+  PinMessage = 1ULL << 2,              ///< Pin or unpin chat messages.
+  RecallAnyMessage = 1ULL << 3,        ///< Recall messages authored by other participants.
+  UpdateAnnouncement = 1ULL << 4,      ///< Edit the chat announcement banner.
+  InviteMembers = 1ULL << 5,           ///< Create invites or add members.
+  ApproveJoinRequests = 1ULL << 6,     ///< Approve or reject pending join requests.
+  KickMembers = 1ULL << 7,             ///< Remove lower-privileged participants.
+  ManageRetentionOverride = 1ULL << 8, ///< Modify chat-level message retention overrides.
+  ManageRoles = 1ULL << 9,             ///< Promote, demote, or alter participant roles.
+  TriggerAuditReview = 1ULL << 10,     ///< Initiate Track A audit log / Merkle review actions.
 };
 
+/**
+ * @brief Converts a single PermissionBit enumerator into its raw 64-bit mask value.
+ * @param bit Permission flag to convert.
+ * @return Underlying `uint64_t` bitmask.
+ */
 constexpr uint64_t to_mask(PermissionBit bit) noexcept { return static_cast<uint64_t>(bit); }
 
+/**
+ * @brief Returns the default cumulative permission bitmask for a given ChatRole.
+ *
+ * Each tier strictly extends the default bitmask of the tier directly beneath it.
+ *
+ * @param role Target Track A chat role.
+ * @return Bitwise OR of all default PermissionBit flags for @p role, or `0` if invalid.
+ */
 constexpr uint64_t default_permission_mask(ChatRole role) noexcept {
   switch (role) {
     case ChatRole::Guest:
@@ -56,7 +87,16 @@ constexpr uint64_t default_permission_mask(ChatRole role) noexcept {
   return 0ULL;
 }
 
-// Enforces invariant: guest principals (g_*) can NEVER obtain administrative roles or privileges.
+/**
+ * @brief Enforces the principal-to-role security invariant.
+ *
+ * Guest principals (`EntityPrefix::Guest`) may only hold `ChatRole::Guest`; registered users
+ * (`EntityPrefix::User`) may hold any role; all other entity prefixes are rejected.
+ *
+ * @param principal_prefix EntityPrefix of the candidate principal identifier.
+ * @param role Candidate ChatRole to assign or validate.
+ * @return `true` if the combination is permitted, `false` otherwise.
+ */
 constexpr bool is_role_allowed_for_principal(EntityPrefix principal_prefix,
                                              ChatRole role) noexcept {
   if (principal_prefix == EntityPrefix::Guest) {
@@ -65,6 +105,17 @@ constexpr bool is_role_allowed_for_principal(EntityPrefix principal_prefix,
   return principal_prefix == EntityPrefix::User;
 }
 
+/**
+ * @brief Clamps a requested permission bitmask to the maximum capabilities allowed for a principal.
+ *
+ * For guest principals (`EntityPrefix::Guest`), strips all moderation and administrative bits,
+ * retaining at most `SendMessage | UploadMedia`. For non-guest principals, returns the mask
+ * unchanged.
+ *
+ * @param principal_prefix EntityPrefix of the principal.
+ * @param requested_mask Desired 64-bit permission mask.
+ * @return Sanitized 64-bit permission mask obeying principal capability bounds.
+ */
 constexpr uint64_t sanitize_permissions_for_principal(EntityPrefix principal_prefix,
                                                       uint64_t requested_mask) noexcept {
   if (principal_prefix == EntityPrefix::Guest) {
@@ -74,10 +125,22 @@ constexpr uint64_t sanitize_permissions_for_principal(EntityPrefix principal_pre
   return requested_mask;
 }
 
+/**
+ * @brief Tests whether a specific PermissionBit is set in a 64-bit permission mask.
+ * @param mask Effective 64-bit permission bitmask.
+ * @param bit Permission flag to test.
+ * @return `true` if @p bit is present in @p mask, `false` otherwise.
+ */
 constexpr bool has_permission(uint64_t mask, PermissionBit bit) noexcept {
   return (mask & to_mask(bit)) != 0ULL;
 }
 
+/**
+ * @brief Returns the canonical lowercase string name for a ChatRole (for logs and wire JSON).
+ * @param role Role enumerator.
+ * @return Static string view (`"guest"`, `"member"`, `"moderator"`, `"admin"`, `"owner"`,
+ *         or `"unknown"`).
+ */
 constexpr std::string_view role_to_string(ChatRole role) noexcept {
   switch (role) {
     case ChatRole::Guest:

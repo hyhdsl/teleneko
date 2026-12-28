@@ -1,3 +1,12 @@
+/**
+ * @file cli_admin_commands.hpp
+ * @brief Administrative subcommand option structs and handlers for `user`,
+ *        `device`, `chat` (Track A only), `policy`, and `audit` command trees.
+ *
+ * All Track A chat handlers enforce strict Track B isolation, rejecting any
+ * `s_<uuidv7>` session ID with `CliExitCode::PolicyOrTrackViolation`.
+ */
+
 #pragma once
 
 #include <cstdint>
@@ -10,134 +19,173 @@
 namespace teleneko::cli {
 
 // --- user subcommands ---
+
+/** @brief Options for `user create` (Argon2id password hashing + optional TOTP/recovery codes). */
 struct UserCreateOptions {
-  StoreConnectionConfig conn;
-  std::string username;
-  std::string password;
-  bool enable_totp = false;
-  size_t recovery_code_count = 8;
+  StoreConnectionConfig conn;    ///< Track A store connection configuration.
+  std::string username;          ///< Unique account username.
+  std::string password;          ///< Raw password to hash via Argon2id.
+  bool enable_totp = false;      ///< Whether to generate a TOTP secret and recovery codes.
+  size_t recovery_code_count = 8; ///< Number of single-use recovery codes when TOTP is enabled.
 };
 
+/** @brief Options for `user list`. */
 struct UserListOptions {
-  StoreConnectionConfig conn;
-  uint32_t limit = 100;
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  uint32_t limit = 100;        ///< Maximum number of users to return.
 };
 
+/** @brief Options for `user info` (lookup by `--user-id` or `--username`). */
 struct UserInfoOptions {
-  StoreConnectionConfig conn;
-  std::string user_id;
-  std::string username;
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  std::string user_id;         ///< Optional canonical user ID (`u_<uuidv7>`).
+  std::string username;        ///< Optional username fallback when `user_id` is omitted.
 };
 
+/** @brief Options for `user set-status` (`active` or `disabled`). */
 struct UserSetStatusOptions {
-  StoreConnectionConfig conn;
-  std::string user_id;
-  std::string status;  // active | disabled
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  std::string user_id;         ///< Target user ID (`u_<uuidv7>`).
+  std::string status;          ///< Target status (`"active"` or `"disabled"`).
 };
 
+/** @brief Options for `user reset-recovery-codes`. */
 struct UserResetRecoveryCodesOptions {
-  StoreConnectionConfig conn;
-  std::string user_id;
-  size_t count = 8;
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  std::string user_id;         ///< Target user ID (`u_<uuidv7>`).
+  size_t count = 8;            ///< Number of fresh single-use recovery codes to generate.
 };
 
 // --- device subcommands ---
+
+/** @brief Options for `device list` (active devices for a user). */
 struct DeviceListOptions {
-  StoreConnectionConfig conn;
-  std::string user_id;
-  std::string username;
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  std::string user_id;         ///< Optional canonical user ID (`u_<uuidv7>`).
+  std::string username;        ///< Optional username fallback when `user_id` is omitted.
 };
 
+/** @brief Options for `device revoke` (single-device revocation). */
 struct DeviceRevokeOptions {
-  StoreConnectionConfig conn;
-  std::string user_id;
-  std::string device_id;
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  std::string user_id;         ///< Owning user ID (`u_<uuidv7>`).
+  std::string device_id;       ///< Device ID to revoke (`d_<uuidv7>`).
 };
 
-// --- chat subcommands ---
+// --- chat subcommands (Track A only) ---
+
+/** @brief Options for `chat create` (creates a new `c_<uuidv7>` Track A chat at epoch 1). */
 struct ChatCreateOptions {
-  StoreConnectionConfig conn;
-  std::string chat_type = "group";  // direct | group | public_channel | private_room
-  std::string title;
-  std::optional<uint32_t> retention_days_override;
-  std::string owner_user_id;  // optional initial owner u_<uuidv7>
+  StoreConnectionConfig conn;                      ///< Track A store connection configuration.
+  std::string chat_type = "group";                 ///< `direct | group | public_channel | private_room`.
+  std::string title;                               ///< Human-readable chat title.
+  std::optional<uint32_t> retention_days_override; ///< Optional per-chat retention window in days.
+  std::string owner_user_id;                       ///< Optional initial owner user ID (`u_<uuidv7>`).
 };
 
+/** @brief Options for `chat info`. */
 struct ChatInfoOptions {
-  StoreConnectionConfig conn;
-  std::string chat_id;
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  std::string chat_id;         ///< Track A chat ID (`c_<uuidv7>`).
 };
 
+/** @brief Options for `chat members`. */
 struct ChatMembersOptions {
-  StoreConnectionConfig conn;
-  std::string chat_id;
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  std::string chat_id;         ///< Track A chat ID (`c_<uuidv7>`).
 };
 
+/** @brief Options for `chat add-member` (adds a `u_*` or `g_*` principal with RBAC role). */
 struct ChatAddMemberOptions {
-  StoreConnectionConfig conn;
-  std::string chat_id;
-  std::string principal_id;  // u_<uuidv7> or g_<uuidv7>
-  std::string role = "member";
+  StoreConnectionConfig conn;   ///< Track A store connection configuration.
+  std::string chat_id;          ///< Track A chat ID (`c_<uuidv7>`).
+  std::string principal_id;     ///< Registered user (`u_<uuidv7>`) or guest (`g_<uuidv7>`).
+  std::string role = "member";  ///< RBAC role (`owner|admin|moderator|member|guest`).
 };
 
+/** @brief Options for `chat kick` (kicks target and rotates epoch + 1 with per-device sealing). */
 struct ChatKickOptions {
-  StoreConnectionConfig conn;
-  std::string chat_id;
-  std::string actor_user_id;
-  std::string target_principal_id;
+  StoreConnectionConfig conn;      ///< Track A store connection configuration.
+  std::string chat_id;             ///< Track A chat ID (`c_<uuidv7>`).
+  std::string actor_user_id;       ///< Acting user ID requiring `KickMembers` RBAC permission.
+  std::string target_principal_id; ///< Principal ID to evict from the chat.
 };
 
+/** @brief Options for `chat set-retention`. */
 struct ChatSetRetentionOptions {
-  StoreConnectionConfig conn;
-  std::string chat_id;
-  std::optional<uint32_t> retention_days;
-  bool clear_override = false;
+  StoreConnectionConfig conn;             ///< Track A store connection configuration.
+  std::string chat_id;                    ///< Track A chat ID (`c_<uuidv7>`).
+  std::optional<uint32_t> retention_days; ///< New per-chat retention override in days.
+  bool clear_override = false;            ///< When `true`, clears override to inherit global policy.
 };
 
 // --- policy subcommands ---
+
+/** @brief Options for `policy show`. */
 struct PolicyShowOptions {
-  StoreConnectionConfig conn;
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
 };
 
+/** @brief Options for `policy set` (partial update of global `server_policies`). */
 struct PolicySetOptions {
-  StoreConnectionConfig conn;
-  std::optional<bool> guest_enabled;
-  std::optional<uint32_t> guest_ttl_sec;
-  std::optional<uint32_t> default_retention_days;
-  std::optional<uint32_t> max_retention_days;
+  StoreConnectionConfig conn;                      ///< Track A store connection configuration.
+  std::optional<bool> guest_enabled;               ///< Optional toggle for Track A guest leases.
+  std::optional<uint32_t> guest_ttl_sec;           ///< Optional guest lease TTL in seconds.
+  std::optional<uint32_t> default_retention_days;  ///< Optional global default retention window.
+  std::optional<uint32_t> max_retention_days;      ///< Optional global maximum retention ceiling.
 };
 
 // --- audit subcommands ---
+
+/** @brief Options for `audit list`. */
 struct AuditListOptions {
-  StoreConnectionConfig conn;
-  uint32_t limit = 50;
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  uint32_t limit = 50;         ///< Maximum audit log entries to return.
 };
 
+/** @brief Options for `audit verify-chain`. */
 struct AuditVerifyChainOptions {
-  StoreConnectionConfig conn;
-  uint32_t limit = 1000;
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  uint32_t limit = 1000;       ///< Maximum audit log entries to hash-verify.
 };
 
+/** @brief Creates a registered user account with Argon2id password hash and optional TOTP. */
 CliExitCode run_cmd_user_create(const UserCreateOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Lists registered user accounts up to `opts.limit`. */
 CliExitCode run_cmd_user_list(const UserListOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Displays detailed metadata and remaining recovery code count for a user. */
 CliExitCode run_cmd_user_info(const UserInfoOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Transitions a user account between `active` and `disabled`. */
 CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Replaces a user's single-use TOTP recovery codes with freshly generated ones. */
 CliExitCode run_cmd_user_reset_recovery_codes(const UserResetRecoveryCodesOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
+/** @brief Lists active registered devices for a user. */
 CliExitCode run_cmd_device_list(const DeviceListOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Revokes a single user device via AuthenticationService. */
 CliExitCode run_cmd_device_revoke(const DeviceRevokeOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
+/** @brief Creates a new Track A chat (`c_<uuidv7>`) and optionally assigns an initial owner. */
 CliExitCode run_cmd_chat_create(const ChatCreateOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Displays Track A chat metadata, epoch, and retention override (rejects `s_*`). */
 CliExitCode run_cmd_chat_info(const ChatInfoOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Lists active members and RBAC roles in a Track A chat (rejects `s_*`). */
 CliExitCode run_cmd_chat_members(const ChatMembersOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Adds or updates a member in a Track A chat, enforcing guest-role isolation. */
 CliExitCode run_cmd_chat_add_member(const ChatAddMemberOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Evicts a member and atomically rotates the Track A chat to `epoch + 1`. */
 CliExitCode run_cmd_chat_kick(const ChatKickOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Sets or clears a Track A chat's per-chat retention override (rejects `s_*`). */
 CliExitCode run_cmd_chat_set_retention(const ChatSetRetentionOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
+/** @brief Displays the active global `server_policies` record. */
 CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Applies partial updates to global `server_policies`, enforcing `default <= max` retention. */
 CliExitCode run_cmd_policy_set(const PolicySetOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
+/** @brief Lists tamper-evident `audit_logs` entries. */
 CliExitCode run_cmd_audit_list(const AuditListOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Recomputes and verifies SHA-256 `entry_hash` integrity across `audit_logs`. */
 CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
 }  // namespace teleneko::cli

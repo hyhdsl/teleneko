@@ -1,3 +1,11 @@
+/**
+ * @file authentication_service.hpp
+ * @brief Authentication, 2FA (TOTP + recovery codes), device enrollment, and guest lease issuance.
+ *
+ * Implements Track A identity verification using Argon2id password hashing,
+ * RFC 6238 TOTP with replay-window protection, single-use Argon2id-hashed recovery
+ * codes, device key registration/revocation, and policy-gated ephemeral guest leases.
+ */
 #pragma once
 
 #include <array>
@@ -11,18 +19,52 @@
 
 namespace teleneko::server::auth {
 
+/**
+ * @brief Identity of a successfully authenticated client session.
+ */
 struct AuthenticatedPrincipal {
-  std::string principal_id;  // u_<uuidv7> or g_<uuidv7>
-  std::string device_id;     // d_<uuidv7> (empty for guest)
-  bool is_guest = false;
+  std::string principal_id;  ///< Canonical principal ID: `u_<uuidv7>` for registered users or `g_<uuidv7>` for guests.
+  std::string device_id;     ///< Enrolled device ID (`d_<uuidv7>`); empty for ephemeral guest principals.
+  bool is_guest = false;     ///< True if authenticated via a Track A guest lease rather than a registered account.
 };
 
-// Handles registered user login (Argon2id + RFC 6238 TOTP 2FA with replay protection),
-// device enrollment/revocation, and policy-gated Track A guest leases.
+/**
+ * @brief Handles registered user authentication, device lifecycle, and Track A guest leases.
+ *
+ * Security Invariants:
+ * - Passwords are verified against stored Argon2id hashes via libsodium.
+ * - Users with TOTP enabled must supply either a valid RFC 6238 TOTP code (protected
+ *   against replay via monotonically advancing `last_totp_step`) or a single-use
+ *   Argon2id-hashed recovery code (atomically consumed on use).
+ * - Guest leases are gated by tenant policy (`allow_guest_track_a`) and strictly
+ *   restricted to Track A chats; guests can never join Track B secret sessions.
+ */
 class AuthenticationService {
  public:
+  /**
+   * @brief Constructs the authentication service backed by Track A storage.
+   *
+   * @param store  Track A persistent repository (must outlive this service).
+   */
   explicit AuthenticationService(storage::ITrackAStore& store);
 
+  /**
+   * @brief Authenticates a registered user and enrolls or updates their device keys.
+   *
+   * Verifies account active status, Argon2id password hash, and (when enabled)
+   * TOTP or single-use recovery code, then upserts the device's Ed25519 signing
+   * and X25519 DH public keys.
+   *
+   * @param username         Account login name.
+   * @param password         Cleartext password verified against Argon2id hash.
+   * @param totp_code        6-digit RFC 6238 TOTP code or single-use recovery code (if 2FA enabled).
+   * @param device_id        Client device identifier (`d_<uuidv7>`).
+   * @param device_name      Human-readable device label.
+   * @param device_sign_pub  32-byte Ed25519 device signing public key.
+   * @param device_dh_pub    32-byte X25519 device key-agreement public key.
+   * @param now_ms           Current wall-clock timestamp in milliseconds since Unix epoch.
+   * @return `AuthenticatedPrincipal` on success, or a storage/auth error status.
+   */
   storage::StorageResult<AuthenticatedPrincipal> authenticate_user(
       std::string_view username,
       std::string_view password,
@@ -33,22 +75,47 @@ class AuthenticationService {
       const std::array<uint8_t, 32>& device_dh_pub,
       int64_t now_ms);
 
+  /**
+   * @brief Issues a time-bounded Track A guest lease if permitted by tenant policy.
+   *
+   * @param display_name           Guest display label.
+   * @param ephemeral_ed25519_pub  32-byte ephemeral Ed25519 public key bound to the lease.
+   * @param now_ms                 Current wall-clock timestamp in milliseconds since Unix epoch.
+   * @return Persisted `GuestLeaseRecord` on success, or `kForbidden` if guest access is disabled.
+   */
   storage::StorageResult<storage::GuestLeaseRecord> issue_guest_lease(
       std::string_view display_name,
       const std::array<uint8_t, 32>& ephemeral_ed25519_pub,
       int64_t now_ms);
 
+  /**
+   * @brief Revokes a previously enrolled device belonging to a registered user.
+   *
+   * @param user_id           Owner user identifier (`u_<uuidv7>`).
+   * @param target_device_id  Device identifier (`d_<uuidv7>`) to revoke.
+   * @param now_ms            Revocation timestamp in milliseconds since Unix epoch.
+   * @return `StorageStatus::ok()` on success, or an error status if not found/unauthorized.
+   */
   storage::StorageStatus revoke_user_device(std::string_view user_id,
                                             std::string_view target_device_id,
                                             int64_t now_ms);
 
-  // Generates single-use TOTP recovery codes, persists Argon2id hashes, and returns plaintext once.
+  /**
+   * @brief Generates single-use TOTP recovery codes, persists Argon2id hashes, and returns plaintext once.
+   *
+   * Replaces any previously unconsumed recovery codes for @p user_id. The returned
+   * plaintext codes are never persisted and must be presented to the user immediately.
+   *
+   * @param user_id  Target user identifier (`u_<uuidv7>`).
+   * @param count    Number of recovery codes to generate (defaults to 8).
+   * @return Vector of plaintext recovery codes on success, or a storage error status.
+   */
   storage::StorageResult<std::vector<std::string>> provision_totp_recovery_codes(
       std::string_view user_id,
       size_t count = 8);
 
  private:
-  storage::ITrackAStore& store_;
+  storage::ITrackAStore& store_;  ///< Track A repository for user, device, recovery code, and lease persistence.
 };
 
 }  // namespace teleneko::server::auth

@@ -1,3 +1,10 @@
+/**
+ * @file track_isolation_router.hpp
+ * @brief Central dual-track isolation gate for decoded binary protocol frames.
+ *
+ * Enforces strict separation between Control, Track A (auditable persistent chat),
+ * and Track B (RAM-only secret chat) frames before any service handler is invoked.
+ */
 #pragma once
 
 #include <cstdint>
@@ -14,35 +21,73 @@
 
 namespace teleneko::server::network {
 
+/**
+ * @brief Response frame and connection-lifecycle directive returned by `TrackIsolationRouter::dispatch()`.
+ */
 struct RoutedFrameResponse {
-  shared::protocol::FrameTrack track = shared::protocol::FrameTrack::Control;
-  shared::protocol::FrameMsgType msg_type = shared::protocol::FrameMsgType::ControlError;
-  std::vector<uint8_t> payload;
-  bool should_disconnect = false;
-  bool has_response = true;
+  shared::protocol::FrameTrack track = shared::protocol::FrameTrack::Control;            ///< Outbound frame track.
+  shared::protocol::FrameMsgType msg_type = shared::protocol::FrameMsgType::ControlError; ///< Outbound protocol message type.
+  std::vector<uint8_t> payload;   ///< Serialized protobuf response payload.
+  bool should_disconnect = false; ///< If true, the gateway closes the client connection after sending the response.
+  bool has_response = true;       ///< If false, no response frame is written back to the sender.
 };
 
-// Central dual-track isolation gate for decoded binary frames.
-// Rejects any cross-track msg_type/track mismatch or guest Track B attempt immediately.
+/**
+ * @brief Central dual-track isolation gate for decoded binary frames.
+ *
+ * Security & Isolation Invariants:
+ * - Validates that `header.track` and `header.msg_type` belong to the exact same
+ *   protocol track; any cross-track mismatch is rejected immediately with
+ *   `ProtocolErrorCode::CrossTrackViolation`.
+ * - Rejects any Track B frame originating from a guest principal (`is_guest == true`)
+ *   with `ProtocolErrorCode::GuestTrackBForbidden`.
+ * - Routes Track A frames exclusively to `TrackAChatService` / `CasMediaStorage` and
+ *   Track B frames exclusively to `RamOnlyFrameForwarder` so Track B payloads can
+ *   never reach persistent storage.
+ */
 class TrackIsolationRouter {
  public:
+  /**
+   * @brief Constructs the isolation router with Track A, Track B, and optional CAS media services.
+   *
+   * @param track_a    Track A persistent chat service (must outlive router).
+   * @param track_b    Track B RAM-only frame forwarder (must outlive router).
+   * @param cas_media  Optional Track A content-addressed media storage (nullptr disables media frames).
+   */
   TrackIsolationRouter(track_a::TrackAChatService& track_a,
                        track_b::RamOnlyFrameForwarder& track_b,
                        track_a::CasMediaStorage* cas_media = nullptr);
 
+  /**
+   * @brief Validates track isolation and dispatches a single decoded client frame.
+   *
+   * @param principal  Authenticated user or guest identity for the current TLS session.
+   * @param header     Validated binary frame header containing track and message type.
+   * @param payload    Raw protobuf payload bytes for the frame.
+   * @param now_ms     Current wall-clock timestamp in milliseconds since Unix epoch.
+   * @return Response frame to send back (or silence/disconnect directive).
+   */
   RoutedFrameResponse dispatch(const auth::AuthenticatedPrincipal& principal,
                                const shared::protocol::BinaryFrameHeader& header,
                                std::span<const uint8_t> payload,
                                int64_t now_ms);
 
+  /**
+   * @brief Builds a `ControlError` response frame carrying a protocol error code and message.
+   *
+   * @param code        Protocol error code to report to the client.
+   * @param message     Human-readable diagnostic (must never leak Track B metadata).
+   * @param disconnect  If true, instructs the gateway to close the connection after sending.
+   * @return Populated `RoutedFrameResponse`.
+   */
   static RoutedFrameResponse make_error(shared::protocol::ProtocolErrorCode code,
                                         std::string_view message,
                                         bool disconnect = false);
 
  private:
-  track_a::TrackAChatService& track_a_;
-  track_b::RamOnlyFrameForwarder& track_b_;
-  track_a::CasMediaStorage* cas_media_ = nullptr;
+  track_a::TrackAChatService& track_a_;         ///< Track A chat service.
+  track_b::RamOnlyFrameForwarder& track_b_;     ///< Track B RAM-only forwarder.
+  track_a::CasMediaStorage* cas_media_ = nullptr; ///< Optional Track A CAS media backend.
 };
 
 }  // namespace teleneko::server::network

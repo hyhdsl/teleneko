@@ -1,3 +1,9 @@
+/**
+ * @file tls_binary_client.cpp
+ * @brief Implementation of TLS 1.3 client context creation, binary frame
+ *        serialization/deserialization, and control-plane login handshake.
+ */
+
 #include "teleneko/client/network/tls_binary_client.hpp"
 
 #include <openssl/ssl.h>
@@ -14,14 +20,17 @@ using shared::protocol::ProtocolErrorCode;
 
 asio::ssl::context create_tls13_client_context(const TlsClientConfig& cfg) {
   asio::ssl::context ctx(asio::ssl::context::tls_client);
+  // Defense-in-depth: disable all legacy SSL/TLS protocol versions via option flags.
   ctx.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
                   asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 |
                   asio::ssl::context::no_tlsv1_1 | asio::ssl::context::no_tlsv1_2);
 
+  // Hard floor at TLS 1.3 so downgrade attempts fail during handshake.
   if (SSL_CTX_set_min_proto_version(ctx.native_handle(), TLS1_3_VERSION) != 1) {
     throw std::runtime_error("failed to enforce TLS 1.3 minimum version on client");
   }
 
+  // Load explicit CA bundle when provided; otherwise fall back to system trust paths.
   if (!cfg.ca_bundle_pem_path.empty()) {
     ctx.load_verify_file(cfg.ca_bundle_pem_path);
   } else {
@@ -59,8 +68,10 @@ bool TlsBinaryClient::connect(std::string_view host, uint16_t port, std::string*
   try {
     stream_ = std::make_unique<asio::ssl::stream<asio::ip::tcp::socket>>(io_ctx_, ssl_ctx_);
     const std::string host_str(host);
+    // Set TLS Server Name Indication (SNI) for virtual-hosted or proxied servers.
     SSL_set_tlsext_host_name(stream_->native_handle(), host_str.c_str());
 
+    // Resolve host/port, establish TCP connection, and complete TLS 1.3 handshake.
     asio::ip::tcp::resolver resolver(io_ctx_);
     const auto endpoints = resolver.resolve(host_str, std::to_string(port));
     asio::connect(stream_->lowest_layer(), endpoints);
@@ -103,6 +114,7 @@ bool TlsBinaryClient::send_frame(FrameTrack track,
 
 std::optional<ReceivedWireFrame> TlsBinaryClient::read_frame() {
   if (!connected_ || !stream_) return std::nullopt;
+  // Step 1: Read the fixed 16-byte binary frame header.
   std::array<uint8_t, BinaryFrameHeader::kEncodedSize> hdr_buf{};
   asio::error_code ec;
   asio::read(*stream_, asio::buffer(hdr_buf), ec);
@@ -111,11 +123,13 @@ std::optional<ReceivedWireFrame> TlsBinaryClient::read_frame() {
     return std::nullopt;
   }
 
+  // Step 2: Validate header magic, protocol version, track, and payload bounds.
   ReceivedWireFrame out;
   if (BinaryFrameHeader::decode(hdr_buf, out.header) != ProtocolErrorCode::Ok) {
     connected_ = false;
     return std::nullopt;
   }
+  // Step 3: Read the exact payload length declared in the validated header.
   out.payload.resize(out.header.payload_len);
   if (out.header.payload_len > 0) {
     asio::read(*stream_, asio::buffer(out.payload), ec);
@@ -135,6 +149,7 @@ std::optional<teleneko::proto::control::LoginResponse> TlsBinaryClient::login(
     std::string_view device_name,
     const std::array<uint8_t, 32>& device_sign_pub,
     const std::array<uint8_t, 32>& device_dh_pub) {
+  // Populate LoginRequest protobuf with credentials and device public keys.
   teleneko::proto::control::LoginRequest req;
   req.set_username(std::string(username));
   req.set_password_proof(std::string(password));
@@ -152,6 +167,7 @@ std::optional<teleneko::proto::control::LoginResponse> TlsBinaryClient::login(
     return std::nullopt;
   }
 
+  // Await and validate that the server replies with a ControlLoginResponse frame.
   const auto resp_frame = read_frame();
   if (!resp_frame.has_value() ||
       resp_frame->header.track != FrameTrack::Control ||
