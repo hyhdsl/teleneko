@@ -1,0 +1,393 @@
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "teleneko/server/api/mcp_server_adapter.hpp"
+#include "teleneko/server/api/review_http_api.hpp"
+#include "teleneko/server/audit/offline_audit_decryptor.hpp"
+#include "teleneko/server/auth/authentication_service.hpp"
+#include "teleneko/server/hardening/linux_process_hardening.hpp"
+#include "teleneko/server/network/track_isolation_router.hpp"
+#include "teleneko/server/policy/retention_policy_engine.hpp"
+#include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
+#include "teleneko/server/track_a/cas_media_storage.hpp"
+#include "teleneko/server/track_a/track_a_chat_service.hpp"
+#include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
+#include "teleneko/shared/crypto/dual_key_envelope.hpp"
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/totp_authenticator.hpp"
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
+#include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "teleneko/shared/identity/rbac_permission_mask.hpp"
+#include "track_b_frames.pb.h"
+
+namespace {
+
+using namespace teleneko::shared::identity;
+using namespace teleneko::shared::crypto;
+using namespace teleneko::shared::protocol;
+using namespace teleneko::server::storage;
+using namespace teleneko::server::track_a;
+using namespace teleneko::server::track_b;
+using namespace teleneko::server::auth;
+using namespace teleneko::server::api;
+using namespace teleneko::server::audit;
+using namespace teleneko::server::network;
+
+std::string read_sqlite_migration() {
+  const std::filesystem::path p =
+      std::filesystem::path(TELENEKO_SOURCE_DIR) / "migrations/sqlite/0001_initial_track_a_schema.sql";
+  std::ifstream ifs(p);
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  return oss.str();
+}
+
+struct TestEnv {
+  std::filesystem::path tmp_dir;
+  SqliteTrackAStore store;
+  X25519KeyPair tak_kp;
+  TrackAChatService track_a;
+  CasMediaStorage cas;
+
+  TestEnv()
+      : tmp_dir(std::filesystem::temp_directory_path() /
+                ("teleneko_test_" + PrefixedUuidV7::generate(EntityPrefix::ChatA).str())),
+        store((std::filesystem::create_directories(tmp_dir), (tmp_dir / "track_a.db").string())),
+        tak_kp(X25519KeyPair::generate()),
+        track_a(store, Ed25519KeyPair::generate()),
+        cas(tmp_dir / "media", store) {
+    EXPECT_TRUE(store.is_open());
+    const auto mig = store.apply_migrations(read_sqlite_migration());
+    EXPECT_TRUE(mig.ok()) << mig.message;
+
+    ServerPolicyRecord pol;
+    pol.guest_enabled = true;
+    pol.guest_ttl_sec = 3600;
+    pol.default_retention_days = 30;
+    pol.max_retention_days = 90;
+    pol.active_audit_key_version = 1;
+    pol.active_tak_pub = tak_kp.public_key;
+    pol.updated_at_ms = 1'700'000'000'000LL;
+    EXPECT_TRUE(store.upsert_policy(pol).ok());
+  }
+
+  ~TestEnv() {
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+  }
+};
+
+TEST(LinuxHardeningTest, DisablesCoreDumpAndDumpableFlag) {
+  const auto res = teleneko::server::hardening::apply_linux_process_hardening(false);
+  EXPECT_TRUE(res.core_dump_disabled) << res.diagnostic;
+  EXPECT_TRUE(res.dumpable_cleared) << res.diagnostic;
+}
+
+TEST(TrackARecallAndAuditTest, RecallIsolatesCiphertextBlocksMediaAndAllowsOfflineAuditDecrypt) {
+  TestEnv env;
+  const int64_t now = 1'700'000'000'000LL;
+
+  const std::string admin_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  const std::string msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+
+  UserRecord u;
+  u.user_id = admin_id;
+  u.username = "alice_admin";
+  u.password_hash = *TotpAuthenticator::hash_secret_argon2id("pw123");
+  u.created_at_ms = now;
+  ASSERT_TRUE(env.store.create_user(u).ok());
+
+  ChatRecord c;
+  c.chat_id = chat_id;
+  c.chat_type = "group";
+  c.title = "Engineering";
+  c.current_epoch = 1;
+  c.created_at_ms = now;
+  ASSERT_TRUE(env.store.create_chat(c).ok());
+
+  ChatMemberRecord m;
+  m.chat_id = chat_id;
+  m.principal_id = admin_id;
+  m.role = ChatRole::Admin;
+  m.permission_mask = default_permission_mask(ChatRole::Admin);
+  m.joined_epoch = 1;
+  m.join_state = "active";
+  m.updated_at_ms = now;
+  ASSERT_TRUE(env.store.upsert_chat_member(m).ok());
+
+  // Store an encrypted CAS blob (no chat_id in path).
+  const std::vector<uint8_t> enc_blob = {0xDE, 0xAD, 0xBE, 0xEF, 0x42};
+  const auto blob_res = env.cas.store_encrypted_blob(enc_blob, "image/png", now);
+  ASSERT_TRUE(blob_res.ok());
+  EXPECT_EQ(blob_res.value->storage_rel_path.find(chat_id), std::string::npos);
+
+  // Seal message with dual-key envelope (group wrap + offline TAK_pub).
+  const auto group_key = SecureByteBuffer::random(32);
+  DualKeyEnvelopeContext ectx{chat_id, msg_id, 1, 1};
+  const std::string plaintext = "Confidential incident report #42";
+  const auto env_res = seal_dual_key_envelope(
+      ectx,
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(plaintext.data()), plaintext.size()),
+      group_key.span(),
+      env.tak_kp.public_key);
+  ASSERT_TRUE(env_res.has_value());
+
+  TrackAMessageRecord msg;
+  msg.message_id = msg_id;
+  msg.chat_id = chat_id;
+  msg.sender_id = admin_id;
+  msg.epoch = 1;
+  msg.created_at_ms = now;
+  msg.ciphertext = env_res->ciphertext;
+  msg.content_nonce.assign(env_res->content_nonce.begin(), env_res->content_nonce.end());
+  msg.wrapped_dek_group = env_res->wrapped_dek_group;
+  msg.group_wrap_nonce.assign(env_res->group_wrap_nonce.begin(), env_res->group_wrap_nonce.end());
+  msg.wrapped_dek_audit = env_res->wrapped_dek_audit;
+  msg.audit_key_version = env_res->audit_key_version;
+  msg.media_sha256_refs = {blob_res.value->sha256_hex};
+
+  ASSERT_TRUE(env.track_a.send_message(msg, now).ok());
+
+  // Before recall: authorized media download succeeds.
+  const auto dl_before = env.cas.load_authorized_blob(chat_id, blob_res.value->sha256_hex, now - 1000);
+  ASSERT_TRUE(dl_before.ok());
+  EXPECT_EQ(*dl_before.value, enc_blob);
+
+  // Admin recalls message atomically.
+  const auto recall_res = env.track_a.recall_message(chat_id, msg_id, admin_id, 1, now + 500);
+  ASSERT_TRUE(recall_res.ok());
+
+  // 1. Regular sync returns ONLY MSG_RECALLED tombstone (zero ciphertext / zero DEK).
+  const auto sync = env.track_a.sync_messages(chat_id, admin_id, 0, 50, now + 1000);
+  ASSERT_TRUE(sync.ok());
+  ASSERT_EQ(sync.value->items.size(), 1U);
+  EXPECT_TRUE(sync.value->items[0].message.is_recalled);
+  EXPECT_TRUE(sync.value->items[0].message.ciphertext.empty());
+  EXPECT_TRUE(sync.value->items[0].message.wrapped_dek_group.empty());
+  EXPECT_TRUE(sync.value->items[0].recall_tombstone.has_value());
+
+  // 2. Regular media download is now blocked (403 Forbidden), preventing direct-link bypass.
+  const auto dl_after = env.cas.load_authorized_blob(chat_id, blob_res.value->sha256_hex, now - 1000);
+  EXPECT_FALSE(dl_after.ok());
+  EXPECT_EQ(dl_after.status.code, ProtocolErrorCode::Forbidden);
+
+  // 3. CAS GC MUST NOT delete physical file while RECALLED_RETAINED ref exists.
+  const auto gc_res = env.cas.prune_unreferenced_blobs();
+  ASSERT_TRUE(gc_res.ok());
+  EXPECT_EQ(*gc_res.value, 0U);
+
+  // 4. Controlled Review API returns retained envelope & logs audit event; offline TAK_priv decrypts.
+  ReviewHttpApi review_api(env.store, env.track_a);
+  const auto review_resp = review_api.handle_get_retained_message(admin_id, chat_id, msg_id, now + 2000);
+  EXPECT_EQ(review_resp.status_code, 200);
+
+  const auto retained = env.store.fetch_retained_message(chat_id, msg_id);
+  ASSERT_TRUE(retained.ok());
+  const auto decrypted = decrypt_retained_message_offline(*retained.value, env.tak_kp.secret_key);
+  ASSERT_TRUE(decrypted.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(decrypted->data()), decrypted->size()),
+            plaintext);
+
+  const auto logs = env.store.list_audit_logs(10);
+  ASSERT_TRUE(logs.ok());
+  EXPECT_GE(logs.value->size(), 2U);
+}
+
+TEST(TrackARetentionAndEpochTest, Enforces410GoneAndPrunesExpiredMediaSafely) {
+  TestEnv env;
+  const int64_t t0 = 1'700'000'000'000LL;
+  const int64_t forty_days_ms = 40LL * 86'400'000LL;
+
+  const std::string user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string member2_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  const std::string old_msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+
+  ChatRecord c{chat_id, "group", "General", 1, 10, std::nullopt, {}, {}, t0};  // 10-day override
+  ASSERT_TRUE(env.store.create_chat(c).ok());
+  ASSERT_TRUE(env.store.upsert_chat_member(
+      ChatMemberRecord{chat_id, user_id, ChatRole::Owner, default_permission_mask(ChatRole::Owner), 1, "active", {}, t0}).ok());
+  ASSERT_TRUE(env.store.upsert_chat_member(
+      ChatMemberRecord{chat_id, member2_id, ChatRole::Member, default_permission_mask(ChatRole::Member), 1, "active", {}, t0}).ok());
+
+  const auto blob = env.cas.store_encrypted_blob(std::vector<uint8_t>{1, 2, 3, 4}, "text/plain", t0);
+  ASSERT_TRUE(blob.ok());
+
+  TrackAMessageRecord old_msg;
+  old_msg.message_id = old_msg_id;
+  old_msg.chat_id = chat_id;
+  old_msg.sender_id = user_id;
+  old_msg.epoch = 1;
+  old_msg.created_at_ms = t0;
+  old_msg.ciphertext = {1, 2, 3};
+  old_msg.media_sha256_refs = {blob.value->sha256_hex};
+  const auto seq = env.track_a.send_message(old_msg, t0);
+  ASSERT_TRUE(seq.ok());
+
+  // 40 days later (outside 10-day override): cursor sync & media download both return 410 Gone.
+  const auto sync_gone = env.track_a.sync_messages(chat_id, user_id, *seq.value, 20, t0 + forty_days_ms);
+  EXPECT_FALSE(sync_gone.ok());
+  EXPECT_EQ(sync_gone.status.code, ProtocolErrorCode::RetentionExpiredGone);
+
+  const int64_t cutoff = t0 + (30LL * 86'400'000LL);
+  const auto media_gone = env.cas.load_authorized_blob(chat_id, blob.value->sha256_hex, cutoff);
+  EXPECT_EQ(media_gone.status.code, ProtocolErrorCode::RetentionExpiredGone);
+
+  // Prune expired messages + unreferenced blobs reclaims physical file on disk.
+  const auto pruned_msgs = env.store.prune_expired_messages(chat_id, cutoff);
+  ASSERT_TRUE(pruned_msgs.ok());
+  EXPECT_EQ(*pruned_msgs.value, 1U);
+
+  const auto pruned_blobs = env.cas.prune_unreferenced_blobs();
+  ASSERT_TRUE(pruned_blobs.ok());
+  EXPECT_EQ(*pruned_blobs.value, 1U);
+
+  // Kicking member rotates chat epoch 1 -> 2.
+  const auto new_epoch = env.track_a.kick_member_and_rotate_epoch(chat_id, user_id, member2_id, t0 + 100);
+  ASSERT_TRUE(new_epoch.ok());
+  EXPECT_EQ(*new_epoch.value, 2U);
+}
+
+TEST(TrackBIsolationAndRamRelayTest, EnforcesOnlineOnlyDeviceBindingBackpressureAndShutdownWipe) {
+  RamOnlyFrameForwarder::Limits lim;
+  lim.max_queued_frames_per_endpoint = 2;
+  lim.max_queued_bytes_per_endpoint = 1024;
+  RamOnlyFrameForwarder relay(lim);
+
+  const DeviceEndpointKey alice{PrefixedUuidV7::generate(EntityPrefix::User).str(),
+                                PrefixedUuidV7::generate(EntityPrefix::Device).str()};
+  const DeviceEndpointKey bob{PrefixedUuidV7::generate(EntityPrefix::User).str(),
+                              PrefixedUuidV7::generate(EntityPrefix::Device).str()};
+  const DeviceEndpointKey bob_other_dev{bob.user_id,
+                                        PrefixedUuidV7::generate(EntityPrefix::Device).str()};
+  const DeviceEndpointKey guest{PrefixedUuidV7::generate(EntityPrefix::Guest).str(),
+                                PrefixedUuidV7::generate(EntityPrefix::Device).str()};
+  const std::string session_id = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
+
+  // Guests are strictly forbidden from Track B.
+  EXPECT_EQ(relay.register_online_device(guest, nullptr), ProtocolErrorCode::TrackBGuestForbidden);
+
+  // Register Alice only -> bind must fail with TrackBPeerOffline.
+  ASSERT_EQ(relay.register_online_device(alice, nullptr), ProtocolErrorCode::Ok);
+  EXPECT_EQ(relay.bind_session(session_id, alice, bob), ProtocolErrorCode::TrackBPeerOffline);
+
+  // Register Bob (deferred queue mode to test backpressure).
+  ASSERT_EQ(relay.register_online_device(bob, nullptr), ProtocolErrorCode::Ok);
+  ASSERT_EQ(relay.bind_session(session_id, alice, bob), ProtocolErrorCode::Ok);
+
+  // Bob's second unbound device cannot inject frames into the session.
+  EXPECT_EQ(relay.forward_frame(session_id, bob_other_dev, FrameMsgType::TrackBRatchetMessage, {1, 2}),
+            ProtocolErrorCode::Forbidden);
+
+  // Bounded RAM queue accepts 2 frames, rejects 3rd with TrackBBackpressureFull.
+  EXPECT_EQ(relay.forward_frame(session_id, alice, FrameMsgType::TrackBRatchetMessage, {10, 20}),
+            ProtocolErrorCode::Ok);
+  EXPECT_EQ(relay.forward_frame(session_id, alice, FrameMsgType::TrackBRatchetMessage, {30, 40}),
+            ProtocolErrorCode::Ok);
+  EXPECT_EQ(relay.forward_frame(session_id, alice, FrameMsgType::TrackBRatchetMessage, {50, 60}),
+            ProtocolErrorCode::TrackBBackpressureFull);
+
+  // Shutdown wipe broadcasts and clears all sessions.
+  int wipe_count = 0;
+  const DeviceEndpointKey carol{PrefixedUuidV7::generate(EntityPrefix::User).str(),
+                                PrefixedUuidV7::generate(EntityPrefix::Device).str()};
+  ASSERT_EQ(relay.register_online_device(
+                carol,
+                [&](FrameMsgType mt, std::vector<uint8_t>) {
+                  if (mt == FrameMsgType::TrackBShutdownWipe) ++wipe_count;
+                }),
+            ProtocolErrorCode::Ok);
+
+  relay.broadcast_shutdown_wipe(1'700'000'000'000LL, "graceful_shutdown");
+  EXPECT_EQ(wipe_count, 1);
+  EXPECT_EQ(relay.active_session_count(), 0U);
+}
+
+TEST(ReviewApiAndMcpIsolationTest, HardBlocksAndFiltersTrackBSessions) {
+  TestEnv env;
+  const int64_t now = 1'700'000'000'000LL;
+  const std::string admin_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string secret_id = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
+  const std::string chat_a_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  const std::string msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+
+  ASSERT_TRUE(env.store.create_chat(ChatRecord{chat_a_id, "public_channel", "News", 1, std::nullopt, std::nullopt, {}, {}, now}).ok());
+
+  // Review API: s_<uuidv7> MUST return 403 Forbidden at router layer.
+  ReviewHttpApi review(env.store, env.track_a);
+  EXPECT_EQ(review.handle_get_retained_message(admin_id, secret_id, msg_id, now).status_code, 403);
+  EXPECT_EQ(review.handle_get_latest_checkpoint(admin_id, secret_id, now).status_code, 403);
+
+  // MCP Adapter: s_<uuidv7> has ZERO metadata visibility; Track A succeeds & records audit_logs.
+  McpServerAdapter mcp(env.store, env.track_a);
+  const auto mcp_secret = mcp.handle_jsonrpc_request(
+      "bot_1",
+      {{"jsonrpc", "2.0"},
+       {"id", 1},
+       {"method", "tools/call"},
+       {"params", {{"name", "track_a_get_chat_info"}, {"arguments", {{"chat_id", secret_id}}}}}},
+      now);
+  EXPECT_TRUE(mcp_secret.contains("error"));
+
+  const auto mcp_ok = mcp.handle_jsonrpc_request(
+      "bot_1",
+      {{"jsonrpc", "2.0"},
+       {"id", 2},
+       {"method", "tools/call"},
+       {"params", {{"name", "track_a_get_chat_info"}, {"arguments", {{"chat_id", chat_a_id}}}}}},
+      now);
+  ASSERT_TRUE(mcp_ok.contains("result"));
+  EXPECT_EQ(mcp_ok["result"]["title"], "News");
+
+  const auto logs = env.store.list_audit_logs(5);
+  ASSERT_TRUE(logs.ok());
+  ASSERT_FALSE(logs.value->empty());
+  EXPECT_EQ(logs.value->front().actor_kind, "mcp");
+}
+
+TEST(AuthAndTotpTest, EnforcesTotpReplayProtectionAndSingleDeviceRevocation) {
+  TestEnv env;
+  const int64_t now_ms = 59'000LL;  // t=59s (step 1)
+  const std::string secret_str = "12345678901234567890";
+
+  UserRecord u;
+  u.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  u.username = "bob";
+  u.password_hash = *TotpAuthenticator::hash_secret_argon2id("hunter2");
+  u.totp_secret_enc.assign(secret_str.begin(), secret_str.end());
+  u.totp_enabled = true;
+  u.totp_last_step = 0;
+  u.created_at_ms = now_ms;
+  ASSERT_TRUE(env.store.create_user(u).ok());
+
+  AuthenticationService auth(env.store);
+  const std::array<uint8_t, 32> dummy_pub{};
+
+  // Missing TOTP -> TotpRequired
+  const auto r1 = auth.authenticate_user("bob", "hunter2", "", "", "laptop", dummy_pub, dummy_pub, now_ms);
+  EXPECT_EQ(r1.status.code, ProtocolErrorCode::TotpRequired);
+
+  // Valid TOTP at t=59s -> succeeds and enrolls device
+  const auto r2 = auth.authenticate_user("bob", "hunter2", "287082", "", "laptop", dummy_pub, dummy_pub, now_ms);
+  ASSERT_TRUE(r2.ok());
+  const std::string dev_id = r2.value->device_id;
+
+  // Replay of same TOTP step -> rejected
+  const auto r3 = auth.authenticate_user("bob", "hunter2", "287082", dev_id, "laptop", dummy_pub, dummy_pub, now_ms);
+  EXPECT_EQ(r3.status.code, ProtocolErrorCode::TotpInvalid);
+
+  // Revoke device -> subsequent login with fresh TOTP at t=90s rejected with DeviceRevoked
+  ASSERT_TRUE(auth.revoke_user_device(u.user_id, dev_id, now_ms + 1000).ok());
+  const auto code_90 = TotpAuthenticator::generate_code(u.totp_secret_enc, 90);
+  ASSERT_TRUE(code_90.has_value());
+  const auto r4 = auth.authenticate_user("bob", "hunter2", *code_90, dev_id, "laptop", dummy_pub, dummy_pub, 90'000LL);
+  EXPECT_EQ(r4.status.code, ProtocolErrorCode::DeviceRevoked);
+}
+
+}  // namespace

@@ -1,0 +1,125 @@
+#include "teleneko/server/track_a/cas_media_storage.hpp"
+
+#include <fstream>
+
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
+#include "teleneko/shared/media/media_sha256_path.hpp"
+
+namespace teleneko::server::track_a {
+
+using shared::protocol::ProtocolErrorCode;
+
+CasMediaStorage::CasMediaStorage(std::filesystem::path media_root, storage::ITrackAStore& store)
+    : media_root_(std::move(media_root)), store_(store) {}
+
+storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypted_blob(
+    std::span<const uint8_t> encrypted_bytes,
+    std::string_view mime_hint,
+    int64_t now_ms) {
+  const std::string sha_hex = shared::crypto::sha256_hex(encrypted_bytes);
+  const auto rel_path = shared::media::derive_cas_relative_path(sha_hex);
+  const auto abs_path = shared::media::resolve_cas_absolute_path(media_root_, sha_hex);
+  if (!rel_path.has_value() || !abs_path.has_value()) {
+    return storage::StorageResult<storage::MediaBlobRecord>::failure(
+        ProtocolErrorCode::InternalError, "failed to derive CAS path");
+  }
+
+  std::error_code ec;
+  std::filesystem::create_directories(abs_path->parent_path(), ec);
+  if (ec) {
+    return storage::StorageResult<storage::MediaBlobRecord>::failure(
+        ProtocolErrorCode::InternalError, "failed to create CAS shard directory: " + ec.message());
+  }
+
+  if (!std::filesystem::exists(*abs_path, ec)) {
+    const auto tmp_path = *abs_path;
+    auto staging = tmp_path;
+    staging += ".tmp";
+    std::ofstream ofs(staging, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      return storage::StorageResult<storage::MediaBlobRecord>::failure(
+          ProtocolErrorCode::InternalError, "failed to open CAS staging file");
+    }
+    if (!encrypted_bytes.empty()) {
+      ofs.write(reinterpret_cast<const char*>(encrypted_bytes.data()),
+                static_cast<std::streamsize>(encrypted_bytes.size()));
+    }
+    ofs.close();
+    if (!ofs) {
+      std::filesystem::remove(staging, ec);
+      return storage::StorageResult<storage::MediaBlobRecord>::failure(
+          ProtocolErrorCode::InternalError, "failed to write CAS blob");
+    }
+    std::filesystem::rename(staging, *abs_path, ec);
+    if (ec) {
+      std::filesystem::remove(staging, ec);
+      return storage::StorageResult<storage::MediaBlobRecord>::failure(
+          ProtocolErrorCode::InternalError, "failed to commit CAS blob: " + ec.message());
+    }
+  }
+
+  storage::MediaBlobRecord rec;
+  rec.sha256_hex = sha_hex;
+  rec.size_bytes = encrypted_bytes.size();
+  rec.storage_rel_path = *rel_path;
+  rec.mime_hint = std::string(mime_hint);
+  rec.created_at_ms = now_ms;
+
+  const auto st = store_.register_media_blob(rec);
+  if (!st.ok()) {
+    return storage::StorageResult<storage::MediaBlobRecord>::failure(st.code, st.message);
+  }
+  return storage::StorageResult<storage::MediaBlobRecord>::success(std::move(rec));
+}
+
+storage::StorageResult<std::vector<uint8_t>> CasMediaStorage::load_authorized_blob(
+    std::string_view chat_id,
+    std::string_view sha256_hex,
+    int64_t effective_cutoff_ms) {
+  if (!shared::media::is_valid_sha256_hex(sha256_hex)) {
+    return storage::StorageResult<std::vector<uint8_t>>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "invalid sha256_hex");
+  }
+
+  const auto auth = store_.resolve_authorized_media_download(chat_id, sha256_hex, effective_cutoff_ms);
+  if (!auth.ok()) {
+    return storage::StorageResult<std::vector<uint8_t>>::failure(auth.status.code, auth.status.message);
+  }
+
+  const auto abs_path = shared::media::resolve_cas_absolute_path(media_root_, sha256_hex);
+  if (!abs_path.has_value()) {
+    return storage::StorageResult<std::vector<uint8_t>>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "invalid CAS path");
+  }
+
+  std::ifstream ifs(*abs_path, std::ios::binary | std::ios::ate);
+  if (!ifs) {
+    return storage::StorageResult<std::vector<uint8_t>>::failure(
+        ProtocolErrorCode::NotFound, "CAS blob missing on disk");
+  }
+  const auto file_size = ifs.tellg();
+  ifs.seekg(0, std::ios::beg);
+  std::vector<uint8_t> data(static_cast<size_t>(file_size));
+  if (!data.empty()) {
+    ifs.read(reinterpret_cast<char*>(data.data()), file_size);
+  }
+  return storage::StorageResult<std::vector<uint8_t>>::success(std::move(data));
+}
+
+storage::StorageResult<uint64_t> CasMediaStorage::prune_unreferenced_blobs(uint32_t batch_limit) {
+  const auto reclaimed = store_.collect_and_delete_unreferenced_blobs(batch_limit);
+  if (!reclaimed.ok()) {
+    return storage::StorageResult<uint64_t>::failure(reclaimed.status.code, reclaimed.status.message);
+  }
+  uint64_t removed_files = 0;
+  std::error_code ec;
+  for (const auto& blob : *reclaimed.value) {
+    const auto abs_path = shared::media::resolve_cas_absolute_path(media_root_, blob.sha256_hex);
+    if (abs_path.has_value() && std::filesystem::remove(*abs_path, ec)) {
+      ++removed_files;
+    }
+  }
+  return storage::StorageResult<uint64_t>::success(removed_files);
+}
+
+}  // namespace teleneko::server::track_a
