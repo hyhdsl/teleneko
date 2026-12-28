@@ -1,0 +1,162 @@
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "cli_commands.hpp"
+#include "interactive_shell_repl.hpp"
+#include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
+#include "teleneko/server/track_a/cas_media_storage.hpp"
+#include "teleneko/server/track_a/track_a_chat_service.hpp"
+#include "teleneko/shared/crypto/dual_key_envelope.hpp"
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "teleneko/shared/identity/rbac_permission_mask.hpp"
+
+namespace {
+
+using namespace teleneko::cli;
+using namespace teleneko::shared::identity;
+using namespace teleneko::shared::crypto;
+using namespace teleneko::server::storage;
+using namespace teleneko::server::track_a;
+
+int invoke_argv(const std::vector<std::string>& args,
+                std::ostringstream& out,
+                std::ostringstream& err) {
+  std::vector<const char*> ptrs;
+  ptrs.reserve(args.size());
+  for (const auto& a : args) ptrs.push_back(a.c_str());
+  const OutputStyle plain_style{false};
+  return run_cli_argv(static_cast<int>(ptrs.size()), ptrs.data(), plain_style, out, err);
+}
+
+TEST(ServerCliTest, InitBackupPruneAuditDecryptAndReplWorkflow) {
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   ("teleneko_cli_test_" + PrefixedUuidV7::generate(EntityPrefix::ChatA).str());
+  const auto db_path = tmp / "track_a.db";
+  const auto media_root = tmp / "media";
+  const auto tak_priv_path = tmp / "offline_tak.key";
+  const auto backup_dir = tmp / "backup_out";
+
+  // 1. One-shot `init` (non-ANSI mode)
+  {
+    std::ostringstream out, err;
+    const int rc = invoke_argv(
+        {"teleneko", "init", "--db", db_path.string(), "--media-root", media_root.string(),
+         "--tak-priv-out", tak_priv_path.string(), "--default-retention-days", "7",
+         "--max-retention-days", "30"},
+        out, err);
+    ASSERT_EQ(rc, 0) << err.str();
+    EXPECT_EQ(out.str().find("\x1b["), std::string::npos);  // No ANSI escapes when piped/non-TTY
+    EXPECT_TRUE(std::filesystem::exists(db_path));
+    EXPECT_TRUE(std::filesystem::exists(tak_priv_path));
+  }
+
+  // 2. Populate Track A chat, send + recall a dual-key encrypted message, and add an expired message
+  const std::string admin_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  const std::string recalled_msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const std::string old_msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const int64_t t0 = 1'700'000'000'000LL;
+  const std::string secret_plaintext = "Audit-decrypted confidential message via server-cli!";
+
+  {
+    SqliteTrackAStore store(db_path.string());
+    ASSERT_TRUE(store.is_open());
+    const auto pol = store.get_policy();
+    ASSERT_TRUE(pol.ok());
+
+    ASSERT_TRUE(store.create_chat(ChatRecord{chat_id, "group", "Ops", 1, std::nullopt, std::nullopt, {}, {}, t0}).ok());
+    ASSERT_TRUE(store.upsert_chat_member(ChatMemberRecord{
+                    chat_id, admin_id, ChatRole::Admin, default_permission_mask(ChatRole::Admin),
+                    1, "active", {}, t0})
+                    .ok());
+
+    TrackAChatService svc(store, Ed25519KeyPair::generate());
+    CasMediaStorage cas(media_root, store);
+
+    const auto group_key = SecureByteBuffer::random(32);
+    const auto env = seal_dual_key_envelope(
+        DualKeyEnvelopeContext{chat_id, recalled_msg_id, 1, 1},
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(secret_plaintext.data()),
+                                 secret_plaintext.size()),
+        group_key.span(),
+        pol.value->active_tak_pub);
+    ASSERT_TRUE(env.has_value());
+
+    TrackAMessageRecord m1;
+    m1.message_id = recalled_msg_id;
+    m1.chat_id = chat_id;
+    m1.sender_id = admin_id;
+    m1.epoch = 1;
+    m1.created_at_ms = t0;
+    m1.ciphertext = env->ciphertext;
+    m1.content_nonce.assign(env->content_nonce.begin(), env->content_nonce.end());
+    m1.wrapped_dek_group = env->wrapped_dek_group;
+    m1.group_wrap_nonce.assign(env->group_wrap_nonce.begin(), env->group_wrap_nonce.end());
+    m1.wrapped_dek_audit = env->wrapped_dek_audit;
+    m1.audit_key_version = 1;
+    ASSERT_TRUE(svc.send_message(m1, t0).ok());
+    ASSERT_TRUE(svc.recall_message(chat_id, recalled_msg_id, admin_id, 2, t0 + 1000).ok());
+
+    const auto blob = cas.store_encrypted_blob(std::vector<uint8_t>{9, 8, 7}, "application/octet-stream", t0);
+    ASSERT_TRUE(blob.ok());
+    TrackAMessageRecord m2 = m1;
+    m2.message_id = old_msg_id;
+    m2.media_sha256_refs = {blob.value->sha256_hex};
+    ASSERT_TRUE(svc.send_message(m2, t0).ok());
+  }
+
+  // 3. One-shot `audit-decrypt` recovers plaintext & rejects Track B s_* with exit code 3
+  {
+    std::ostringstream out, err;
+    const int rc = invoke_argv(
+        {"teleneko", "audit-decrypt", "--db", db_path.string(), "--tak-priv",
+         tak_priv_path.string(), "--chat-id", chat_id, "--message-id", recalled_msg_id},
+        out, err);
+    ASSERT_EQ(rc, 0) << err.str();
+    EXPECT_EQ(out.str(), secret_plaintext + "\n");
+
+    std::ostringstream out_b, err_b;
+    const std::string secret_b = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
+    const int rc_b = invoke_argv(
+        {"teleneko", "audit-decrypt", "--db", db_path.string(), "--tak-priv",
+         tak_priv_path.string(), "--chat-id", secret_b, "--message-id", recalled_msg_id},
+        out_b, err_b);
+    EXPECT_EQ(rc_b, static_cast<int>(CliExitCode::PolicyOrTrackViolation));
+  }
+
+  // 4. One-shot `backup` creates consistent SQLite snapshot + CAS blobs copy
+  {
+    std::ostringstream out, err;
+    const int rc = invoke_argv(
+        {"teleneko", "backup", "--db", db_path.string(), "--media-root", media_root.string(),
+         "--out", backup_dir.string()},
+        out, err);
+    ASSERT_EQ(rc, 0) << err.str();
+    EXPECT_TRUE(std::filesystem::exists(backup_dir / "track_a_backup.db"));
+  }
+
+  // 5. Interactive `teleneko> ` shell runs `help`, `prune`, and `exit` without ANSI escapes
+  {
+    const int64_t future_ms = t0 + (30LL * 86'400'000LL);
+    std::istringstream in("help\nprune --db \"" + db_path.string() + "\" --media-root \"" +
+                          media_root.string() + "\" --chat-id " + chat_id + " --now-ms " +
+                          std::to_string(future_ms) + "\nexit\n");
+    std::ostringstream out, err;
+    const int rc = run_interactive_shell(in, out, err, OutputStyle{false});
+    ASSERT_EQ(rc, 0) << err.str();
+    EXPECT_NE(out.str().find("teleneko> "), std::string::npos);
+    EXPECT_NE(out.str().find("Pruned 1 expired messages and reclaimed 1 unreferenced CAS blobs"),
+              std::string::npos);
+    EXPECT_EQ(out.str().find("\x1b["), std::string::npos);
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
+}
+
+}  // namespace
