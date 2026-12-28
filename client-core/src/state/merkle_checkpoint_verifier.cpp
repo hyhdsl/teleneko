@@ -1,0 +1,56 @@
+#include "teleneko/client/state/merkle_checkpoint_verifier.hpp"
+
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
+#include "teleneko/shared/protocol/canonical_serializer.hpp"
+
+namespace teleneko::client::state {
+
+MerkleCheckpointVerifier::MerkleCheckpointVerifier(
+    std::array<uint8_t, 32> server_checkpoint_ed25519_pub)
+    : server_pub_(server_checkpoint_ed25519_pub) {}
+
+bool MerkleCheckpointVerifier::verify_checkpoint(
+    const ClientCheckpointView& current,
+    const std::optional<ClientCheckpointView>& previous) const noexcept {
+  try {
+    if (previous.has_value()) {
+      if (current.chat_id != previous->chat_id ||
+          current.checkpoint_seq != previous->checkpoint_seq + 1) {
+        return false;
+      }
+      shared::protocol::CanonicalSerializer prev_ser("teleneko.v1.merkle.ckpt");
+      prev_ser.write_string(previous->chat_id);
+      prev_ser.write_u64(previous->checkpoint_seq);
+      prev_ser.write_fixed_bytes(previous->merkle_root);
+      const auto expected_prev_hash = shared::crypto::sha256_digest(prev_ser.span());
+      if (current.prev_checkpoint_hash != expected_prev_hash) {
+        return false;
+      }
+    }
+
+    shared::protocol::CanonicalSerializer ser("teleneko.v1.merkle.ckpt");
+    ser.write_string(current.chat_id);
+    ser.write_u64(current.checkpoint_seq);
+    ser.write_u64(current.epoch);
+    ser.write_u64(current.range_start_seq);
+    ser.write_u64(current.range_end_seq);
+    ser.write_fixed_bytes(current.prev_checkpoint_hash);
+    ser.write_fixed_bytes(current.merkle_root);
+    ser.write_i64(current.created_at_ms);
+
+    return shared::crypto::ed25519_verify(ser.span(), current.server_sig, server_pub_);
+  } catch (...) {
+    return false;
+  }
+}
+
+bool MerkleCheckpointVerifier::verify_leaf_inclusion(
+    const std::array<uint8_t, 32>& leaf_hash,
+    const std::vector<shared::crypto::MerkleProofStep>& proof,
+    const ClientCheckpointView& checkpoint) noexcept {
+  return shared::crypto::MerkleHashTree::verify_inclusion_proof(
+      leaf_hash, proof, checkpoint.merkle_root);
+}
+
+}  // namespace teleneko::client::state

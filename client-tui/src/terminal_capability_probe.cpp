@@ -1,0 +1,62 @@
+#include "terminal_capability_probe.hpp"
+
+#include <cstdlib>
+
+namespace teleneko::tui {
+
+namespace {
+
+std::string get_env_str(const char* name) {
+  const char* v = std::getenv(name);
+  return v != nullptr ? std::string(v) : std::string{};
+}
+
+}  // namespace
+
+TerminalEnvironmentSnapshot read_terminal_environment() {
+  TerminalEnvironmentSnapshot snap;
+  snap.term = get_env_str("TERM");
+  snap.term_program = get_env_str("TERM_PROGRAM");
+  snap.colorterm = get_env_str("COLORTERM");
+  snap.kitty_window_id = get_env_str("KITTY_WINDOW_ID");
+  snap.wt_session = get_env_str("WT_SESSION");
+  snap.sixel_support = get_env_str("TELENEKO_SIXEL");
+  snap.no_color = (std::getenv("NO_COLOR") != nullptr);
+  return snap;
+}
+
+TerminalGraphicsCapability probe_graphics_capability(
+    const TerminalEnvironmentSnapshot& env) noexcept {
+  if (env.no_color) {
+    return TerminalGraphicsCapability::AsciiArt;
+  }
+  if (!env.kitty_window_id.empty() || env.term.find("kitty") != std::string::npos ||
+      env.term_program == "ghostty") {
+    return TerminalGraphicsCapability::KittyGraphics;
+  }
+  if (env.term_program == "iTerm.app" || env.term_program == "WezTerm") {
+    return TerminalGraphicsCapability::ITerm2Inline;
+  }
+  if (env.sixel_support == "1" || env.term.find("sixel") != std::string::npos ||
+      env.term == "foot" || env.term == "mlterm") {
+    return TerminalGraphicsCapability::Sixel;
+  }
+  if (env.colorterm == "truecolor" || env.colorterm == "24bit" || !env.wt_session.empty() ||
+      env.term.find("256color") != std::string::npos) {
+    return TerminalGraphicsCapability::HalfBlockTrueColor;
+  }
+  return TerminalGraphicsCapability::AsciiArt;
+}
+
+std::string_view capability_name(TerminalGraphicsCapability cap) noexcept {
+  switch (cap) {
+    case TerminalGraphicsCapability::KittyGraphics: return "kitty-graphics";
+    case TerminalGraphicsCapability::ITerm2Inline: return "iterm2-inline";
+    case TerminalGraphicsCapability::Sixel: return "sixel";
+    case TerminalGraphicsCapability::HalfBlockTrueColor: return "half-block-truecolor";
+    case TerminalGraphicsCapability::AsciiArt: return "ascii-art";
+  }
+  return "unknown";
+}
+
+}  // namespace teleneko::tui

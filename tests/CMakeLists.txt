@@ -41,3 +41,16 @@ if(TELENEKO_BUILD_SERVER AND TARGET teleneko_server_cli_lib)
   )
   gtest_discover_tests(teleneko_server_cli_tests)
 endif()
+
+if(TELENEKO_BUILD_CLIENT AND TARGET teleneko_client_tui_lib)
+  add_executable(teleneko_client_tests
+    client/client_unit_tests.cpp
+  )
+  target_link_libraries(teleneko_client_tests
+    PRIVATE
+      teleneko_client_tui_lib
+      GTest::gtest_main
+      teleneko_project_options
+  )
+  gtest_discover_tests(teleneko_client_tests)
+endif()

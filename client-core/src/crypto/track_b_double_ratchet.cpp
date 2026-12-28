@@ -1,0 +1,273 @@
+#include "teleneko/client/crypto/track_b_double_ratchet.hpp"
+
+#include <algorithm>
+
+#include "teleneko/shared/crypto/aead_cipher.hpp"
+#include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "teleneko/shared/protocol/canonical_serializer.hpp"
+
+namespace teleneko::client::crypto {
+
+using shared::crypto::SecureByteBuffer;
+using shared::crypto::X25519KeyPair;
+using shared::crypto::XChaCha20Poly1305Cipher;
+using shared::crypto::hkdf_sha256;
+using shared::crypto::x25519_shared_secret;
+using shared::identity::EntityPrefix;
+using shared::identity::PrefixedUuidV7;
+
+namespace {
+
+bool validate_track_b_ids(std::string_view session_id,
+                          std::string_view u1,
+                          std::string_view d1,
+                          std::string_view u2,
+                          std::string_view d2) {
+  return PrefixedUuidV7::parse_expecting(session_id, EntityPrefix::SecretB).has_value() &&
+         PrefixedUuidV7::parse_expecting(u1, EntityPrefix::User).has_value() &&
+         PrefixedUuidV7::parse_expecting(d1, EntityPrefix::Device).has_value() &&
+         PrefixedUuidV7::parse_expecting(u2, EntityPrefix::User).has_value() &&
+         PrefixedUuidV7::parse_expecting(d2, EntityPrefix::Device).has_value();
+}
+
+std::optional<std::pair<SecureByteBuffer, SecureByteBuffer>> kdf_root_step(
+    std::span<const uint8_t> root_key,
+    std::span<const uint8_t> dh_secret) {
+  static constexpr std::array<uint8_t, 16> kInfo = {
+      't','e','l','e','n','e','k','o','.','r','a','t','c','h','e','t'};
+  auto derived = hkdf_sha256(dh_secret, root_key, kInfo, 64);
+  if (!derived.has_value() || derived->size() != 64) {
+    return std::nullopt;
+  }
+  SecureByteBuffer new_rk(derived->span().subspan(0, 32));
+  SecureByteBuffer new_ck(derived->span().subspan(32, 32));
+  return std::make_pair(std::move(new_rk), std::move(new_ck));
+}
+
+std::optional<std::pair<SecureByteBuffer, SecureByteBuffer>> kdf_chain_step(
+    std::span<const uint8_t> chain_key) {
+  static constexpr std::array<uint8_t, 4> kSalt = {'t','n','k','b'};
+  static constexpr std::array<uint8_t, 3> kMsg = {'m','s','g'};
+  static constexpr std::array<uint8_t, 3> kChk = {'c','h','k'};
+  auto mk = hkdf_sha256(chain_key, kSalt, kMsg, 32);
+  auto ck = hkdf_sha256(chain_key, kSalt, kChk, 32);
+  if (!mk.has_value() || !ck.has_value()) {
+    return std::nullopt;
+  }
+  return std::make_pair(std::move(*mk), std::move(*ck));
+}
+
+}  // namespace
+
+std::optional<TrackBDoubleRatchetSession> TrackBDoubleRatchetSession::create_initiator(
+    std::string session_id,
+    std::string own_user_id,
+    std::string own_device_id,
+    std::string peer_user_id,
+    std::string peer_device_id,
+    SecureByteBuffer shared_root_key,
+    const std::array<uint8_t, 32>& peer_initial_dh_pub) {
+  if (!validate_track_b_ids(session_id, own_user_id, own_device_id, peer_user_id, peer_device_id) ||
+      shared_root_key.size() != 32) {
+    return std::nullopt;
+  }
+
+  TrackBDoubleRatchetSession s;
+  s.session_id_ = std::move(session_id);
+  s.own_user_id_ = std::move(own_user_id);
+  s.own_device_id_ = std::move(own_device_id);
+  s.peer_user_id_ = std::move(peer_user_id);
+  s.peer_device_id_ = std::move(peer_device_id);
+  s.root_key_ = std::move(shared_root_key);
+  s.own_dh_ = X25519KeyPair::generate();
+  s.peer_dh_pub_ = peer_initial_dh_pub;
+  s.has_peer_dh_ = true;
+
+  auto dh = x25519_shared_secret(s.own_dh_.secret_key, s.peer_dh_pub_);
+  if (!dh.has_value()) return std::nullopt;
+  auto step = kdf_root_step(s.root_key_.span(), dh->span());
+  if (!step.has_value()) return std::nullopt;
+  s.root_key_ = std::move(step->first);
+  s.send_chain_key_ = std::move(step->second);
+  return s;
+}
+
+std::optional<TrackBDoubleRatchetSession> TrackBDoubleRatchetSession::create_responder(
+    std::string session_id,
+    std::string own_user_id,
+    std::string own_device_id,
+    std::string peer_user_id,
+    std::string peer_device_id,
+    SecureByteBuffer shared_root_key,
+    X25519KeyPair own_initial_dh_kp) {
+  if (!validate_track_b_ids(session_id, own_user_id, own_device_id, peer_user_id, peer_device_id) ||
+      shared_root_key.size() != 32) {
+    return std::nullopt;
+  }
+
+  TrackBDoubleRatchetSession s;
+  s.session_id_ = std::move(session_id);
+  s.own_user_id_ = std::move(own_user_id);
+  s.own_device_id_ = std::move(own_device_id);
+  s.peer_user_id_ = std::move(peer_user_id);
+  s.peer_device_id_ = std::move(peer_device_id);
+  s.root_key_ = std::move(shared_root_key);
+  s.own_dh_ = std::move(own_initial_dh_kp);
+  s.has_peer_dh_ = false;
+  return s;
+}
+
+TrackBDoubleRatchetSession::~TrackBDoubleRatchetSession() { emergency_shutdown_wipe(); }
+
+std::vector<uint8_t> TrackBDoubleRatchetSession::build_aad(uint32_t msg_num) const {
+  // Bind AAD to session_id and sorted device endpoints so both sides derive identical AAD.
+  shared::protocol::CanonicalSerializer ser("teleneko.v1.track_b.aad");
+  ser.write_string(session_id_);
+  ser.write_sorted_string_list({own_user_id_ + ":" + own_device_id_,
+                                peer_user_id_ + ":" + peer_device_id_});
+  ser.write_u32(msg_num);
+  return ser.bytes();
+}
+
+bool TrackBDoubleRatchetSession::perform_dh_ratchet_step(
+    const std::array<uint8_t, 32>& new_peer_pub) {
+  peer_dh_pub_ = new_peer_pub;
+  has_peer_dh_ = true;
+  recv_msg_num_ = 0;
+
+  auto dh_recv = x25519_shared_secret(own_dh_.secret_key, peer_dh_pub_);
+  if (!dh_recv.has_value()) return false;
+  auto recv_step = kdf_root_step(root_key_.span(), dh_recv->span());
+  if (!recv_step.has_value()) return false;
+  root_key_ = std::move(recv_step->first);
+  recv_chain_key_ = std::move(recv_step->second);
+
+  // Rotate own ephemeral DH keypair for next outgoing chain.
+  own_dh_.secret_key.wipe();
+  own_dh_ = X25519KeyPair::generate();
+  send_msg_num_ = 0;
+  auto dh_send = x25519_shared_secret(own_dh_.secret_key, peer_dh_pub_);
+  if (!dh_send.has_value()) return false;
+  auto send_step = kdf_root_step(root_key_.span(), dh_send->span());
+  if (!send_step.has_value()) return false;
+  root_key_ = std::move(send_step->first);
+  send_chain_key_ = std::move(send_step->second);
+  return true;
+}
+
+std::optional<TrackBRatchetPacket> TrackBDoubleRatchetSession::encrypt_message(
+    std::span<const uint8_t> plaintext,
+    uint32_t burn_after_read_sec) {
+  if (wiped_ || send_chain_key_.size() != 32) {
+    return std::nullopt;
+  }
+
+  auto step = kdf_chain_step(send_chain_key_.span());
+  if (!step.has_value()) return std::nullopt;
+  SecureByteBuffer msg_key = std::move(step->first);
+  send_chain_key_ = std::move(step->second);
+
+  const uint32_t num = send_msg_num_++;
+  const auto nonce = XChaCha20Poly1305Cipher::generate_nonce();
+  const auto aad = build_aad(num);
+  auto ct = XChaCha20Poly1305Cipher::encrypt(msg_key.span(), nonce, plaintext, aad);
+  if (!ct.has_value()) return std::nullopt;
+
+  TrackBRatchetPacket pkt;
+  pkt.session_id = session_id_;
+  pkt.dh_pub = own_dh_.public_key;
+  pkt.msg_num = num;
+  pkt.nonce = nonce;
+  pkt.ciphertext = std::move(*ct);
+  pkt.burn_after_read_sec = burn_after_read_sec;
+  return pkt;
+}
+
+std::optional<uint64_t> TrackBDoubleRatchetSession::decrypt_into_volatile_buffer(
+    const TrackBRatchetPacket& packet,
+    int64_t now_ms) {
+  if (wiped_ || packet.session_id != session_id_) {
+    return std::nullopt;
+  }
+
+  if (!has_peer_dh_ || packet.dh_pub != peer_dh_pub_) {
+    if (!perform_dh_ratchet_step(packet.dh_pub)) {
+      return std::nullopt;
+    }
+  }
+
+  if (recv_chain_key_.size() != 32 || packet.msg_num < recv_msg_num_) {
+    return std::nullopt;
+  }
+
+  // Advance chain key to packet.msg_num (bounded skip limit to prevent DoS).
+  if (packet.msg_num - recv_msg_num_ > 64) {
+    return std::nullopt;
+  }
+
+  SecureByteBuffer msg_key;
+  while (recv_msg_num_ <= packet.msg_num) {
+    auto step = kdf_chain_step(recv_chain_key_.span());
+    if (!step.has_value()) return std::nullopt;
+    msg_key = std::move(step->first);
+    recv_chain_key_ = std::move(step->second);
+    ++recv_msg_num_;
+  }
+
+  const auto aad = build_aad(packet.msg_num);
+  auto pt = XChaCha20Poly1305Cipher::decrypt(msg_key.span(), packet.nonce, packet.ciphertext, aad);
+  if (!pt.has_value()) {
+    return std::nullopt;
+  }
+
+  const uint64_t vid = next_volatile_id_++;
+  EphemeralBurnMessage msg;
+  msg.volatile_id = vid;
+  msg.plaintext = std::move(*pt);
+  msg.expires_at_ms = now_ms + static_cast<int64_t>(packet.burn_after_read_sec) * 1000LL;
+  volatile_messages_.push_back(std::move(msg));
+  return vid;
+}
+
+std::optional<SecureByteBuffer> TrackBDoubleRatchetSession::read_and_burn(uint64_t volatile_id,
+                                                                          int64_t now_ms) {
+  sweep_expired_messages(now_ms);
+  for (auto it = volatile_messages_.begin(); it != volatile_messages_.end(); ++it) {
+    if (it->volatile_id == volatile_id && !it->burned) {
+      SecureByteBuffer out = std::move(it->plaintext);
+      it->burned = true;
+      volatile_messages_.erase(it);
+      return out;
+    }
+  }
+  return std::nullopt;
+}
+
+size_t TrackBDoubleRatchetSession::sweep_expired_messages(int64_t now_ms) noexcept {
+  size_t burned_count = 0;
+  for (auto it = volatile_messages_.begin(); it != volatile_messages_.end();) {
+    if (now_ms >= it->expires_at_ms || it->burned) {
+      it->plaintext.wipe();
+      it = volatile_messages_.erase(it);
+      ++burned_count;
+    } else {
+      ++it;
+    }
+  }
+  return burned_count;
+}
+
+void TrackBDoubleRatchetSession::emergency_shutdown_wipe() noexcept {
+  wiped_ = true;
+  root_key_.wipe();
+  send_chain_key_.wipe();
+  recv_chain_key_.wipe();
+  own_dh_.secret_key.wipe();
+  shared::crypto::wipe_memory(peer_dh_pub_.data(), peer_dh_pub_.size());
+  for (auto& m : volatile_messages_) {
+    m.plaintext.wipe();
+  }
+  volatile_messages_.clear();
+}
+
+}  // namespace teleneko::client::crypto
