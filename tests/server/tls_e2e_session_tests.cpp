@@ -1,0 +1,385 @@
+#include <gtest/gtest.h>
+
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include <asio.hpp>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "teleneko/client/crypto/track_a_epoch_state.hpp"
+#include "teleneko/client/crypto/track_b_double_ratchet.hpp"
+#include "teleneko/client/network/tls_binary_client.hpp"
+#include "teleneko/server/auth/authentication_service.hpp"
+#include "teleneko/server/network/tls_frame_gateway.hpp"
+#include "teleneko/server/network/track_isolation_router.hpp"
+#include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
+#include "teleneko/server/track_a/cas_media_storage.hpp"
+#include "teleneko/server/track_a/track_a_chat_service.hpp"
+#include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/totp_authenticator.hpp"
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
+#include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "teleneko/shared/identity/rbac_permission_mask.hpp"
+#include "track_a_frames.pb.h"
+#include "track_b_frames.pb.h"
+
+namespace {
+
+using namespace teleneko::shared::identity;
+using namespace teleneko::shared::crypto;
+using namespace teleneko::shared::protocol;
+using namespace teleneko::server::storage;
+using namespace teleneko::server::track_a;
+using namespace teleneko::server::track_b;
+using namespace teleneko::server::auth;
+using namespace teleneko::server::network;
+using namespace teleneko::client::crypto;
+using namespace teleneko::client::network;
+
+struct EphemeralTestPki {
+  std::filesystem::path ca_cert_pem;
+  std::filesystem::path server_cert_pem;
+  std::filesystem::path server_key_pem;
+};
+
+// Generates an ephemeral ECDSA P-256 CA + server certificate (SAN=IP:127.0.0.1,DNS:localhost)
+// strictly in a temporary directory using OpenSSL 3.x (zero checked-in private keys).
+bool generate_ephemeral_pki(const std::filesystem::path& dir, EphemeralTestPki& out) {
+  auto gen_ec_key = []() -> EVP_PKEY* {
+    EVP_PKEY_CTX* kctx = EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr);
+    if (!kctx) return nullptr;
+    EVP_PKEY* pkey = nullptr;
+    if (EVP_PKEY_keygen_init(kctx) == 1 &&
+        EVP_PKEY_CTX_set_ec_paramgen_curve_nid(kctx, NID_X9_62_prime256v1) == 1) {
+      EVP_PKEY_keygen(kctx, &pkey);
+    }
+    EVP_PKEY_CTX_free(kctx);
+    return pkey;
+  };
+
+  auto add_ext = [](X509* cert, X509* issuer, int nid, const char* value) -> bool {
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, issuer, cert, nullptr, nullptr, 0);
+    X509_EXTENSION* ex = X509V3_EXT_conf_nid(nullptr, &ctx, nid, value);
+    if (!ex) return false;
+    const bool ok = (X509_add_ext(cert, ex, -1) == 1);
+    X509_EXTENSION_free(ex);
+    return ok;
+  };
+
+  EVP_PKEY* ca_key = gen_ec_key();
+  EVP_PKEY* srv_key = gen_ec_key();
+  if (!ca_key || !srv_key) return false;
+
+  X509* ca_cert = X509_new();
+  X509_set_version(ca_cert, 2);
+  ASN1_INTEGER_set(X509_get_serialNumber(ca_cert), 1);
+  X509_gmtime_adj(X509_getm_notBefore(ca_cert), -3600);
+  X509_gmtime_adj(X509_getm_notAfter(ca_cert), 86400);
+  X509_set_pubkey(ca_cert, ca_key);
+  X509_NAME* ca_name = X509_get_subject_name(ca_cert);
+  X509_NAME_add_entry_by_txt(ca_name, "CN", MBSTRING_ASC,
+                             reinterpret_cast<const unsigned char*>("teleneko-test-ca"), -1, -1, 0);
+  X509_set_issuer_name(ca_cert, ca_name);
+  add_ext(ca_cert, ca_cert, NID_basic_constraints, "critical,CA:TRUE");
+  add_ext(ca_cert, ca_cert, NID_key_usage, "critical,keyCertSign,cRLSign");
+  X509_sign(ca_cert, ca_key, EVP_sha256());
+
+  X509* srv_cert = X509_new();
+  X509_set_version(srv_cert, 2);
+  ASN1_INTEGER_set(X509_get_serialNumber(srv_cert), 2);
+  X509_gmtime_adj(X509_getm_notBefore(srv_cert), -3600);
+  X509_gmtime_adj(X509_getm_notAfter(srv_cert), 86400);
+  X509_set_pubkey(srv_cert, srv_key);
+  X509_NAME* srv_name = X509_get_subject_name(srv_cert);
+  X509_NAME_add_entry_by_txt(srv_name, "CN", MBSTRING_ASC,
+                             reinterpret_cast<const unsigned char*>("127.0.0.1"), -1, -1, 0);
+  X509_set_issuer_name(srv_cert, ca_name);
+  add_ext(srv_cert, ca_cert, NID_basic_constraints, "CA:FALSE");
+  add_ext(srv_cert, ca_cert, NID_subject_alt_name, "IP:127.0.0.1,DNS:localhost");
+  X509_sign(srv_cert, ca_key, EVP_sha256());
+
+  out.ca_cert_pem = dir / "ca.pem";
+  out.server_cert_pem = dir / "server.pem";
+  out.server_key_pem = dir / "server.key";
+
+  auto write_cert = [](const std::filesystem::path& p, X509* c) {
+    FILE* f = std::fopen(p.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = (PEM_write_X509(f, c) == 1);
+    std::fclose(f);
+    return ok;
+  };
+  auto write_key = [](const std::filesystem::path& p, EVP_PKEY* k) {
+    FILE* f = std::fopen(p.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = (PEM_write_PrivateKey(f, k, nullptr, nullptr, 0, nullptr, nullptr) == 1);
+    std::fclose(f);
+    return ok;
+  };
+
+  const bool ok = write_cert(out.ca_cert_pem, ca_cert) &&
+                  write_cert(out.server_cert_pem, srv_cert) &&
+                  write_key(out.server_key_pem, srv_key);
+  X509_free(srv_cert);
+  X509_free(ca_cert);
+  EVP_PKEY_free(srv_key);
+  EVP_PKEY_free(ca_key);
+  return ok;
+}
+
+TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWipe) {
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   ("teleneko_tls_e2e_" + PrefixedUuidV7::generate(EntityPrefix::ChatA).str());
+  std::filesystem::create_directories(tmp);
+
+  EphemeralTestPki pki;
+  ASSERT_TRUE(generate_ephemeral_pki(tmp, pki));
+
+  // Setup SQLite Track A store
+  SqliteTrackAStore store((tmp / "track_a.db").string());
+  ASSERT_TRUE(store.is_open());
+  {
+    std::ifstream ifs(std::filesystem::path(TELENEKO_SOURCE_DIR) /
+                      "migrations/sqlite/0001_initial_track_a_schema.sql");
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    ASSERT_TRUE(store.apply_migrations(oss.str()).ok());
+  }
+
+  const int64_t now = 1'700'000'000'000LL;
+  const auto tak_kp = X25519KeyPair::generate();
+  ServerPolicyRecord pol;
+  pol.guest_enabled = true;
+  pol.guest_ttl_sec = 3600;
+  pol.default_retention_days = 90;
+  pol.max_retention_days = 365;
+  pol.active_audit_key_version = 1;
+  pol.active_tak_pub = tak_kp.public_key;
+  pol.updated_at_ms = now;
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+
+  const std::string alice_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string bob_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string chat_a_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+
+  UserRecord u_alice;
+  u_alice.user_id = alice_id;
+  u_alice.username = "alice";
+  u_alice.password_hash = *TotpAuthenticator::hash_secret_argon2id("alice-secret");
+  u_alice.created_at_ms = now;
+  ASSERT_TRUE(store.create_user(u_alice).ok());
+
+  UserRecord u_bob;
+  u_bob.user_id = bob_id;
+  u_bob.username = "bob";
+  u_bob.password_hash = *TotpAuthenticator::hash_secret_argon2id("bob-secret");
+  u_bob.created_at_ms = now;
+  ASSERT_TRUE(store.create_user(u_bob).ok());
+
+  ASSERT_TRUE(store.create_chat(ChatRecord{chat_a_id, "group", "Core", 1, std::nullopt, std::nullopt, {}, {}, now}).ok());
+  ASSERT_TRUE(store.upsert_chat_member(ChatMemberRecord{
+                  chat_a_id, alice_id, ChatRole::Admin, default_permission_mask(ChatRole::Admin),
+                  1, "active", {}, now})
+                  .ok());
+  ASSERT_TRUE(store.upsert_chat_member(ChatMemberRecord{
+                  chat_a_id, bob_id, ChatRole::Member, default_permission_mask(ChatRole::Member),
+                  1, "active", {}, now})
+                  .ok());
+
+  // Start real TLS 1.3 gateway on ephemeral loopback port
+  AuthenticationService auth_svc(store);
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+  CasMediaStorage cas(tmp / "media", store);
+  RamOnlyFrameForwarder track_b;
+  TrackIsolationRouter router(track_a, track_b, &cas);
+
+  asio::io_context io_ctx;
+  TlsGatewayConfig gcfg;
+  gcfg.bind_address = "127.0.0.1";
+  gcfg.port = 0;
+  gcfg.cert_chain_pem_path = pki.server_cert_pem.string();
+  gcfg.private_key_pem_path = pki.server_key_pem.string();
+
+  TlsFrameGateway gateway(io_ctx, gcfg, store, auth_svc, track_a, track_b, router);
+  const uint16_t port = gateway.bound_port();
+  gateway.start();
+
+  std::thread server_thread([&io_ctx]() { io_ctx.run(); });
+
+  // Connect Alice & Bob over strict TLS 1.3 with verify_peer=true against ephemeral CA
+  TlsClientConfig ccfg;
+  ccfg.ca_bundle_pem_path = pki.ca_cert_pem.string();
+  ccfg.verify_peer = true;
+
+  TlsBinaryClient alice_cli(ccfg);
+  TlsBinaryClient bob_cli(ccfg);
+  std::string err;
+  ASSERT_TRUE(alice_cli.connect("127.0.0.1", port, &err)) << err;
+  ASSERT_TRUE(bob_cli.connect("127.0.0.1", port, &err)) << err;
+
+  const auto alice_dh = X25519KeyPair::generate();
+  const auto bob_dh = X25519KeyPair::generate();
+  const auto alice_login = alice_cli.login("alice", "alice-secret", "", "", "alice-pc", {}, alice_dh.public_key);
+  const auto bob_login = bob_cli.login("bob", "bob-secret", "", "", "bob-pc", {}, bob_dh.public_key);
+  ASSERT_TRUE(alice_login.has_value());
+  ASSERT_TRUE(bob_login.has_value());
+  EXPECT_EQ(alice_login->user_id(), alice_id);
+  EXPECT_EQ(bob_login->user_id(), bob_id);
+
+  // --- 1. Track A E2E: Send -> Sync -> Recall -> Tombstone ---
+  const std::string msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  TrackAEpochState alice_epoch(chat_a_id, 1, SecureByteBuffer::random(32));
+  const std::string body = "Hello over live TLS 1.3 Track A!";
+  const auto env = alice_epoch.seal_message(
+      msg_id, 1,
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(body.data()), body.size()),
+      tak_kp.public_key);
+  ASSERT_TRUE(env.has_value());
+
+  teleneko::proto::track_a::SendMessageRequest send_req;
+  send_req.set_chat_id(chat_a_id);
+  send_req.set_message_id(msg_id);
+  send_req.set_epoch(1);
+  auto* pe = send_req.mutable_envelope();
+  pe->set_ciphertext(env->ciphertext.data(), env->ciphertext.size());
+  pe->set_content_nonce(env->content_nonce.data(), env->content_nonce.size());
+  pe->set_wrapped_dek_group(env->wrapped_dek_group.data(), env->wrapped_dek_group.size());
+  pe->set_group_wrap_nonce(env->group_wrap_nonce.data(), env->group_wrap_nonce.size());
+  pe->set_wrapped_dek_audit(env->wrapped_dek_audit.data(), env->wrapped_dek_audit.size());
+  pe->set_audit_key_version(1);
+  std::string send_wire;
+  ASSERT_TRUE(send_req.SerializeToString(&send_wire));
+  ASSERT_TRUE(alice_cli.send_frame(FrameTrack::TrackA, FrameMsgType::TrackASendMessage,
+                                   std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(send_wire.data()), send_wire.size())));
+  const auto ack_frame = alice_cli.read_frame();
+  ASSERT_TRUE(ack_frame.has_value());
+  EXPECT_EQ(ack_frame->header.msg_type, FrameMsgType::TrackASendMessageAck);
+
+  // Alice recalls message over TLS 1.3
+  teleneko::proto::track_a::RecallMessageRequest rec_req;
+  rec_req.set_chat_id(chat_a_id);
+  rec_req.set_target_message_id(msg_id);
+  rec_req.set_reason_code(1);
+  std::string rec_wire;
+  ASSERT_TRUE(rec_req.SerializeToString(&rec_wire));
+  ASSERT_TRUE(alice_cli.send_frame(FrameTrack::TrackA, FrameMsgType::TrackARecallRequest,
+                                   std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rec_wire.data()), rec_wire.size())));
+  const auto tomb_frame = alice_cli.read_frame();
+  ASSERT_TRUE(tomb_frame.has_value());
+  EXPECT_EQ(tomb_frame->header.msg_type, FrameMsgType::TrackARecallTombstone);
+
+  // Bob syncs over TLS 1.3 and sees ONLY recalled tombstone (empty ciphertext)
+  teleneko::proto::track_a::SyncPageRequest sync_req;
+  sync_req.set_chat_id(chat_a_id);
+  sync_req.set_after_chat_seq(0);
+  sync_req.set_limit(10);
+  std::string sync_wire;
+  ASSERT_TRUE(sync_req.SerializeToString(&sync_wire));
+  ASSERT_TRUE(bob_cli.send_frame(FrameTrack::TrackA, FrameMsgType::TrackASyncRequest,
+                                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sync_wire.data()), sync_wire.size())));
+  const auto sync_frame = bob_cli.read_frame();
+  ASSERT_TRUE(sync_frame.has_value());
+  ASSERT_EQ(sync_frame->header.msg_type, FrameMsgType::TrackASyncResponse);
+  teleneko::proto::track_a::SyncPageResponse sync_resp;
+  ASSERT_TRUE(sync_resp.ParseFromArray(sync_frame->payload.data(), static_cast<int>(sync_frame->payload.size())));
+  ASSERT_EQ(sync_resp.items_size(), 1);
+  EXPECT_TRUE(sync_resp.items(0).is_recalled());
+  EXPECT_TRUE(sync_resp.items(0).envelope().ciphertext().empty());
+
+  // --- 2. Track B Live E2E: Session Offer -> Ratchet Message Push -> Burn -> Shutdown Wipe ---
+  const std::string sid = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
+  const auto shared_root = SecureByteBuffer::random(32);
+  auto bob_ratchet_kp = X25519KeyPair::generate();
+  auto alice_ratchet = TrackBDoubleRatchetSession::create_initiator(
+      sid, alice_id, alice_login->device_id(), bob_id, bob_login->device_id(),
+      SecureByteBuffer(shared_root.span()), bob_ratchet_kp.public_key);
+  auto bob_ratchet = TrackBDoubleRatchetSession::create_responder(
+      sid, bob_id, bob_login->device_id(), alice_id, alice_login->device_id(),
+      SecureByteBuffer(shared_root.span()), std::move(bob_ratchet_kp));
+  ASSERT_TRUE(alice_ratchet.has_value());
+  ASSERT_TRUE(bob_ratchet.has_value());
+
+  teleneko::proto::track_b::SessionBindOffer offer;
+  offer.set_session_id(sid);
+  offer.set_initiator_user_id(alice_id);
+  offer.set_initiator_device_id(alice_login->device_id());
+  offer.set_peer_user_id(bob_id);
+  offer.set_peer_device_id(bob_login->device_id());
+  std::string offer_wire;
+  ASSERT_TRUE(offer.SerializeToString(&offer_wire));
+  ASSERT_TRUE(alice_cli.send_frame(FrameTrack::TrackB, FrameMsgType::TrackBSessionOffer,
+                                   std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(offer_wire.data()), offer_wire.size())));
+  // Alice receives ack, Bob receives live pushed TrackBSessionOffer
+  ASSERT_TRUE(alice_cli.read_frame().has_value());
+  const auto bob_offer = bob_cli.read_frame();
+  ASSERT_TRUE(bob_offer.has_value());
+  EXPECT_EQ(bob_offer->header.msg_type, FrameMsgType::TrackBSessionOffer);
+
+  // Alice encrypts via Double Ratchet and sends over TLS 1.3
+  const std::string secret_text = "Burn-after-read over real TLS 1.3!";
+  const auto pkt = alice_ratchet->encrypt_message(
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(secret_text.data()), secret_text.size()), 30);
+  ASSERT_TRUE(pkt.has_value());
+  teleneko::proto::track_b::RatchetMessageFrame rmsg;
+  rmsg.set_session_id(sid);
+  rmsg.set_ratchet_dh_pub(pkt->dh_pub.data(), pkt->dh_pub.size());
+  rmsg.set_msg_num(pkt->msg_num);
+  rmsg.set_nonce(pkt->nonce.data(), pkt->nonce.size());
+  rmsg.set_ciphertext(pkt->ciphertext.data(), pkt->ciphertext.size());
+  rmsg.set_burn_after_read_sec(pkt->burn_after_read_sec);
+  std::string rmsg_wire;
+  ASSERT_TRUE(rmsg.SerializeToString(&rmsg_wire));
+  ASSERT_TRUE(alice_cli.send_frame(FrameTrack::TrackB, FrameMsgType::TrackBRatchetMessage,
+                                   std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rmsg_wire.data()), rmsg_wire.size())));
+  ASSERT_TRUE(alice_cli.read_frame().has_value());
+
+  // Bob receives live pushed TrackBRatchetMessage, decrypts & burns
+  const auto bob_push = bob_cli.read_frame();
+  ASSERT_TRUE(bob_push.has_value());
+  ASSERT_EQ(bob_push->header.msg_type, FrameMsgType::TrackBRatchetMessage);
+  teleneko::proto::track_b::RatchetMessageFrame rx_proto;
+  ASSERT_TRUE(rx_proto.ParseFromArray(bob_push->payload.data(), static_cast<int>(bob_push->payload.size())));
+  TrackBRatchetPacket rx_pkt;
+  rx_pkt.session_id = rx_proto.session_id();
+  std::copy_n(reinterpret_cast<const uint8_t*>(rx_proto.ratchet_dh_pub().data()), 32, rx_pkt.dh_pub.begin());
+  rx_pkt.msg_num = rx_proto.msg_num();
+  std::copy_n(reinterpret_cast<const uint8_t*>(rx_proto.nonce().data()), 24, rx_pkt.nonce.begin());
+  rx_pkt.ciphertext.assign(rx_proto.ciphertext().begin(), rx_proto.ciphertext().end());
+  rx_pkt.burn_after_read_sec = rx_proto.burn_after_read_sec();
+
+  const auto vid = bob_ratchet->decrypt_into_volatile_buffer(rx_pkt, now);
+  ASSERT_TRUE(vid.has_value());
+  const auto burned_pt = bob_ratchet->read_and_burn(*vid, now + 100);
+  ASSERT_TRUE(burned_pt.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(burned_pt->data()), burned_pt->size()), secret_text);
+
+  // --- 3. Server graceful stop() broadcasts TrackBShutdownWipe over TLS 1.3 ---
+  asio::post(io_ctx, [&gateway]() { gateway.stop(); });
+  const auto wipe_frame = bob_cli.read_frame();
+  ASSERT_TRUE(wipe_frame.has_value());
+  EXPECT_EQ(wipe_frame->header.msg_type, FrameMsgType::TrackBShutdownWipe);
+  EXPECT_NE(wipe_frame->header.flags & static_cast<uint16_t>(FrameFlags::ShutdownWipe), 0U);
+  bob_ratchet->emergency_shutdown_wipe();
+  EXPECT_TRUE(bob_ratchet->is_wiped());
+
+  alice_cli.close();
+  bob_cli.close();
+  io_ctx.stop();
+  server_thread.join();
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
+}
+
+}  // namespace
