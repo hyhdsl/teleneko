@@ -1,0 +1,36 @@
+if(NOT UNIX OR APPLE)
+  message(FATAL_ERROR "server-cli is supported on x86-64 Linux only.")
+endif()
+
+find_package(CLI11 REQUIRED)
+
+add_library(teleneko_server_cli_lib STATIC
+  src/cli_commands.cpp
+  src/interactive_shell_repl.cpp
+)
+
+target_include_directories(teleneko_server_cli_lib PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_compile_definitions(teleneko_server_cli_lib PRIVATE
+  TELENEKO_MIGRATIONS_DIR="${CMAKE_SOURCE_DIR}/migrations"
+)
+
+target_link_libraries(teleneko_server_cli_lib
+  PUBLIC
+    teleneko_server_core
+    CLI11::CLI11
+  PRIVATE
+    teleneko_project_options
+)
+
+add_executable(teleneko
+  src/main.cpp
+)
+
+target_link_libraries(teleneko
+  PRIVATE
+    teleneko_server_cli_lib
+    teleneko_project_options
+)
