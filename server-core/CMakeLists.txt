@@ -5,6 +5,7 @@ endif()
 find_package(SQLite3 REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_package(spdlog REQUIRED)
+find_package(CLI11 REQUIRED)
 pkg_check_modules(MARIADB REQUIRED IMPORTED_TARGET libmariadb)
 
 add_library(teleneko_server_core STATIC
@@ -20,6 +21,7 @@ add_library(teleneko_server_core STATIC
   src/network/tls_frame_gateway.cpp
   src/api/review_http_api.cpp
   src/api/mcp_server_adapter.cpp
+  src/api/control_plane_http_server.cpp
   src/audit/offline_audit_decryptor.cpp
 )
 
@@ -43,5 +45,16 @@ target_link_libraries(teleneko_server_core
     spdlog::spdlog
     pthread
   PRIVATE
+    teleneko_project_options
+)
+
+add_executable(teleneko-server
+  src/server_daemon_main.cpp
+)
+
+target_link_libraries(teleneko-server
+  PRIVATE
+    teleneko_server_core
+    CLI11::CLI11
     teleneko_project_options
 )
