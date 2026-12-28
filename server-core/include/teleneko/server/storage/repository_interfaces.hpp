@@ -216,6 +216,9 @@ class ITrackAStore {
   virtual StorageResult<UserRecord> find_user_by_id(std::string_view user_id) = 0;
   virtual StorageResult<UserRecord> find_user_by_username(std::string_view username) = 0;
   virtual StorageStatus update_user_totp_step(std::string_view user_id, int64_t last_step) = 0;
+  virtual StorageStatus update_user_recovery_codes_json(
+      std::string_view user_id,
+      std::string_view recovery_codes_hash_json) = 0;
   virtual StorageStatus register_device(const DeviceRecord& device) = 0;
   virtual StorageStatus revoke_device(std::string_view device_id, int64_t revoked_at_ms) = 0;
   virtual StorageResult<std::vector<DeviceRecord>> list_active_devices(std::string_view user_id) = 0;
@@ -228,6 +231,8 @@ class ITrackAStore {
   virtual StorageStatus upsert_chat_member(const ChatMemberRecord& member) = 0;
   virtual StorageResult<ChatMemberRecord> find_chat_member(std::string_view chat_id,
                                                            std::string_view principal_id) = 0;
+  virtual StorageResult<std::vector<ChatMemberRecord>> list_active_chat_members(
+      std::string_view chat_id) = 0;
   virtual StorageResult<uint64_t> increment_chat_epoch(std::string_view chat_id) = 0;
   virtual StorageStatus set_chat_announcement(std::string_view chat_id,
                                               std::string_view announcement_id,

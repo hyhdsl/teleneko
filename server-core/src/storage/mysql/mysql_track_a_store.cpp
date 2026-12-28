@@ -254,6 +254,15 @@ StorageStatus MysqlTrackAStore::update_user_totp_step(std::string_view user_id, 
                        " WHERE user_id=" + quote_str_unlocked(user_id));
 }
 
+StorageStatus MysqlTrackAStore::update_user_recovery_codes_json(
+    std::string_view user_id,
+    std::string_view recovery_codes_hash_json) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return exec_unlocked("UPDATE users SET recovery_codes_hash_json=" +
+                       quote_str_unlocked(recovery_codes_hash_json) +
+                       " WHERE user_id=" + quote_str_unlocked(user_id));
+}
+
 StorageStatus MysqlTrackAStore::register_device(const DeviceRecord& d) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::string sql =
@@ -414,6 +423,40 @@ StorageResult<ChatMemberRecord> MysqlTrackAStore::find_chat_member(std::string_v
   m.wrapped_epoch_key_for_devices = field_blob(row, lens, 6);
   m.updated_at_ms = field_i64(row, 7);
   return StorageResult<ChatMemberRecord>::success(std::move(m));
+}
+
+StorageResult<std::vector<ChatMemberRecord>> MysqlTrackAStore::list_active_chat_members(
+    std::string_view chat_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (conn_ == nullptr) {
+    return StorageResult<std::vector<ChatMemberRecord>>::failure(
+        ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "SELECT chat_id, principal_id, role, permission_mask, joined_epoch, join_state, "
+      "wrapped_epoch_key_for_devices, updated_at_ms FROM chat_members WHERE chat_id=" +
+      quote_str_unlocked(chat_id) + " AND join_state='active'";
+  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    return StorageResult<std::vector<ChatMemberRecord>>::failure(
+        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  std::vector<ChatMemberRecord> members;
+  MYSQL_ROW row = nullptr;
+  while (g.res && (row = mysql_fetch_row(g.res)) != nullptr) {
+    auto* lens = mysql_fetch_lengths(g.res);
+    ChatMemberRecord m;
+    m.chat_id = field_str(row, lens, 0);
+    m.principal_id = field_str(row, lens, 1);
+    m.role = parse_role(field_str(row, lens, 2));
+    m.permission_mask = field_u64(row, 3);
+    m.joined_epoch = field_u64(row, 4);
+    m.join_state = field_str(row, lens, 5);
+    m.wrapped_epoch_key_for_devices = field_blob(row, lens, 6);
+    m.updated_at_ms = field_i64(row, 7);
+    members.push_back(std::move(m));
+  }
+  return StorageResult<std::vector<ChatMemberRecord>>::success(std::move(members));
 }
 
 StorageResult<uint64_t> MysqlTrackAStore::increment_chat_epoch(std::string_view chat_id) {

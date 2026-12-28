@@ -7,6 +7,7 @@ add_library(teleneko_shared STATIC
   src/crypto/aead_cipher.cpp
   src/crypto/ed25519_signature.cpp
   src/crypto/x25519_key_exchange.cpp
+  src/crypto/epoch_key_distributor.cpp
   src/crypto/dual_key_envelope.cpp
   src/crypto/merkle_hash_tree.cpp
   src/crypto/totp_authenticator.cpp

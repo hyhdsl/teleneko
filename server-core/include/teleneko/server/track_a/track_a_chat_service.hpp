@@ -47,6 +47,13 @@ class TrackAChatService {
       std::string_view target_principal_id,
       int64_t now_ms);
 
+  // Verifies an Ed25519 signature against an active (non-revoked) registered device's signing key.
+  storage::StorageStatus verify_device_signature(
+      std::string_view user_id,
+      std::string_view device_id,
+      std::span<const uint8_t> message,
+      std::span<const uint8_t> signature);
+
   storage::StorageResult<storage::MerkleCheckpointRecord> create_signed_checkpoint(
       std::string_view chat_id,
       uint64_t range_start_seq,

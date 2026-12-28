@@ -69,6 +69,15 @@ TEST(ServerCliTest, InitBackupPruneAuditDecryptAndReplWorkflow) {
     const auto pol = store.get_policy();
     ASSERT_TRUE(pol.ok());
 
+    const auto admin_sign_kp = Ed25519KeyPair::generate();
+    UserRecord admin_user;
+    admin_user.user_id = admin_id;
+    admin_user.username = "cli_admin";
+    admin_user.password_hash = "unused";
+    admin_user.identity_ed25519_pub = admin_sign_kp.public_key;
+    admin_user.created_at_ms = t0;
+    ASSERT_TRUE(store.create_user(admin_user).ok());
+
     ASSERT_TRUE(store.create_chat(ChatRecord{chat_id, "group", "Ops", 1, std::nullopt, std::nullopt, {}, {}, t0}).ok());
     ASSERT_TRUE(store.upsert_chat_member(ChatMemberRecord{
                     chat_id, admin_id, ChatRole::Admin, default_permission_mask(ChatRole::Admin),
@@ -99,6 +108,13 @@ TEST(ServerCliTest, InitBackupPruneAuditDecryptAndReplWorkflow) {
     m1.group_wrap_nonce.assign(env->group_wrap_nonce.begin(), env->group_wrap_nonce.end());
     m1.wrapped_dek_audit = env->wrapped_dek_audit;
     m1.audit_key_version = 1;
+    {
+      const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
+          m1.chat_id, m1.message_id, m1.sender_id, m1.sender_device_id, m1.epoch, m1.created_at_ms,
+          m1.ciphertext, m1.content_nonce, m1.wrapped_dek_group, m1.group_wrap_nonce,
+          m1.wrapped_dek_audit, m1.audit_key_version, m1.media_sha256_refs);
+      m1.sig_sender = *teleneko::shared::crypto::ed25519_sign(pre, admin_sign_kp.secret_key);
+    }
     ASSERT_TRUE(svc.send_message(m1, t0).ok());
     ASSERT_TRUE(svc.recall_message(chat_id, recalled_msg_id, admin_id, 2, t0 + 1000).ok());
 
@@ -107,6 +123,13 @@ TEST(ServerCliTest, InitBackupPruneAuditDecryptAndReplWorkflow) {
     TrackAMessageRecord m2 = m1;
     m2.message_id = old_msg_id;
     m2.media_sha256_refs = {blob.value->sha256_hex};
+    {
+      const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
+          m2.chat_id, m2.message_id, m2.sender_id, m2.sender_device_id, m2.epoch, m2.created_at_ms,
+          m2.ciphertext, m2.content_nonce, m2.wrapped_dek_group, m2.group_wrap_nonce,
+          m2.wrapped_dek_audit, m2.audit_key_version, m2.media_sha256_refs);
+      m2.sig_sender = *teleneko::shared::crypto::ed25519_sign(pre, admin_sign_kp.secret_key);
+    }
     ASSERT_TRUE(svc.send_message(m2, t0).ok());
   }
 

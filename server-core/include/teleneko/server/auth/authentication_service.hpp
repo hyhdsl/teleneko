@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "teleneko/server/storage/repository_interfaces.hpp"
 
@@ -40,6 +41,11 @@ class AuthenticationService {
   storage::StorageStatus revoke_user_device(std::string_view user_id,
                                             std::string_view target_device_id,
                                             int64_t now_ms);
+
+  // Generates single-use TOTP recovery codes, persists Argon2id hashes, and returns plaintext once.
+  storage::StorageResult<std::vector<std::string>> provision_totp_recovery_codes(
+      std::string_view user_id,
+      size_t count = 8);
 
  private:
   storage::ITrackAStore& store_;

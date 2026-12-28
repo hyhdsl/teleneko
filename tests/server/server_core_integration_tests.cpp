@@ -97,10 +97,12 @@ TEST(TrackARecallAndAuditTest, RecallIsolatesCiphertextBlocksMediaAndAllowsOffli
   const std::string chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
   const std::string msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
 
+  const auto admin_sign_kp = Ed25519KeyPair::generate();
   UserRecord u;
   u.user_id = admin_id;
   u.username = "alice_admin";
   u.password_hash = *TotpAuthenticator::hash_secret_argon2id("pw123");
+  u.identity_ed25519_pub = admin_sign_kp.public_key;
   u.created_at_ms = now;
   ASSERT_TRUE(env.store.create_user(u).ok());
 
@@ -152,6 +154,14 @@ TEST(TrackARecallAndAuditTest, RecallIsolatesCiphertextBlocksMediaAndAllowsOffli
   msg.wrapped_dek_audit = env_res->wrapped_dek_audit;
   msg.audit_key_version = env_res->audit_key_version;
   msg.media_sha256_refs = {blob_res.value->sha256_hex};
+  {
+    const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
+        msg.chat_id, msg.message_id, msg.sender_id, msg.sender_device_id, msg.epoch,
+        msg.created_at_ms, msg.ciphertext, msg.content_nonce, msg.wrapped_dek_group,
+        msg.group_wrap_nonce, msg.wrapped_dek_audit, msg.audit_key_version,
+        msg.media_sha256_refs);
+    msg.sig_sender = *teleneko::shared::crypto::ed25519_sign(pre, admin_sign_kp.secret_key);
+  }
 
   ASSERT_TRUE(env.track_a.send_message(msg, now).ok());
 
@@ -209,6 +219,15 @@ TEST(TrackARetentionAndEpochTest, Enforces410GoneAndPrunesExpiredMediaSafely) {
   const std::string member2_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
   const std::string chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
   const std::string old_msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const auto user_sign_kp = Ed25519KeyPair::generate();
+
+  UserRecord owner_u;
+  owner_u.user_id = user_id;
+  owner_u.username = "owner_ret";
+  owner_u.password_hash = "unused";
+  owner_u.identity_ed25519_pub = user_sign_kp.public_key;
+  owner_u.created_at_ms = t0;
+  ASSERT_TRUE(env.store.create_user(owner_u).ok());
 
   ChatRecord c{chat_id, "group", "General", 1, 10, std::nullopt, {}, {}, t0};  // 10-day override
   ASSERT_TRUE(env.store.create_chat(c).ok());
@@ -228,6 +247,14 @@ TEST(TrackARetentionAndEpochTest, Enforces410GoneAndPrunesExpiredMediaSafely) {
   old_msg.created_at_ms = t0;
   old_msg.ciphertext = {1, 2, 3};
   old_msg.media_sha256_refs = {blob.value->sha256_hex};
+  {
+    const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
+        old_msg.chat_id, old_msg.message_id, old_msg.sender_id, old_msg.sender_device_id,
+        old_msg.epoch, old_msg.created_at_ms, old_msg.ciphertext, old_msg.content_nonce,
+        old_msg.wrapped_dek_group, old_msg.group_wrap_nonce, old_msg.wrapped_dek_audit,
+        old_msg.audit_key_version, old_msg.media_sha256_refs);
+    old_msg.sig_sender = *teleneko::shared::crypto::ed25519_sign(pre, user_sign_kp.secret_key);
+  }
   const auto seq = env.track_a.send_message(old_msg, t0);
   ASSERT_TRUE(seq.ok());
 
@@ -435,6 +462,15 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
   const std::string admin_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
   const std::string chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
   const std::string msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const auto admin_sign_kp = Ed25519KeyPair::generate();
+
+  UserRecord mysql_admin;
+  mysql_admin.user_id = admin_id;
+  mysql_admin.username = "mysql_admin_" + admin_id.substr(2, 8);
+  mysql_admin.password_hash = "unused";
+  mysql_admin.identity_ed25519_pub = admin_sign_kp.public_key;
+  mysql_admin.created_at_ms = now;
+  ASSERT_TRUE(store.create_user(mysql_admin).ok());
 
   ASSERT_TRUE(store.create_chat(ChatRecord{chat_id, "group", "MySQL-Test", 1, std::nullopt, std::nullopt, {}, {}, now}).ok());
   ASSERT_TRUE(store.upsert_chat_member(ChatMemberRecord{
@@ -464,6 +500,14 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
   msg.group_wrap_nonce.assign(env->group_wrap_nonce.begin(), env->group_wrap_nonce.end());
   msg.wrapped_dek_audit = env->wrapped_dek_audit;
   msg.audit_key_version = 1;
+  {
+    const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
+        msg.chat_id, msg.message_id, msg.sender_id, msg.sender_device_id, msg.epoch,
+        msg.created_at_ms, msg.ciphertext, msg.content_nonce, msg.wrapped_dek_group,
+        msg.group_wrap_nonce, msg.wrapped_dek_audit, msg.audit_key_version,
+        msg.media_sha256_refs);
+    msg.sig_sender = *teleneko::shared::crypto::ed25519_sign(pre, admin_sign_kp.secret_key);
+  }
   ASSERT_TRUE(svc.send_message(msg, now).ok());
 
   ASSERT_TRUE(svc.recall_message(chat_id, msg_id, admin_id, 1, now + 500).ok());
