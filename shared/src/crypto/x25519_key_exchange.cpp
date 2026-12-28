@@ -1,0 +1,130 @@
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
+
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/kdf.h>
+#include <sodium.h>
+
+#include <memory>
+#include <stdexcept>
+
+namespace teleneko::shared::crypto {
+
+namespace {
+
+constexpr char kHexDigits[] = "0123456789abcdef";
+
+void ensure_sodium() {
+  static const bool kReady = []() {
+    if (sodium_init() < 0) {
+      throw std::runtime_error("libsodium initialization failed");
+    }
+    return true;
+  }();
+  (void)kReady;
+}
+
+struct EvpKdfDeleter {
+  void operator()(EVP_KDF* p) const noexcept { EVP_KDF_free(p); }
+};
+struct EvpKdfCtxDeleter {
+  void operator()(EVP_KDF_CTX* p) const noexcept { EVP_KDF_CTX_free(p); }
+};
+
+}  // namespace
+
+X25519KeyPair X25519KeyPair::generate() {
+  ensure_sodium();
+  X25519KeyPair kp;
+  kp.secret_key = SecureByteBuffer(kKeyBytes);
+  crypto_box_keypair(kp.public_key.data(), kp.secret_key.data());
+  return kp;
+}
+
+std::optional<SecureByteBuffer> x25519_shared_secret(
+    const SecureByteBuffer& own_secret_key,
+    std::span<const uint8_t> peer_public_key) {
+  ensure_sodium();
+  if (own_secret_key.size() != X25519KeyPair::kKeyBytes ||
+      peer_public_key.size() != X25519KeyPair::kKeyBytes) {
+    return std::nullopt;
+  }
+
+  SecureByteBuffer shared(X25519KeyPair::kKeyBytes);
+  // crypto_scalarmult returns -1 if the resulting shared secret is all-zero (low-order point).
+  if (crypto_scalarmult(shared.data(), own_secret_key.data(), peer_public_key.data()) != 0) {
+    shared.wipe();
+    return std::nullopt;
+  }
+  return shared;
+}
+
+std::optional<SecureByteBuffer> hkdf_sha256(
+    std::span<const uint8_t> ikm,
+    std::span<const uint8_t> salt,
+    std::span<const uint8_t> info,
+    size_t output_len) {
+  if (output_len == 0 || output_len > 255 * 32) {
+    return std::nullopt;
+  }
+
+  std::unique_ptr<EVP_KDF, EvpKdfDeleter> kdf(EVP_KDF_fetch(nullptr, "HKDF", nullptr));
+  if (!kdf) {
+    return std::nullopt;
+  }
+  std::unique_ptr<EVP_KDF_CTX, EvpKdfCtxDeleter> ctx(EVP_KDF_CTX_new(kdf.get()));
+  if (!ctx) {
+    return std::nullopt;
+  }
+
+  char digest_name[] = "SHA256";
+  OSSL_PARAM params[5];
+  size_t idx = 0;
+  params[idx++] = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, digest_name, 0);
+  params[idx++] = OSSL_PARAM_construct_octet_string(
+      OSSL_KDF_PARAM_KEY, const_cast<uint8_t*>(ikm.data()), ikm.size());
+  if (!salt.empty()) {
+    params[idx++] = OSSL_PARAM_construct_octet_string(
+        OSSL_KDF_PARAM_SALT, const_cast<uint8_t*>(salt.data()), salt.size());
+  }
+  if (!info.empty()) {
+    params[idx++] = OSSL_PARAM_construct_octet_string(
+        OSSL_KDF_PARAM_INFO, const_cast<uint8_t*>(info.data()), info.size());
+  }
+  params[idx] = OSSL_PARAM_construct_end();
+
+  SecureByteBuffer out(output_len);
+  if (EVP_KDF_derive(ctx.get(), out.data(), out.size(), params) != 1) {
+    out.wipe();
+    return std::nullopt;
+  }
+  return out;
+}
+
+std::array<uint8_t, 32> sha256_digest(std::span<const uint8_t> data) {
+  std::array<uint8_t, 32> out{};
+  unsigned int out_len = 0;
+  if (EVP_Digest(data.empty() ? nullptr : data.data(),
+                 data.size(),
+                 out.data(),
+                 &out_len,
+                 EVP_sha256(),
+                 nullptr) != 1 ||
+      out_len != 32) {
+    throw std::runtime_error("OpenSSL EVP_Digest(SHA-256) failed");
+  }
+  return out;
+}
+
+std::string sha256_hex(std::span<const uint8_t> data) {
+  const auto digest = sha256_digest(data);
+  std::string hex;
+  hex.reserve(64);
+  for (uint8_t b : digest) {
+    hex.push_back(kHexDigits[(b >> 4U) & 0x0FU]);
+    hex.push_back(kHexDigits[b & 0x0FU]);
+  }
+  return hex;
+}
+
+}  // namespace teleneko::shared::crypto

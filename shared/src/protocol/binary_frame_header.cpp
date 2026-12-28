@@ -1,0 +1,84 @@
+#include "teleneko/shared/protocol/binary_frame_header.hpp"
+
+namespace teleneko::shared::protocol {
+
+std::array<uint8_t, BinaryFrameHeader::kEncodedSize> BinaryFrameHeader::encode() const noexcept {
+  std::array<uint8_t, kEncodedSize> out{};
+  out[0] = kMagic[0];
+  out[1] = kMagic[1];
+  out[2] = kMagic[2];
+  out[3] = kMagic[3];
+  out[4] = version;
+  out[5] = static_cast<uint8_t>(track);
+
+  const uint16_t raw_type = static_cast<uint16_t>(msg_type);
+  out[6] = static_cast<uint8_t>((raw_type >> 8U) & 0xFFU);
+  out[7] = static_cast<uint8_t>(raw_type & 0xFFU);
+
+  out[8] = static_cast<uint8_t>((flags >> 8U) & 0xFFU);
+  out[9] = static_cast<uint8_t>(flags & 0xFFU);
+
+  out[10] = static_cast<uint8_t>((reserved >> 8U) & 0xFFU);
+  out[11] = static_cast<uint8_t>(reserved & 0xFFU);
+
+  out[12] = static_cast<uint8_t>((payload_len >> 24U) & 0xFFU);
+  out[13] = static_cast<uint8_t>((payload_len >> 16U) & 0xFFU);
+  out[14] = static_cast<uint8_t>((payload_len >> 8U) & 0xFFU);
+  out[15] = static_cast<uint8_t>(payload_len & 0xFFU);
+  return out;
+}
+
+ProtocolErrorCode BinaryFrameHeader::decode(std::span<const uint8_t, kEncodedSize> bytes,
+                                            BinaryFrameHeader& out_header) noexcept {
+  if (bytes[0] != kMagic[0] || bytes[1] != kMagic[1] || bytes[2] != kMagic[2] ||
+      bytes[3] != kMagic[3]) {
+    return ProtocolErrorCode::BadFrameHeader;
+  }
+
+  const uint8_t version = bytes[4];
+  if (version != kCurrentVersion) {
+    return ProtocolErrorCode::UnsupportedVersion;
+  }
+
+  const uint8_t raw_track = bytes[5];
+  if (raw_track > static_cast<uint8_t>(FrameTrack::TrackB)) {
+    return ProtocolErrorCode::TrackViolation;
+  }
+  const auto track = static_cast<FrameTrack>(raw_track);
+
+  const uint16_t raw_type =
+      static_cast<uint16_t>((static_cast<uint16_t>(bytes[6]) << 8U) | bytes[7]);
+  const auto msg_type = static_cast<FrameMsgType>(raw_type);
+
+  // Strict cross-track guard: reject immediately if msg_type does not belong to declared track.
+  if (!is_msg_type_valid_for_track(track, msg_type)) {
+    return ProtocolErrorCode::TrackViolation;
+  }
+
+  const uint16_t flags =
+      static_cast<uint16_t>((static_cast<uint16_t>(bytes[8]) << 8U) | bytes[9]);
+  const uint16_t reserved =
+      static_cast<uint16_t>((static_cast<uint16_t>(bytes[10]) << 8U) | bytes[11]);
+  if (reserved != 0) {
+    return ProtocolErrorCode::BadFrameHeader;
+  }
+
+  const uint32_t payload_len = (static_cast<uint32_t>(bytes[12]) << 24U) |
+                               (static_cast<uint32_t>(bytes[13]) << 16U) |
+                               (static_cast<uint32_t>(bytes[14]) << 8U) |
+                               static_cast<uint32_t>(bytes[15]);
+
+  if (payload_len > max_payload_bytes_for_track(track, msg_type)) {
+    return ProtocolErrorCode::PayloadTooLarge;
+  }
+
+  out_header.version = version;
+  out_header.track = track;
+  out_header.msg_type = msg_type;
+  out_header.flags = flags;
+  out_header.reserved = reserved;
+  out_header.payload_len = payload_len;
+  return ProtocolErrorCode::Ok;
+}
+
+}  // namespace teleneko::shared::protocol

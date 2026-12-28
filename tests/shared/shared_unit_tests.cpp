@@ -1,0 +1,229 @@
+#include <gtest/gtest.h>
+
+#include <array>
+#include <string>
+#include <vector>
+
+#include "teleneko/shared/crypto/aead_cipher.hpp"
+#include "teleneko/shared/crypto/dual_key_envelope.hpp"
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/merkle_hash_tree.hpp"
+#include "teleneko/shared/crypto/secure_byte_buffer.hpp"
+#include "teleneko/shared/crypto/totp_authenticator.hpp"
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
+#include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "teleneko/shared/identity/rbac_permission_mask.hpp"
+#include "teleneko/shared/media/media_sha256_path.hpp"
+#include "teleneko/shared/protocol/binary_frame_header.hpp"
+#include "teleneko/shared/protocol/canonical_serializer.hpp"
+#include "track_a_frames.pb.h"
+
+namespace {
+
+using namespace teleneko::shared::identity;
+using namespace teleneko::shared::protocol;
+using namespace teleneko::shared::crypto;
+using namespace teleneko::shared::media;
+
+TEST(PrefixedUuidV7Test, GeneratesValidPrefixedIdsAndRoundTrips) {
+  const auto user = PrefixedUuidV7::generate(EntityPrefix::User);
+  const auto guest = PrefixedUuidV7::generate(EntityPrefix::Guest);
+  const auto chat_a = PrefixedUuidV7::generate(EntityPrefix::ChatA);
+  const auto secret_b = PrefixedUuidV7::generate(EntityPrefix::SecretB);
+
+  EXPECT_TRUE(PrefixedUuidV7::is_valid(user.str()));
+  EXPECT_TRUE(user.is_registered_user());
+  EXPECT_TRUE(guest.is_guest());
+  EXPECT_TRUE(chat_a.is_track_a_chat());
+  EXPECT_TRUE(secret_b.is_track_b_session());
+
+  const auto parsed = PrefixedUuidV7::parse_expecting(chat_a.str(), EntityPrefix::ChatA);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(*parsed, chat_a);
+  EXPECT_FALSE(PrefixedUuidV7::parse_expecting(chat_a.str(), EntityPrefix::SecretB).has_value());
+}
+
+TEST(PrefixedUuidV7Test, RejectsMalformedAndWrongVersionIds) {
+  EXPECT_FALSE(PrefixedUuidV7::is_valid("x_018f0000-0000-7000-8000-000000000000"));
+  EXPECT_FALSE(PrefixedUuidV7::is_valid("u_018f0000-0000-4000-8000-000000000000"));  // v4 not v7
+  EXPECT_FALSE(PrefixedUuidV7::is_valid("u_018F0000-0000-7000-8000-000000000000"));  // uppercase
+  EXPECT_FALSE(PrefixedUuidV7::is_valid("u_018f0000-0000-7000-0000-000000000000"));  // bad variant
+}
+
+TEST(RbacTest, GuestsCannotObtainAdminRolesOrPermissions) {
+  EXPECT_TRUE(is_role_allowed_for_principal(EntityPrefix::Guest, ChatRole::Guest));
+  EXPECT_FALSE(is_role_allowed_for_principal(EntityPrefix::Guest, ChatRole::Moderator));
+  EXPECT_FALSE(is_role_allowed_for_principal(EntityPrefix::Guest, ChatRole::Admin));
+  EXPECT_FALSE(is_role_allowed_for_principal(EntityPrefix::Guest, ChatRole::Owner));
+
+  const uint64_t sanitized = sanitize_permissions_for_principal(
+      EntityPrefix::Guest, default_permission_mask(ChatRole::Owner));
+  EXPECT_FALSE(has_permission(sanitized, PermissionBit::RecallAnyMessage));
+  EXPECT_FALSE(has_permission(sanitized, PermissionBit::ManageRoles));
+  EXPECT_TRUE(has_permission(sanitized, PermissionBit::SendMessage));
+}
+
+TEST(BinaryFrameHeaderTest, EncodeDecodeAndCrossTrackIsolation) {
+  BinaryFrameHeader hdr;
+  hdr.track = FrameTrack::TrackA;
+  hdr.msg_type = FrameMsgType::TrackASendMessage;
+  hdr.flags = static_cast<uint16_t>(FrameFlags::RequiresAck);
+  hdr.payload_len = 1024;
+
+  const auto encoded = hdr.encode();
+  BinaryFrameHeader decoded;
+  EXPECT_EQ(BinaryFrameHeader::decode(encoded, decoded), ProtocolErrorCode::Ok);
+  EXPECT_EQ(decoded.track, FrameTrack::TrackA);
+  EXPECT_EQ(decoded.msg_type, FrameMsgType::TrackASendMessage);
+  EXPECT_EQ(decoded.payload_len, 1024U);
+
+  // Cross-track tampering: Track A header with Track B msg_type must fail with TrackViolation.
+  auto tampered = encoded;
+  tampered[5] = static_cast<uint8_t>(FrameTrack::TrackB);
+  EXPECT_EQ(BinaryFrameHeader::decode(tampered, decoded), ProtocolErrorCode::TrackViolation);
+
+  // Oversized Track B frame (> 1 MiB) must fail with PayloadTooLarge.
+  BinaryFrameHeader big_b;
+  big_b.track = FrameTrack::TrackB;
+  big_b.msg_type = FrameMsgType::TrackBRatchetMessage;
+  big_b.payload_len = 2U * 1024U * 1024U;
+  EXPECT_EQ(BinaryFrameHeader::decode(big_b.encode(), decoded),
+            ProtocolErrorCode::PayloadTooLarge);
+}
+
+TEST(CanonicalSerializerTest, DeterministicSortedListsAndDomainSeparation) {
+  CanonicalSerializer a("teleneko.v1.track_a.msg");
+  a.write_string("c_test");
+  a.write_u64(42);
+  a.write_sorted_string_list({"bbb", "aaa", "ccc"});
+
+  CanonicalSerializer b("teleneko.v1.track_a.msg");
+  b.write_string("c_test");
+  b.write_u64(42);
+  b.write_sorted_string_list({"ccc", "bbb", "aaa"});
+
+  EXPECT_EQ(a.bytes(), b.bytes());
+
+  CanonicalSerializer diff_domain("teleneko.v1.track_a.recall");
+  diff_domain.write_string("c_test");
+  diff_domain.write_u64(42);
+  diff_domain.write_sorted_string_list({"aaa", "bbb", "ccc"});
+  EXPECT_NE(a.bytes(), diff_domain.bytes());
+}
+
+TEST(DualKeyEnvelopeTest, MemberAndOfflineAuditorBothDecryptAndTamperingFails) {
+  const auto group_wrap_key = SecureByteBuffer::random(32);
+  const auto tak_kp = X25519KeyPair::generate();
+
+  DualKeyEnvelopeContext ctx;
+  ctx.chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  ctx.message_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  ctx.epoch = 7;
+  ctx.audit_key_version = 2;
+
+  const std::string secret_msg = "Hello **teleneko** dual-key envelope!";
+  const std::span<const uint8_t> pt(reinterpret_cast<const uint8_t*>(secret_msg.data()),
+                                    secret_msg.size());
+
+  auto env = seal_dual_key_envelope(ctx, pt, group_wrap_key.span(), tak_kp.public_key);
+  ASSERT_TRUE(env.has_value());
+
+  // 1. Authorized Track A member decrypts via group epoch key.
+  auto member_pt = open_dual_key_envelope_as_member(ctx, *env, group_wrap_key.span());
+  ASSERT_TRUE(member_pt.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(member_pt->data()), member_pt->size()),
+            secret_msg);
+
+  // 2. Offline auditor decrypts via TAK_priv.
+  auto audit_pt = open_dual_key_envelope_for_audit(ctx, *env, tak_kp.secret_key);
+  ASSERT_TRUE(audit_pt.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(audit_pt->data()), audit_pt->size()),
+            secret_msg);
+
+  // 3. Wrong epoch in AAD must fail decryption.
+  DualKeyEnvelopeContext bad_ctx = ctx;
+  bad_ctx.epoch = 8;
+  EXPECT_FALSE(open_dual_key_envelope_as_member(bad_ctx, *env, group_wrap_key.span()).has_value());
+  EXPECT_FALSE(open_dual_key_envelope_for_audit(bad_ctx, *env, tak_kp.secret_key).has_value());
+}
+
+TEST(Ed25519AndMerkleTest, SignVerifyAndInclusionProof) {
+  const auto kp = Ed25519KeyPair::generate();
+  const std::string chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+
+  std::vector<std::array<uint8_t, 32>> leaves;
+  for (uint64_t seq = 1; seq <= 5; ++seq) {
+    CanonicalSerializer ser("teleneko.v1.track_a.msg");
+    ser.write_string(chat_id);
+    ser.write_u64(seq);
+    const auto digest = sha256_digest(ser.span());
+    const auto sig = ed25519_sign(ser.span(), kp.secret_key);
+    ASSERT_TRUE(sig.has_value());
+    EXPECT_TRUE(ed25519_verify(ser.span(), *sig, kp.public_key));
+
+    leaves.push_back(MerkleHashTree::compute_leaf_hash(
+        chat_id, seq, MerkleLeafKind::TrackAMessage, "m_test", digest, *sig));
+  }
+
+  const auto root = MerkleHashTree::compute_root(leaves);
+  for (size_t i = 0; i < leaves.size(); ++i) {
+    const auto proof = MerkleHashTree::generate_inclusion_proof(leaves, i);
+    ASSERT_TRUE(proof.has_value());
+    EXPECT_TRUE(MerkleHashTree::verify_inclusion_proof(leaves[i], *proof, root));
+  }
+
+  // Tampering a leaf breaks verification.
+  auto bad_leaf = leaves[2];
+  bad_leaf[0] ^= 0xFFU;
+  const auto proof = MerkleHashTree::generate_inclusion_proof(leaves, 2);
+  ASSERT_TRUE(proof.has_value());
+  EXPECT_FALSE(MerkleHashTree::verify_inclusion_proof(bad_leaf, *proof, root));
+}
+
+TEST(TotpAndArgon2Test, VerifySkewAndReplayProtection) {
+  // RFC 6238 test secret ("12345678901234567890")
+  const std::string raw_secret = "12345678901234567890";
+  const std::span<const uint8_t> sec(reinterpret_cast<const uint8_t*>(raw_secret.data()),
+                                     raw_secret.size());
+
+  const auto code_59 = TotpAuthenticator::generate_code(sec, 59);
+  ASSERT_TRUE(code_59.has_value());
+  EXPECT_EQ(*code_59, "287082");  // RFC 6238 SHA-1 6-digit vector at t=59
+
+  const auto accepted_step = TotpAuthenticator::verify_code(sec, *code_59, 60, 0, 1);
+  ASSERT_TRUE(accepted_step.has_value());
+  EXPECT_EQ(*accepted_step, 1);
+
+  // Replay of same step must be rejected.
+  EXPECT_FALSE(TotpAuthenticator::verify_code(sec, *code_59, 60, *accepted_step, 1).has_value());
+
+  const auto hash = TotpAuthenticator::hash_secret_argon2id("correct-horse-battery-staple");
+  ASSERT_TRUE(hash.has_value());
+  EXPECT_TRUE(TotpAuthenticator::verify_secret_argon2id(*hash, "correct-horse-battery-staple"));
+  EXPECT_FALSE(TotpAuthenticator::verify_secret_argon2id(*hash, "wrong-password"));
+}
+
+TEST(MediaCasPathTest, DerivesShardedPathWithoutChatIdLeakage) {
+  const std::string sha =
+      "a39f1234567890abcdef1234567890abcdef1234567890abcdef1234567890ab";
+  const auto rel = derive_cas_relative_path(sha);
+  ASSERT_TRUE(rel.has_value());
+  EXPECT_EQ(*rel, "blobs/a3/9f/" + sha);
+  EXPECT_FALSE(derive_cas_relative_path("../etc/passwd").has_value());
+}
+
+TEST(ProtoSmokeTest, TrackASendMessageRoundTrip) {
+  teleneko::proto::track_a::SendMessageRequest req;
+  req.set_chat_id(PrefixedUuidV7::generate(EntityPrefix::ChatA).str());
+  req.set_message_id(PrefixedUuidV7::generate(EntityPrefix::Message).str());
+  req.set_epoch(3);
+  std::string wire;
+  ASSERT_TRUE(req.SerializeToString(&wire));
+
+  teleneko::proto::track_a::SendMessageRequest parsed;
+  ASSERT_TRUE(parsed.ParseFromString(wire));
+  EXPECT_EQ(parsed.chat_id(), req.chat_id());
+  EXPECT_EQ(parsed.epoch(), 3U);
+}
+
+}  // namespace

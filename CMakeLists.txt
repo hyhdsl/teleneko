@@ -53,7 +53,10 @@ protobuf_generate(
   IMPORT_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/proto"
   PROTOC_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_proto"
 )
-target_include_directories(teleneko_proto PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated_proto")
+target_include_directories(teleneko_proto PUBLIC
+  "${CMAKE_CURRENT_BINARY_DIR}/generated_proto"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated_proto/proto"
+)
 
 add_subdirectory(shared)
 
