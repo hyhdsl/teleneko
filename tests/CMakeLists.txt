@@ -1,4 +1,5 @@
 find_package(GTest REQUIRED)
+include(GoogleTest)
 
 add_executable(teleneko_shared_tests
   shared/shared_unit_tests.cpp
@@ -10,6 +11,20 @@ target_link_libraries(teleneko_shared_tests
     GTest::gtest_main
     teleneko_project_options
 )
-
-include(GoogleTest)
 gtest_discover_tests(teleneko_shared_tests)
+
+if(TELENEKO_BUILD_SERVER AND TARGET teleneko_server_core)
+  add_executable(teleneko_server_core_tests
+    server/server_core_integration_tests.cpp
+  )
+  target_compile_definitions(teleneko_server_core_tests PRIVATE
+    TELENEKO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+  )
+  target_link_libraries(teleneko_server_core_tests
+    PRIVATE
+      teleneko_server_core
+      GTest::gtest_main
+      teleneko_project_options
+  )
+  gtest_discover_tests(teleneko_server_core_tests)
+endif()
