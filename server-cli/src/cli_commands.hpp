@@ -4,30 +4,13 @@
 #include <filesystem>
 #include <ostream>
 #include <string>
-#include <string_view>
+
+#include "cli_context.hpp"
 
 namespace teleneko::cli {
 
-// Standard process exit codes for one-shot scripting & pipelines.
-enum class CliExitCode : int {
-  Ok = 0,
-  RuntimeError = 1,
-  InvalidArguments = 2,
-  PolicyOrTrackViolation = 3,
-};
-
-struct OutputStyle {
-  bool enable_ansi = false;
-
-  std::string ok_tag() const { return enable_ansi ? "\x1b[32m[OK]\x1b[0m " : "[OK] "; }
-  std::string err_tag() const { return enable_ansi ? "\x1b[31m[ERR]\x1b[0m " : "[ERR] "; }
-  std::string warn_tag() const { return enable_ansi ? "\x1b[33m[WARN]\x1b[0m " : "[WARN] "; }
-};
-
-// Detects whether stdout is an interactive TTY and NO_COLOR is unset.
-bool detect_ansi_enabled() noexcept;
-
 struct InitOptions {
+  StoreConnectionConfig conn;
   std::filesystem::path db_path;
   std::filesystem::path media_root;
   std::filesystem::path offline_tak_priv_out;
@@ -38,12 +21,14 @@ struct InitOptions {
 };
 
 struct BackupOptions {
+  StoreConnectionConfig conn;
   std::filesystem::path db_path;
   std::filesystem::path media_root;
   std::filesystem::path output_dir;
 };
 
 struct PruneOptions {
+  StoreConnectionConfig conn;
   std::filesystem::path db_path;
   std::filesystem::path media_root;
   std::string chat_id;  // c_<uuidv7>
@@ -51,6 +36,7 @@ struct PruneOptions {
 };
 
 struct AuditDecryptOptions {
+  StoreConnectionConfig conn;
   std::filesystem::path db_path;
   std::filesystem::path offline_tak_priv_path;
   std::string chat_id;     // c_<uuidv7> (s_<uuidv7> rejected with PolicyOrTrackViolation)

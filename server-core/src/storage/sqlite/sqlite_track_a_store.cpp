@@ -246,6 +246,55 @@ StorageResult<UserRecord> SqliteTrackAStore::find_user_by_username(std::string_v
   return StorageResult<UserRecord>::success(std::move(u));
 }
 
+StorageResult<std::vector<UserRecord>> SqliteTrackAStore::list_users(uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, "
+      "totp_enabled, totp_last_step, recovery_codes_hash_json, status, created_at_ms "
+      "FROM users ORDER BY created_at_ms DESC LIMIT ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::vector<UserRecord>>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  sqlite3_bind_int64(g.stmt, 1, static_cast<int64_t>(limit));
+  std::vector<UserRecord> users;
+  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    UserRecord u;
+    u.user_id = col_text(g.stmt, 0);
+    u.username = col_text(g.stmt, 1);
+    u.password_hash = col_text(g.stmt, 2);
+    u.identity_ed25519_pub = col_fixed_blob<32>(g.stmt, 3);
+    u.totp_secret_enc = col_blob(g.stmt, 4);
+    u.totp_enabled = sqlite3_column_int(g.stmt, 5) != 0;
+    u.totp_last_step = sqlite3_column_int64(g.stmt, 6);
+    u.recovery_codes_hash_json = col_text(g.stmt, 7);
+    u.status = col_text(g.stmt, 8);
+    u.created_at_ms = sqlite3_column_int64(g.stmt, 9);
+    users.push_back(std::move(u));
+  }
+  return StorageResult<std::vector<UserRecord>>::success(std::move(users));
+}
+
+StorageStatus SqliteTrackAStore::update_user_status(std::string_view user_id,
+                                                    std::string_view status) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  if (sqlite3_prepare_v2(db_, "UPDATE users SET status = ? WHERE user_id = ?", -1, &g.stmt,
+                         nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, status);
+  bind_text(g.stmt, 2, user_id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "user not found");
+  }
+  return StorageStatus::success();
+}
+
 StorageStatus SqliteTrackAStore::update_user_totp_step(std::string_view user_id,
                                                        int64_t last_step) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -558,6 +607,30 @@ StorageResult<uint64_t> SqliteTrackAStore::increment_chat_epoch(std::string_view
   }
   (void)exec_sql_unlocked("COMMIT;");
   return StorageResult<uint64_t>::success(new_epoch);
+}
+
+StorageStatus SqliteTrackAStore::update_chat_retention_override(
+    std::string_view chat_id,
+    std::optional<uint32_t> retention_days) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  if (sqlite3_prepare_v2(db_, "UPDATE chats SET retention_days_override = ? WHERE chat_id = ?", -1,
+                         &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (retention_days.has_value()) {
+    sqlite3_bind_int64(g.stmt, 1, *retention_days);
+  } else {
+    sqlite3_bind_null(g.stmt, 1);
+  }
+  bind_text(g.stmt, 2, chat_id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "chat not found");
+  }
+  return StorageStatus::success();
 }
 
 StorageStatus SqliteTrackAStore::set_chat_announcement(std::string_view chat_id,

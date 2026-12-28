@@ -1,6 +1,5 @@
 #include "interactive_shell_repl.hpp"
 
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -32,15 +31,39 @@ std::vector<std::string> split_shell_tokens(const std::string& line) {
   return tokens;
 }
 
+bool has_flag(const std::vector<std::string>& tokens, const std::string& flag) {
+  for (const auto& t : tokens) {
+    if (t == flag || t.rfind(flag + "=", 0) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void print_repl_help(std::ostream& out) {
+  out << "teleneko operations CLI command tree:\n"
+      << "  Lifecycle:  init | backup | prune\n"
+      << "  Users:      user create | user list | user info | user set-status | user reset-recovery-codes\n"
+      << "  Devices:    device list | device revoke\n"
+      << "  Chats (A):  chat create | chat info | chat members | chat add-member | chat kick | chat set-retention\n"
+      << "  Policy:     policy show | policy set\n"
+      << "  Audit:      audit list | audit verify-chain | audit decrypt (alias: audit-decrypt)\n"
+      << "  REPL ctx:   use-db <path> | use-media <dir> | json on|off | status | help | exit\n";
+}
+
 }  // namespace
 
 int run_interactive_shell(std::istream& in,
                           std::ostream& out,
                           std::ostream& err,
-                          const OutputStyle& style) {
+                          const OutputStyle& base_style) {
+  std::string session_db;
+  std::string session_media;
+  OutputStyle session_style = base_style;
+
   std::string line;
   while (true) {
-    if (style.enable_ansi) {
+    if (session_style.enable_ansi) {
       out << "\x1b[36mteleneko>\x1b[0m ";
     } else {
       out << "teleneko> ";
@@ -59,13 +82,42 @@ int run_interactive_shell(std::istream& in,
       break;
     }
     if (tokens[0] == "help") {
-      out << "Available commands: init, backup, prune, audit-decrypt, help, exit\n";
+      print_repl_help(out);
+      continue;
+    }
+    if (tokens[0] == "use-db" && tokens.size() >= 2) {
+      session_db = tokens[1];
+      out << session_style.ok_tag() << "Session DB set to " << session_db << "\n";
+      continue;
+    }
+    if (tokens[0] == "use-media" && tokens.size() >= 2) {
+      session_media = tokens[1];
+      out << session_style.ok_tag() << "Session media root set to " << session_media << "\n";
+      continue;
+    }
+    if (tokens[0] == "json" && tokens.size() >= 2) {
+      session_style.json_output = (tokens[1] == "on" || tokens[1] == "true" || tokens[1] == "1");
+      out << session_style.ok_tag() << "JSON output: " << (session_style.json_output ? "on" : "off") << "\n";
+      continue;
+    }
+    if (tokens[0] == "status") {
+      out << "db=" << (session_db.empty() ? "<unset>" : session_db)
+          << " media=" << (session_media.empty() ? "<unset>" : session_media)
+          << " json=" << (session_style.json_output ? "on" : "off") << "\n";
       continue;
     }
 
     std::vector<std::string> argv_storage;
-    argv_storage.reserve(tokens.size() + 1);
+    argv_storage.reserve(tokens.size() + 6);
     argv_storage.emplace_back("teleneko");
+    if (!session_db.empty() && !has_flag(tokens, "--db") && !has_flag(tokens, "--mysql-host")) {
+      argv_storage.emplace_back("--db");
+      argv_storage.emplace_back(session_db);
+    }
+    if (!session_media.empty() && !has_flag(tokens, "--media-root")) {
+      argv_storage.emplace_back("--media-root");
+      argv_storage.emplace_back(session_media);
+    }
     for (auto& t : tokens) {
       argv_storage.push_back(std::move(t));
     }
@@ -76,7 +128,7 @@ int run_interactive_shell(std::istream& in,
       argv_ptrs.push_back(s.c_str());
     }
 
-    (void)run_cli_argv(static_cast<int>(argv_ptrs.size()), argv_ptrs.data(), style, out, err);
+    (void)run_cli_argv(static_cast<int>(argv_ptrs.size()), argv_ptrs.data(), session_style, out, err);
   }
   return 0;
 }

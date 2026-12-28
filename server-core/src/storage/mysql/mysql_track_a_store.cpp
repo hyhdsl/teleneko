@@ -254,6 +254,49 @@ StorageStatus MysqlTrackAStore::update_user_totp_step(std::string_view user_id, 
                        " WHERE user_id=" + quote_str_unlocked(user_id));
 }
 
+StorageResult<std::vector<UserRecord>> MysqlTrackAStore::list_users(uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (conn_ == nullptr) {
+    return StorageResult<std::vector<UserRecord>>::failure(
+        ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, "
+      "totp_enabled, totp_last_step, recovery_codes_hash_json, status, created_at_ms "
+      "FROM users ORDER BY created_at_ms DESC LIMIT " + std::to_string(limit);
+  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    return StorageResult<std::vector<UserRecord>>::failure(
+        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  std::vector<UserRecord> users;
+  MYSQL_ROW row = nullptr;
+  while (g.res && (row = mysql_fetch_row(g.res)) != nullptr) {
+    auto* lens = mysql_fetch_lengths(g.res);
+    UserRecord u;
+    u.user_id = field_str(row, lens, 0);
+    u.username = field_str(row, lens, 1);
+    u.password_hash = field_str(row, lens, 2);
+    auto pk = field_blob(row, lens, 3);
+    if (pk.size() == 32) std::copy(pk.begin(), pk.end(), u.identity_ed25519_pub.begin());
+    u.totp_secret_enc = field_blob(row, lens, 4);
+    u.totp_enabled = field_i64(row, 5) != 0;
+    u.totp_last_step = field_i64(row, 6);
+    u.recovery_codes_hash_json = field_str(row, lens, 7);
+    u.status = field_str(row, lens, 8);
+    u.created_at_ms = field_i64(row, 9);
+    users.push_back(std::move(u));
+  }
+  return StorageResult<std::vector<UserRecord>>::success(std::move(users));
+}
+
+StorageStatus MysqlTrackAStore::update_user_status(std::string_view user_id,
+                                                   std::string_view status) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return exec_unlocked("UPDATE users SET status=" + quote_str_unlocked(status) +
+                       " WHERE user_id=" + quote_str_unlocked(user_id));
+}
+
 StorageStatus MysqlTrackAStore::update_user_recovery_codes_json(
     std::string_view user_id,
     std::string_view recovery_codes_hash_json) {
@@ -484,6 +527,15 @@ StorageResult<uint64_t> MysqlTrackAStore::increment_chat_epoch(std::string_view 
   const uint64_t epoch = field_u64(row, 0);
   (void)exec_unlocked("COMMIT");
   return StorageResult<uint64_t>::success(epoch);
+}
+
+StorageStatus MysqlTrackAStore::update_chat_retention_override(
+    std::string_view chat_id,
+    std::optional<uint32_t> retention_days) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const std::string val = retention_days.has_value() ? std::to_string(*retention_days) : "NULL";
+  return exec_unlocked("UPDATE chats SET retention_days_override=" + val +
+                       " WHERE chat_id=" + quote_str_unlocked(chat_id));
 }
 
 StorageStatus MysqlTrackAStore::set_chat_announcement(std::string_view chat_id,
