@@ -137,7 +137,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
         return make_error(ProtocolErrorCode::BadFrameHeader, "malformed SyncPageRequest");
       }
       const auto res = track_a_.sync_messages(
-          req.chat_id(), principal.principal_id, req.after_chat_seq(), req.limit(), now_ms);
+          req.chat_id(), principal.principal_id, req.after_chat_seq(), req.limit(), now_ms,
+          req.before_chat_seq());
       if (!res.ok()) {
         return make_error(res.status.code, res.status.message,
                           res.status.code == ProtocolErrorCode::TrackViolation);
@@ -147,6 +148,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       resp.set_next_after_chat_seq(res.value->next_after_chat_seq);
       resp.set_has_more(res.value->has_more);
       resp.set_effective_cutoff_ms(res.value->effective_cutoff_ms);
+      resp.set_earliest_chat_seq(res.value->earliest_chat_seq);
       for (const auto& item : res.value->items) {
         auto* out = resp.add_items();
         out->set_chat_id(item.message.chat_id);
@@ -359,7 +361,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
     }
 
     if (header.msg_type == FrameMsgType::TrackAListChats) {
-      const auto chats_res = track_a_.list_chats_for_principal(principal.principal_id);
+      const auto chats_res = track_a_.list_chats_for_principal(principal.principal_id, now_ms);
       if (!chats_res.ok()) {
         return make_error(chats_res.status.code, chats_res.status.message);
       }
@@ -408,6 +410,10 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
         pol_pb->set_allow_member_invite(s.chat.allow_member_invite);
         pol_pb->set_extra_policy_json(
             s.chat.extra_policy_json.empty() ? "{}" : s.chat.extra_policy_json);
+        for (const auto& pid : s.pinned_message_ids) {
+          item->add_pinned_message_ids(pid);
+        }
+        item->set_unread_mention_count(s.unread_mention_count);
       }
       std::string wire;
       resp.SerializeToString(&wire);
@@ -611,6 +617,14 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       if (!st.ok()) {
         return make_error(st.code, st.message, st.code == ProtocolErrorCode::TrackViolation,
                           header.request_id);
+      }
+      // Sync read cursor to the caller's other online devices so unread badges clear in real time.
+      if (same_user_push_fn_) {
+        std::string push_wire;
+        req.SerializeToString(&push_wire);
+        same_user_push_fn_(principal.principal_id, principal.device_id,
+                           FrameMsgType::TrackAReadCursorUpdate,
+                           std::vector<uint8_t>(push_wire.begin(), push_wire.end()));
       }
       return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
     }
@@ -948,6 +962,61 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       return RoutedFrameResponse{
           FrameTrack::TrackA,
           FrameMsgType::TrackAUpdateChatPolicy,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackAListPublicChats) {
+      teleneko::proto::track_a::ListPublicChatsRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed ListPublicChatsRequest");
+      }
+      const auto res =
+          track_a_.list_public_chats(req.query(), req.limit() == 0 ? 50U : req.limit());
+      if (!res.ok()) {
+        return make_error(res.status.code, res.status.message);
+      }
+      teleneko::proto::track_a::ListPublicChatsResponse resp;
+      for (const auto& c : *res.value) {
+        auto* item = resp.add_chats();
+        item->set_chat_id(c.chat_id);
+        item->set_title(c.title);
+        item->set_member_count(c.member_count);
+      }
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackAListPublicChats,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackAJoinPublicChat) {
+      teleneko::proto::track_a::JoinPublicChatRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed JoinPublicChatRequest");
+      }
+      const auto res = track_a_.join_public_chat(
+          req.chat_id(), principal.principal_id, principal.is_guest, now_ms);
+      if (!res.ok()) {
+        return make_error(res.status.code, res.status.message,
+                          res.status.code == ProtocolErrorCode::TrackViolation);
+      }
+      teleneko::proto::track_a::JoinPublicChatResponse resp;
+      resp.set_chat_id(res.value->chat.chat_id);
+      resp.set_current_epoch(res.value->chat.current_epoch);
+      resp.set_assigned_role(
+          std::string(shared::identity::role_to_string(res.value->membership.role)));
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackAJoinPublicChat,
           std::vector<uint8_t>(wire.begin(), wire.end()),
           false,
           true,

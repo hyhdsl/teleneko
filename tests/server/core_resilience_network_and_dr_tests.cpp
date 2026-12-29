@@ -2090,4 +2090,393 @@ TEST(CoreResilienceOpsTest, ProductionPolishAuthPoolMetricsTomlExampleAndCliMysq
   std::filesystem::remove_all(tmp, ec);
 }
 
+// =============================================================================
+// 10. Chat UX Essentials E2E: Reverse/Latest Sync, Pinned List & Unread Mentions,
+//     Cross-Device Read-Cursor Push, Device Activity Timestamps, User Search,
+//     and Public Channel Discovery/Self-Join
+// =============================================================================
+TEST(CoreResilienceOpsTest, ChatUxReverseSyncPinsMentionsCrossDeviceReadSearchAndPublicJoin) {
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   ("teleneko_res_ux_" + PrefixedUuidV7::generate(EntityPrefix::ChatA).str());
+  std::filesystem::create_directories(tmp);
+  EphemeralTestPki pki;
+  ASSERT_TRUE(generate_ephemeral_pki(tmp, pki));
+
+  SqliteTrackAStore store((tmp / "ux.db").string());
+  ASSERT_TRUE(store.is_open());
+  ASSERT_TRUE(store.apply_migrations(load_sqlite_schema()).ok());
+
+  const int64_t t0 = 1'726'800'000'000LL;
+  ServerPolicyRecord pol;
+  pol.guest_enabled = false;
+  pol.default_retention_days = 30;
+  pol.max_retention_days = 90;
+  pol.mention_all_daily_limit = 5;
+  pol.active_audit_key_version = 1;
+  pol.active_tak_pub = X25519KeyPair::generate().public_key;
+  pol.updated_at_ms = t0;
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+
+  const std::string pwd_hash = *TotpAuthenticator::hash_secret_argon2id("ux-pass-123");
+  const std::string alice_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string bob_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string charlie_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  for (const auto& [uid, uname, dname] : std::vector<std::tuple<std::string, std::string, std::string>>{
+           {alice_id, "alice_ux", "Alice Wonderland"},
+           {bob_id, "bob_ux", "Bob Builder"},
+           {charlie_id, "charlie_ux", "Charlie Ops"}}) {
+    UserRecord u;
+    u.user_id = uid;
+    u.username = uname;
+    u.display_name = dname;
+    u.password_hash = pwd_hash;
+    u.identity_ed25519_pub = Ed25519KeyPair::generate().public_key;
+    u.created_at_ms = t0;
+    ASSERT_TRUE(store.create_user(u).ok());
+    ASSERT_TRUE(store.update_user_profile(uid, dname, "", "", "", "").ok());
+  }
+
+  const std::string group_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  const std::string pub_chan_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  ASSERT_TRUE(store
+                  .create_chat(ChatRecord{group_id, "group", "PrivateEng", 1, std::nullopt,
+                                          std::nullopt, {}, {}, t0})
+                  .ok());
+  ASSERT_TRUE(store
+                  .create_chat(ChatRecord{pub_chan_id, "public_channel", "Announcements", 1,
+                                          std::nullopt, std::nullopt, {}, {}, t0})
+                  .ok());
+  ASSERT_TRUE(store
+                  .upsert_chat_member(ChatMemberRecord{
+                      group_id, alice_id, ChatRole::Owner, default_permission_mask(ChatRole::Owner),
+                      1, "active", {}, t0})
+                  .ok());
+  ASSERT_TRUE(store
+                  .upsert_chat_member(ChatMemberRecord{
+                      group_id, bob_id, ChatRole::Member, default_permission_mask(ChatRole::Member),
+                      1, "active", {}, t0})
+                  .ok());
+  ASSERT_TRUE(store
+                  .upsert_chat_member(ChatMemberRecord{
+                      pub_chan_id, alice_id, ChatRole::Owner,
+                      default_permission_mask(ChatRole::Owner), 1, "active", {}, t0})
+                  .ok());
+
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+  RamOnlyFrameForwarder track_b;
+  CasMediaStorage cas(tmp / "media", store);
+  AuthenticationService auth(store);
+  TrackIsolationRouter router(track_a, track_b, &cas);
+  router.set_auth_service(&auth);
+
+  asio::io_context io_ctx;
+  TlsGatewayConfig gcfg;
+  gcfg.bind_address = "127.0.0.1";
+  gcfg.port = 0;
+  gcfg.cert_chain_pem_path = pki.server_cert_pem.string();
+  gcfg.private_key_pem_path = pki.server_key_pem.string();
+  TlsFrameGateway gateway(io_ctx, gcfg, store, auth, track_a, track_b, router);
+  gateway.start();
+  const uint16_t port = gateway.bound_port();
+  std::thread srv_thread([&io_ctx]() { io_ctx.run(); });
+
+  TlsClientConfig ccfg;
+  ccfg.ca_bundle_pem_path = pki.ca_cert_pem.string();
+
+  TlsBinaryClient alice_cli(ccfg), bob_dev1(ccfg), bob_dev2(ccfg), charlie_cli(ccfg);
+  std::string err;
+  ASSERT_TRUE(alice_cli.connect("127.0.0.1", port, &err)) << err;
+  ASSERT_TRUE(bob_dev1.connect("127.0.0.1", port, &err)) << err;
+  ASSERT_TRUE(bob_dev2.connect("127.0.0.1", port, &err)) << err;
+  ASSERT_TRUE(charlie_cli.connect("127.0.0.1", port, &err)) << err;
+
+  const auto alice_sign = Ed25519KeyPair::generate();
+  const auto alice_login = alice_cli.login("alice_ux", "ux-pass-123", "", "", "alice-laptop",
+                                           alice_sign.public_key, X25519KeyPair::generate().public_key);
+  const auto bob_l1 = bob_dev1.login("bob_ux", "ux-pass-123", "", "", "bob-laptop",
+                                     Ed25519KeyPair::generate().public_key,
+                                     X25519KeyPair::generate().public_key);
+  const auto bob_l2 = bob_dev2.login("bob_ux", "ux-pass-123", "", "", "bob-desktop",
+                                     Ed25519KeyPair::generate().public_key,
+                                     X25519KeyPair::generate().public_key);
+  const auto charlie_login = charlie_cli.login("charlie_ux", "ux-pass-123", "", "", "charlie-term",
+                                               Ed25519KeyPair::generate().public_key,
+                                               X25519KeyPair::generate().public_key);
+  ASSERT_TRUE(alice_login.has_value());
+  ASSERT_TRUE(bob_l1.has_value());
+  ASSERT_TRUE(bob_l2.has_value());
+  ASSERT_TRUE(charlie_login.has_value());
+
+  // 1. Alice sends 10 messages into group_id; msg #5 mentions Bob, msg #8 uses @all.
+  std::vector<std::string> msg_ids;
+  for (int i = 1; i <= 10; ++i) {
+    const std::string mid = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+    msg_ids.push_back(mid);
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
+    teleneko::proto::track_a::SendMessageRequest sreq;
+    sreq.set_message_id(mid);
+    sreq.set_chat_id(group_id);
+    sreq.set_epoch(1);
+    sreq.set_created_at_ms(now_ms);
+    if (i == 5) sreq.add_mentioned_principal_ids(bob_id);
+    if (i == 8) sreq.set_mention_all(true);
+    auto* pe = sreq.mutable_envelope();
+    pe->set_ciphertext("msg-" + std::to_string(i));
+    pe->set_content_nonce(std::string(24, '\x01'));
+    pe->set_wrapped_dek_group(std::string(48, '\x02'));
+    pe->set_group_wrap_nonce(std::string(24, '\x03'));
+    pe->set_wrapped_dek_audit(std::string(92, '\x04'));
+    pe->set_audit_key_version(1);
+    const auto pre = canonical_track_a_message_payload(
+        group_id, mid, alice_login->user_id(), alice_login->device_id(), 1, now_ms,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(pe->ciphertext().data()),
+                                 pe->ciphertext().size()),
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(pe->content_nonce().data()),
+                                 pe->content_nonce().size()),
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(pe->wrapped_dek_group().data()),
+                                 pe->wrapped_dek_group().size()),
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(pe->group_wrap_nonce().data()),
+                                 pe->group_wrap_nonce().size()),
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(pe->wrapped_dek_audit().data()),
+                                 pe->wrapped_dek_audit().size()),
+        1, {});
+    const auto sig = *ed25519_sign(pre, alice_sign.secret_key);
+    sreq.set_sig_sender(sig.data(), sig.size());
+    std::string wire;
+    sreq.SerializeToString(&wire);
+    ASSERT_TRUE(alice_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackASendMessage,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()), 0,
+        static_cast<uint16_t>(3000 + i)));
+    const auto ack = read_response_skipping_pushes(alice_cli);
+    ASSERT_TRUE(ack.has_value());
+    ASSERT_EQ(ack->header.msg_type, FrameMsgType::TrackASendMessageAck);
+  }
+
+  // Pin msg #3 then msg #9 (so newest-pin-first order is [msg #9, msg #3]).
+  for (int idx : {2, 8}) {
+    teleneko::proto::track_a::PinToggleRequest preq;
+    preq.set_chat_id(group_id);
+    preq.set_message_id(msg_ids[static_cast<size_t>(idx)]);
+    preq.set_pinned(true);
+    std::string wire;
+    preq.SerializeToString(&wire);
+    ASSERT_TRUE(alice_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAPinToggle,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()), 0,
+        static_cast<uint16_t>(3100 + idx)));
+    const auto ack = read_response_skipping_pushes(alice_cli);
+    ASSERT_TRUE(ack.has_value());
+    ASSERT_EQ(ack->header.msg_type, FrameMsgType::TrackAPinToggle);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  // 2. Reverse / latest-page sync (`before_chat_seq = UINT64_MAX, limit = 3`) -> [8, 9, 10], then [5, 6, 7].
+  {
+    teleneko::proto::track_a::SyncPageRequest sreq;
+    sreq.set_chat_id(group_id);
+    sreq.set_before_chat_seq(std::numeric_limits<uint64_t>::max());
+    sreq.set_limit(3);
+    std::string wire;
+    sreq.SerializeToString(&wire);
+    ASSERT_TRUE(alice_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackASyncRequest,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()), 0,
+        3201));
+    const auto f = read_response_skipping_pushes(alice_cli);
+    ASSERT_TRUE(f.has_value());
+    ASSERT_EQ(f->header.msg_type, FrameMsgType::TrackASyncResponse);
+    teleneko::proto::track_a::SyncPageResponse resp;
+    ASSERT_TRUE(resp.ParseFromArray(f->payload.data(), static_cast<int>(f->payload.size())));
+    ASSERT_EQ(resp.items_size(), 3);
+    EXPECT_EQ(resp.items(0).chat_seq(), 8U);
+    EXPECT_EQ(resp.items(1).chat_seq(), 9U);
+    EXPECT_EQ(resp.items(2).chat_seq(), 10U);
+    EXPECT_EQ(resp.earliest_chat_seq(), 8U);
+    EXPECT_TRUE(resp.has_more());
+
+    // Scroll older using earliest_chat_seq == 8 -> [5, 6, 7].
+    sreq.set_before_chat_seq(resp.earliest_chat_seq());
+    sreq.SerializeToString(&wire);
+    ASSERT_TRUE(alice_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackASyncRequest,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()), 0,
+        3202));
+    const auto f2 = read_response_skipping_pushes(alice_cli);
+    ASSERT_TRUE(f2.has_value());
+    teleneko::proto::track_a::SyncPageResponse resp2;
+    ASSERT_TRUE(resp2.ParseFromArray(f2->payload.data(), static_cast<int>(f2->payload.size())));
+    ASSERT_EQ(resp2.items_size(), 3);
+    EXPECT_EQ(resp2.items(0).chat_seq(), 5U);
+    EXPECT_EQ(resp2.items(1).chat_seq(), 6U);
+    EXPECT_EQ(resp2.items(2).chat_seq(), 7U);
+    EXPECT_EQ(resp2.earliest_chat_seq(), 5U);
+    EXPECT_TRUE(resp2.has_more());
+  }
+
+  // 3. Bob calls TrackAListChats -> pinned_message_ids == [msg9, msg3] & unread_mention_count == 2.
+  {
+    teleneko::proto::track_a::ListChatsRequest lreq;
+    std::string wire;
+    lreq.SerializeToString(&wire);
+    ASSERT_TRUE(bob_dev1.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAListChats,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()), 0,
+        3301));
+    // Skip pushes (10 messages + 2 pin toggles) until TrackAListChats response arrives.
+    std::optional<ReceivedWireFrame> f;
+    for (int i = 0; i < 32; ++i) {
+      auto cur = bob_dev1.read_frame();
+      ASSERT_TRUE(cur.has_value());
+      if (cur->header.msg_type == FrameMsgType::TrackAListChats) {
+        f = std::move(cur);
+        break;
+      }
+    }
+    ASSERT_TRUE(f.has_value());
+    teleneko::proto::track_a::ListChatsResponse lresp;
+    ASSERT_TRUE(lresp.ParseFromArray(f->payload.data(), static_cast<int>(f->payload.size())));
+    ASSERT_EQ(lresp.chats_size(), 1);
+    EXPECT_EQ(lresp.chats(0).unread_count(), 10U);
+    EXPECT_EQ(lresp.chats(0).unread_mention_count(), 2U);
+    ASSERT_EQ(lresp.chats(0).pinned_message_ids_size(), 2);
+    EXPECT_EQ(lresp.chats(0).pinned_message_ids(0), msg_ids[8]);
+    EXPECT_EQ(lresp.chats(0).pinned_message_ids(1), msg_ids[2]);
+  }
+
+  // 4. Cross-device TrackAReadCursorUpdate push: bob_dev1 marks read=10 -> bob_dev2 receives live push.
+  {
+    teleneko::proto::track_a::ReadCursorUpdateRequest rreq;
+    rreq.set_chat_id(group_id);
+    rreq.set_last_read_seq(10);
+    std::string wire;
+    rreq.SerializeToString(&wire);
+    ASSERT_TRUE(bob_dev1.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAReadCursorUpdate,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()), 0,
+        3401));
+    const auto ack = read_response_skipping_pushes(bob_dev1);
+    ASSERT_TRUE(ack.has_value());
+    ASSERT_EQ(ack->header.msg_type, FrameMsgType::ControlAck);
+
+    bool dev2_got_cursor_sync = false;
+    for (int i = 0; i < 32; ++i) {
+      auto cur = bob_dev2.read_frame();
+      ASSERT_TRUE(cur.has_value());
+      if (cur->header.msg_type == FrameMsgType::TrackAReadCursorUpdate) {
+        teleneko::proto::track_a::ReadCursorUpdateRequest pushed;
+        ASSERT_TRUE(pushed.ParseFromArray(cur->payload.data(), static_cast<int>(cur->payload.size())));
+        EXPECT_EQ(pushed.chat_id(), group_id);
+        EXPECT_EQ(pushed.last_read_seq(), 10U);
+        dev2_got_cursor_sync = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(dev2_got_cursor_sync);
+  }
+
+  // 5. ControlLookupUserDevices exposes last_seen_ms & created_at_ms (> 0).
+  {
+    teleneko::proto::control::UserDeviceLookupRequest dreq;
+    dreq.set_user_id(bob_id);
+    std::string wire;
+    dreq.SerializeToString(&wire);
+    ASSERT_TRUE(bob_dev1.send_frame(
+        FrameTrack::Control, FrameMsgType::ControlLookupUserDevices,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()), 0,
+        3501));
+    const auto f = read_response_skipping_pushes(bob_dev1);
+    ASSERT_TRUE(f.has_value());
+    ASSERT_EQ(f->header.msg_type, FrameMsgType::ControlLookupUserDevices);
+    teleneko::proto::control::UserDeviceLookupResponse dresp;
+    ASSERT_TRUE(dresp.ParseFromArray(f->payload.data(), static_cast<int>(f->payload.size())));
+    ASSERT_EQ(dresp.devices_size(), 2);
+    for (int i = 0; i < dresp.devices_size(); ++i) {
+      EXPECT_GT(dresp.devices(i).last_seen_ms(), 0);
+      EXPECT_GT(dresp.devices(i).created_at_ms(), 0);
+    }
+  }
+
+  // 6. ControlSearchUsers (fuzzy case-insensitive prefix/substring) + TrackAListPublicChats + TrackAJoinPublicChat.
+  {
+    teleneko::proto::control::SearchUsersRequest sreq;
+    sreq.set_query("wonder");
+    sreq.set_limit(10);
+    std::string wire;
+    sreq.SerializeToString(&wire);
+    ASSERT_TRUE(charlie_cli.send_frame(
+        FrameTrack::Control, FrameMsgType::ControlSearchUsers,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()), 0,
+        3601));
+    const auto sf = read_response_skipping_pushes(charlie_cli);
+    ASSERT_TRUE(sf.has_value());
+    ASSERT_EQ(sf->header.msg_type, FrameMsgType::ControlSearchUsers);
+    teleneko::proto::control::SearchUsersResponse sresp;
+    ASSERT_TRUE(sresp.ParseFromArray(sf->payload.data(), static_cast<int>(sf->payload.size())));
+    ASSERT_EQ(sresp.users_size(), 1);
+    EXPECT_EQ(sresp.users(0).username(), "alice_ux");
+
+    // Discover public_channel ("Announcements"); private group MUST NOT appear.
+    teleneko::proto::track_a::ListPublicChatsRequest lpreq;
+    lpreq.set_query("ann");
+    lpreq.SerializeToString(&wire);
+    ASSERT_TRUE(charlie_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAListPublicChats,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()), 0,
+        3602));
+    const auto lpf = read_response_skipping_pushes(charlie_cli);
+    ASSERT_TRUE(lpf.has_value());
+    ASSERT_EQ(lpf->header.msg_type, FrameMsgType::TrackAListPublicChats);
+    teleneko::proto::track_a::ListPublicChatsResponse lpresp;
+    ASSERT_TRUE(lpresp.ParseFromArray(lpf->payload.data(), static_cast<int>(lpf->payload.size())));
+    ASSERT_EQ(lpresp.chats_size(), 1);
+    EXPECT_EQ(lpresp.chats(0).chat_id(), pub_chan_id);
+    EXPECT_EQ(lpresp.chats(0).member_count(), 1U);
+
+    // Self-join public_channel succeeds.
+    teleneko::proto::track_a::JoinPublicChatRequest jreq;
+    jreq.set_chat_id(pub_chan_id);
+    jreq.SerializeToString(&wire);
+    ASSERT_TRUE(charlie_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAJoinPublicChat,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()), 0,
+        3603));
+    const auto jf = read_response_skipping_pushes(charlie_cli);
+    ASSERT_TRUE(jf.has_value());
+    ASSERT_EQ(jf->header.msg_type, FrameMsgType::TrackAJoinPublicChat);
+    teleneko::proto::track_a::JoinPublicChatResponse jresp;
+    ASSERT_TRUE(jresp.ParseFromArray(jf->payload.data(), static_cast<int>(jf->payload.size())));
+    EXPECT_EQ(jresp.chat_id(), pub_chan_id);
+    EXPECT_EQ(jresp.assigned_role(), "member");
+
+    // Self-joining a private `group` MUST be strictly rejected with Forbidden.
+    jreq.set_chat_id(group_id);
+    jreq.SerializeToString(&wire);
+    ASSERT_TRUE(charlie_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAJoinPublicChat,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()), 0,
+        3604));
+    const auto rej = read_response_skipping_pushes(charlie_cli);
+    ASSERT_TRUE(rej.has_value());
+    ASSERT_EQ(rej->header.msg_type, FrameMsgType::ControlError);
+    teleneko::proto::control::ErrorResponse er;
+    ASSERT_TRUE(er.ParseFromArray(rej->payload.data(), static_cast<int>(rej->payload.size())));
+    EXPECT_EQ(er.error_code(), static_cast<uint32_t>(ProtocolErrorCode::Forbidden));
+  }
+
+  alice_cli.close();
+  bob_dev1.close();
+  bob_dev2.close();
+  charlie_cli.close();
+
+  asio::post(io_ctx, [&gateway]() { gateway.stop(); });
+  io_ctx.stop();
+  srv_thread.join();
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
+}
+
 }  // namespace

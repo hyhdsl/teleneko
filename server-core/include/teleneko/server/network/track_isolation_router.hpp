@@ -87,6 +87,16 @@ class TrackIsolationRouter {
   using PresenceQueryFn = std::function<std::string(std::string_view user_id)>;
 
   /**
+   * @brief Callback pushing a Track A frame to all other online devices of a single principal
+   *        (used for cross-device read-cursor sync without broadcasting to other chat members).
+   */
+  using SameUserOtherDevicesPushFn = std::function<void(
+      std::string_view principal_id,
+      std::string_view exclude_device_id,
+      shared::protocol::FrameMsgType msg_type,
+      std::vector<uint8_t> payload)>;
+
+  /**
    * @brief Constructs the isolation router with Track A, Track B, and optional CAS media services.
    *
    * @param track_a    Track A persistent chat service (must outlive router).
@@ -154,6 +164,12 @@ class TrackIsolationRouter {
    */
   void set_presence_callbacks(PresenceUpdateFn update_fn, PresenceQueryFn query_fn);
 
+  /**
+   * @brief Registers a callback pushing Track A state updates (such as read cursors) to the
+   *        caller's other online devices (wired by `TlsFrameGateway`).
+   */
+  void set_same_user_other_devices_push_callback(SameUserOtherDevicesPushFn fn);
+
  private:
   /**
    * @brief Dispatches validated Track A (`FrameTrack::TrackA`) chat and CAS media frames.
@@ -175,6 +191,7 @@ class TrackIsolationRouter {
   DeviceOnlineCheckFn device_online_check_fn_;      ///< Optional online-device presence query callback.
   PresenceUpdateFn presence_update_fn_;             ///< Optional RAM-only presence setter.
   PresenceQueryFn presence_query_fn_;               ///< Optional RAM-only presence query callback.
+  SameUserOtherDevicesPushFn same_user_push_fn_;    ///< Optional cross-device sync push for same principal.
 };
 
 }  // namespace teleneko::server::network
