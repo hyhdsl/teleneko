@@ -36,6 +36,23 @@ struct VaultTrackAChatKeyState {
 };
 
 /**
+ * @brief Persisted unsent message draft for a Track A chat (`c_<uuidv7>`).
+ */
+struct VaultChatDraft {
+  std::string chat_id;     ///< Canonical Track A chat ID (`c_<uuidv7>`).
+  std::string draft_text;  ///< Unsent UTF-8 draft text (<= 64 KiB).
+};
+
+/**
+ * @brief Retained historical Track A epoch key so older messages remain decryptable after rotation.
+ */
+struct VaultHistoricalEpochKey {
+  std::string chat_id;                  ///< Canonical Track A chat ID (`c_<uuidv7>`).
+  uint64_t epoch = 1;                   ///< Historical epoch number.
+  std::array<uint8_t, 32> epoch_key{};  ///< 256-bit symmetric Track A epoch key.
+};
+
+/**
  * @brief Decrypted client-core local vault state (Track A & device identity ONLY).
  */
 struct LocalVaultData {
@@ -49,6 +66,8 @@ struct LocalVaultData {
   std::array<uint8_t, 32> device_dh_x25519_secret{};    ///< 32-byte X25519 static device secret.
   std::array<uint8_t, 32> server_checkpoint_ed25519_pub{}; ///< Pinned server Ed25519 checkpoint key.
   std::vector<VaultTrackAChatKeyState> track_a_chats;   ///< Track A chat epoch keys (never Track B).
+  std::vector<VaultChatDraft> chat_drafts;              ///< Unsent Track A chat drafts (never Track B).
+  std::vector<VaultHistoricalEpochKey> historical_epoch_keys; ///< Prior Track A epoch keys for history.
 };
 
 /**
