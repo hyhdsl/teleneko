@@ -87,6 +87,25 @@ class TrackAEpochState {
       std::span<const uint8_t> plaintext,
       std::span<const uint8_t> tak_x25519_public_key);
 
+  /**
+   * @brief Seals a Track A plaintext message into a multi-auditor DualKeyEnvelope.
+   *
+   * Advances the sender chain to obtain a fresh message wrap key and encrypts
+   * the payload for active chat members plus the configured single- or multi-auditor
+   * policy (`Single`, `AnyOfN`, or `AllOfN`).
+   *
+   * @param message_id Unique message identifier bound into the envelope AAD.
+   * @param audit_key_version Version identifier of the active audit policy.
+   * @param plaintext Unencrypted message payload bytes.
+   * @param audit_policy Active single- or multi-auditor policy configuration.
+   * @return Sealed DualKeyEnvelope on success, or `std::nullopt` on failure.
+   */
+  std::optional<shared::crypto::DualKeyEnvelope> seal_message(
+      const std::string& message_id,
+      uint32_t audit_key_version,
+      std::span<const uint8_t> plaintext,
+      const shared::crypto::AuditPolicyConfig& audit_policy);
+
   /** @brief Returns the associated Track A chat identifier. */
   const std::string& chat_id() const noexcept { return chat_id_; }
   /** @brief Returns the active epoch number. */

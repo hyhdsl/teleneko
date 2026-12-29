@@ -78,4 +78,21 @@ std::optional<shared::crypto::DualKeyEnvelope> TrackAEpochState::seal_message(
                                                 tak_x25519_public_key);
 }
 
+std::optional<shared::crypto::DualKeyEnvelope> TrackAEpochState::seal_message(
+    const std::string& message_id,
+    uint32_t audit_key_version,
+    std::span<const uint8_t> plaintext,
+    const shared::crypto::AuditPolicyConfig& audit_policy) {
+  auto wrap_key = next_message_wrap_key();
+  if (!wrap_key.has_value()) {
+    return std::nullopt;
+  }
+  shared::crypto::DualKeyEnvelopeContext ctx;
+  ctx.chat_id = chat_id_;
+  ctx.message_id = message_id;
+  ctx.epoch = epoch_;
+  ctx.audit_key_version = audit_key_version;
+  return shared::crypto::seal_dual_key_envelope(ctx, plaintext, wrap_key->span(), audit_policy);
+}
+
 }  // namespace teleneko::client::crypto
