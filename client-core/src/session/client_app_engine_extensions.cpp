@@ -18,6 +18,7 @@
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "teleneko/shared/protocol/canonical_serializer.hpp"
 #include "track_a_frames.pb.h"
 #include "track_b_frames.pb.h"
 
@@ -42,8 +43,34 @@ using shared::protocol::ProtocolErrorCode;
 
 constexpr size_t kMaxSingleUploadMediaBytes = 7U * 1024U * 1024U;
 constexpr uint32_t kMediaDownloadChunkBytes = 256U * 1024U;
+constexpr size_t kTrackBMaxEphemeralMediaBytes = 8U * 1024U * 1024U;
+constexpr size_t kTrackBMediaChunkPlainBytes = 256U * 1024U;
 constexpr std::string_view kMediaFileAad = "teleneko.v1.media.file";
 constexpr std::string_view kTrackBRootSalt = "teleneko.v1.track_b.root";
+constexpr std::string_view kTrackBMediaSalt = "teleneko.v1.track_b.media";
+
+std::optional<SecureByteBuffer> derive_track_b_media_key(std::span<const uint8_t> root_key,
+                                                         std::string_view session_id) {
+  return shared::crypto::hkdf_sha256(
+      root_key,
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kTrackBMediaSalt.data()),
+                               kTrackBMediaSalt.size()),
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(session_id.data()),
+                               session_id.size()),
+      32U);
+}
+
+std::vector<uint8_t> build_track_b_media_chunk_aad(std::string_view session_id,
+                                                   std::string_view stream_id,
+                                                   uint32_t chunk_index,
+                                                   bool is_final_chunk) {
+  shared::protocol::CanonicalSerializer ser("teleneko.v1.track_b.media_chunk");
+  ser.write_string(session_id);
+  ser.write_string(stream_id);
+  ser.write_u32(chunk_index);
+  ser.write_u32(is_final_chunk ? 1U : 0U);
+  return ser.bytes();
+}
 
 using detail::now_utc_ms;
 using detail::parse_audit_policy_from_auth_resp;
@@ -687,6 +714,12 @@ EngineResult<EmptyOk> ClientAppEngine::accept_track_b_session(
                                             "Track B root key derivation failed");
     }
 
+    auto media_key = derive_track_b_media_key(root_key->span(), session_id);
+    if (!media_key.has_value()) {
+      return EngineResult<EmptyOk>::failure(ProtocolErrorCode::InternalError,
+                                            "Track B media key derivation failed");
+    }
+
     const auto resp_pub = resp_eph.public_key;
     auto ratchet = crypto::TrackBDoubleRatchetSession::create_responder(
         session_id, user_id_, device_id_, inc.initiator_user_id, inc.initiator_device_id,
@@ -715,9 +748,9 @@ EngineResult<EmptyOk> ClientAppEngine::accept_track_b_session(
 
     track_b_incoming_offers_.erase(it);
     track_b_sessions_.emplace(
-        session_id, ActiveTrackBSessionEntry{session_id, inc.initiator_user_id,
-                                             inc.initiator_device_id, false, std::move(*ratchet),
-                                             {}});
+        session_id,
+        ActiveTrackBSessionEntry{session_id, inc.initiator_user_id, inc.initiator_device_id, false,
+                                 std::move(*ratchet), std::move(*media_key), {}, {}, {}, {}});
   }
 
   const auto rpc = send_rpc_frame(FrameTrack::TrackB, FrameMsgType::TrackBSessionAccept,
@@ -809,6 +842,113 @@ EngineResult<SecureByteBuffer> ClientAppEngine::read_and_burn_track_b_message(
   return EngineResult<SecureByteBuffer>::success(std::move(*plain));
 }
 
+EngineResult<std::string> ClientAppEngine::send_track_b_ephemeral_media(
+    const std::string& session_id,
+    std::span<const uint8_t> plaintext_bytes,
+    uint32_t burn_after_read_sec,
+    std::chrono::milliseconds timeout) {
+  (void)burn_after_read_sec;
+  if (plaintext_bytes.empty()) {
+    return EngineResult<std::string>::failure(ProtocolErrorCode::BadFrameHeader,
+                                              "cannot send empty Track B ephemeral media");
+  }
+  if (plaintext_bytes.size() > kTrackBMaxEphemeralMediaBytes) {
+    return EngineResult<std::string>::failure(ProtocolErrorCode::PayloadTooLarge,
+                                              "Track B ephemeral media exceeds 8 MiB RAM limit");
+  }
+
+  SecureByteBuffer media_key_copy;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto it = track_b_sessions_.find(session_id);
+    if (it == track_b_sessions_.end() || it->second.ratchet.is_wiped() ||
+        it->second.media_key.size() != 32U) {
+      return EngineResult<std::string>::failure(ProtocolErrorCode::NotFound,
+                                                "Track B session is not active");
+    }
+    media_key_copy = SecureByteBuffer(it->second.media_key.span());
+  }
+
+  const std::string stream_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  size_t offset = 0;
+  uint32_t chunk_index = 0;
+
+  while (offset < plaintext_bytes.size()) {
+    const size_t chunk_len =
+        std::min<size_t>(kTrackBMediaChunkPlainBytes, plaintext_bytes.size() - offset);
+    const bool is_final = (offset + chunk_len >= plaintext_bytes.size());
+    const auto nonce = XChaCha20Poly1305Cipher::generate_nonce();
+    const auto aad = build_track_b_media_chunk_aad(session_id, stream_id, chunk_index, is_final);
+    const auto ct = XChaCha20Poly1305Cipher::encrypt(
+        media_key_copy.span(), nonce, plaintext_bytes.subspan(offset, chunk_len), aad);
+    if (!ct.has_value()) {
+      return EngineResult<std::string>::failure(ProtocolErrorCode::InternalError,
+                                                "Track B ephemeral media encryption failed");
+    }
+
+    teleneko::proto::track_b::EphemeralMediaChunkFrame frame;
+    frame.set_session_id(session_id);
+    frame.set_stream_id(stream_id);
+    frame.set_chunk_index(chunk_index);
+    frame.set_is_final_chunk(is_final);
+    frame.set_nonce(nonce.data(), nonce.size());
+    frame.set_ciphertext(ct->data(), ct->size());
+
+    const auto rpc = send_rpc_frame(FrameTrack::TrackB, FrameMsgType::TrackBEphemeralMediaChunk,
+                                    serialize_proto(frame), timeout);
+    if (!rpc.ok) {
+      return EngineResult<std::string>::failure(rpc.code, rpc.error);
+    }
+
+    offset += chunk_len;
+    ++chunk_index;
+  }
+  return EngineResult<std::string>::success(stream_id);
+}
+
+EngineResult<SecureByteBuffer> ClientAppEngine::read_and_burn_track_b_media(
+    const std::string& session_id,
+    const std::string& stream_id) {
+  const int64_t now_ms = now_utc_ms();
+  std::optional<SecureByteBuffer> plain;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto it = track_b_sessions_.find(session_id);
+    if (it == track_b_sessions_.end()) {
+      return EngineResult<SecureByteBuffer>::failure(ProtocolErrorCode::NotFound,
+                                                     "Track B session not found");
+    }
+    auto mit = it->second.completed_media.find(stream_id);
+    if (mit == it->second.completed_media.end()) {
+      return EngineResult<SecureByteBuffer>::failure(
+          ProtocolErrorCode::NotFound, "Track B ephemeral media already burned or not found");
+    }
+    const int64_t expires_at =
+        mit->second.received_at_ms + static_cast<int64_t>(mit->second.burn_after_read_sec) * 1000LL;
+    if (now_ms >= expires_at) {
+      mit->second.plaintext.wipe();
+      it->second.completed_media.erase(mit);
+      return EngineResult<SecureByteBuffer>::failure(ProtocolErrorCode::NotFound,
+                                                     "Track B ephemeral media expired");
+    }
+    plain = std::move(mit->second.plaintext);
+    it->second.completed_media.erase(mit);
+  }
+
+  teleneko::proto::track_b::BurnAckFrame ack;
+  ack.set_session_id(session_id);
+  ack.set_msg_num(0);
+  ack.set_burned_at_ms(now_ms);
+  CmdSendWireFrame cmd;
+  cmd.track = FrameTrack::TrackB;
+  cmd.msg_type = FrameMsgType::TrackBBurnAck;
+  cmd.payload = serialize_proto(ack);
+  (void)session_->submit(std::move(cmd));
+
+  notify_ui();
+  return EngineResult<SecureByteBuffer>::success(std::move(*plain));
+}
+
 size_t ClientAppEngine::sweep_expired_track_b_messages() {
   const int64_t now_ms = now_utc_ms();
   size_t total = 0;
@@ -825,6 +965,28 @@ size_t ClientAppEngine::sweep_expired_track_b_messages() {
                                   now_ms;
                          }),
           notices.end());
+      for (auto mit = entry.completed_media.begin(); mit != entry.completed_media.end();) {
+        if (mit->second.received_at_ms +
+                static_cast<int64_t>(mit->second.burn_after_read_sec) * 1000LL <=
+            now_ms) {
+          mit->second.plaintext.wipe();
+          mit = entry.completed_media.erase(mit);
+          ++total;
+        } else {
+          ++mit;
+        }
+      }
+      for (auto pit = entry.pending_media_streams.begin();
+           pit != entry.pending_media_streams.end();) {
+        if (pit->second.started_at_ms + 60'000LL <= now_ms) {
+          if (!pit->second.assembled.empty()) {
+            sodium_memzero(pit->second.assembled.data(), pit->second.assembled.size());
+          }
+          pit = entry.pending_media_streams.erase(pit);
+        } else {
+          ++pit;
+        }
+      }
     }
   }
   if (total > 0) notify_ui();
@@ -836,8 +998,17 @@ void ClientAppEngine::wipe_all_track_b_sessions() {
     std::lock_guard<std::mutex> lock(state_mutex_);
     for (auto& [sid, entry] : track_b_sessions_) {
       entry.ratchet.emergency_shutdown_wipe();
+      entry.media_key.wipe();
       entry.unread_notices.clear();
       entry.burn_acks.clear();
+      for (auto& [mid, st] : entry.pending_media_streams) {
+        if (!st.assembled.empty()) sodium_memzero(st.assembled.data(), st.assembled.size());
+      }
+      entry.pending_media_streams.clear();
+      for (auto& [mid, cm] : entry.completed_media) {
+        cm.plaintext.wipe();
+      }
+      entry.completed_media.clear();
     }
     track_b_sessions_.clear();
     track_b_pending_offers_.clear();
@@ -884,6 +1055,9 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
           32U);
       if (!root_key.has_value()) return;
 
+      auto media_key = derive_track_b_media_key(root_key->span(), accept.session_id());
+      if (!media_key.has_value()) return;
+
       auto ratchet = crypto::TrackBDoubleRatchetSession::create_initiator(
           accept.session_id(), user_id_, device_id_, it->second.peer_user_id,
           it->second.peer_device_id, SecureByteBuffer(root_key->span()), peer_eph_pub);
@@ -895,7 +1069,7 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
       track_b_sessions_.emplace(
           accept.session_id(),
           ActiveTrackBSessionEntry{accept.session_id(), peer_uid, peer_did, true,
-                                   std::move(*ratchet), {}});
+                                   std::move(*ratchet), std::move(*media_key), {}, {}, {}, {}});
     }
     notify_ui();
   } else if (push.msg_type == FrameMsgType::TrackBRatchetMessage) {
@@ -923,6 +1097,57 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
           TrackBVolatileNotice{pkt.session_id, *vid, pkt.msg_num, pkt.burn_after_read_sec, now_ms});
     }
     notify_ui();
+  } else if (push.msg_type == FrameMsgType::TrackBEphemeralMediaChunk) {
+    teleneko::proto::track_b::EphemeralMediaChunkFrame frame;
+    if (!parse_proto(push.payload, frame) || frame.stream_id().empty() ||
+        frame.nonce().size() != 24U) {
+      return;
+    }
+    std::array<uint8_t, 24> nonce{};
+    std::memcpy(nonce.data(), frame.nonce().data(), 24U);
+    const std::span<const uint8_t> ct(
+        reinterpret_cast<const uint8_t*>(frame.ciphertext().data()), frame.ciphertext().size());
+    const auto aad = build_track_b_media_chunk_aad(frame.session_id(), frame.stream_id(),
+                                                   frame.chunk_index(), frame.is_final_chunk());
+    const int64_t now_ms = now_utc_ms();
+    bool completed = false;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      auto it = track_b_sessions_.find(frame.session_id());
+      if (it == track_b_sessions_.end() || it->second.ratchet.is_wiped() ||
+          it->second.media_key.size() != 32U) {
+        return;
+      }
+      auto plain = XChaCha20Poly1305Cipher::decrypt(it->second.media_key.span(), nonce, ct, aad);
+      if (!plain.has_value()) return;
+
+      auto& stream = it->second.pending_media_streams[frame.stream_id()];
+      if (stream.next_chunk_index == 0) {
+        stream.started_at_ms = now_ms;
+      }
+      if (frame.chunk_index() != stream.next_chunk_index ||
+          stream.assembled.size() + plain->size() > kTrackBMaxEphemeralMediaBytes) {
+        if (!stream.assembled.empty()) {
+          sodium_memzero(stream.assembled.data(), stream.assembled.size());
+        }
+        it->second.pending_media_streams.erase(frame.stream_id());
+        return;
+      }
+      stream.assembled.insert(stream.assembled.end(), plain->data(), plain->data() + plain->size());
+      ++stream.next_chunk_index;
+
+      if (frame.is_final_chunk()) {
+        SecureByteBuffer final_buf(stream.assembled);
+        if (!stream.assembled.empty()) {
+          sodium_memzero(stream.assembled.data(), stream.assembled.size());
+        }
+        it->second.pending_media_streams.erase(frame.stream_id());
+        it->second.completed_media.emplace(
+            frame.stream_id(), CompletedTrackBMedia{std::move(final_buf), 30U, now_ms});
+        completed = true;
+      }
+    }
+    if (completed) notify_ui();
   } else if (push.msg_type == FrameMsgType::TrackBBurnAck) {
     teleneko::proto::track_b::BurnAckFrame ack;
     if (!parse_proto(push.payload, ack)) return;

@@ -1306,6 +1306,11 @@ ClientUiSnapshot ClientAppEngine::snapshot() const {
     for (const auto& n : entry.unread_notices) {
       snap.track_b_unread_notices.push_back(n);
     }
+    for (const auto& [stream_id, media] : entry.completed_media) {
+      snap.track_b_unread_media.push_back(TrackBVolatileMediaNotice{
+          entry.session_id, stream_id, media.plaintext.size(), media.burn_after_read_sec,
+          media.received_at_ms});
+    }
     for (const auto& ack : entry.burn_acks) {
       snap.track_b_burn_acks.push_back(ack);
     }
@@ -1380,8 +1385,17 @@ void ClientAppEngine::on_session_event(const ClientEvent& ev) {
       // Track B is strictly online-only: zeroize all active sessions & handshakes on disconnect.
       for (auto& [sid, entry] : track_b_sessions_) {
         entry.ratchet.emergency_shutdown_wipe();
+        entry.media_key.wipe();
         entry.unread_notices.clear();
         entry.burn_acks.clear();
+        for (auto& [mid, st] : entry.pending_media_streams) {
+          if (!st.assembled.empty()) sodium_memzero(st.assembled.data(), st.assembled.size());
+        }
+        entry.pending_media_streams.clear();
+        for (auto& [mid, cm] : entry.completed_media) {
+          cm.plaintext.wipe();
+        }
+        entry.completed_media.clear();
       }
       track_b_sessions_.clear();
       track_b_pending_offers_.clear();
