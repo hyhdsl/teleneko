@@ -18,7 +18,9 @@
 #include <deque>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "control_frames.pb.h"
@@ -38,6 +40,28 @@ int64_t now_utc_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
+}
+
+/// Offloads a synchronous CPU-intensive callable (e.g., Argon2id verification) onto @p pool
+/// without blocking the calling Asio I/O event loop, resuming on the caller's coroutine executor.
+template <typename Fn>
+auto offload_to_worker_pool(asio::thread_pool& pool, Fn&& fn)
+    -> asio::awaitable<std::invoke_result_t<std::decay_t<Fn>>> {
+  using Result = std::invoke_result_t<std::decay_t<Fn>>;
+  auto caller_exec = co_await asio::this_coro::executor;
+  co_return co_await asio::async_initiate<decltype(asio::use_awaitable), void(Result)>(
+      [&pool, caller_exec, work = std::forward<Fn>(fn)](auto handler) mutable {
+        auto h_ptr = std::make_shared<decltype(handler)>(std::move(handler));
+        asio::post(pool,
+                   [caller_exec, work = std::move(work), h_ptr = std::move(h_ptr)]() mutable {
+                     Result res = work();
+                     asio::post(caller_exec,
+                                [h_ptr = std::move(h_ptr), res = std::move(res)]() mutable {
+                                  std::move (*h_ptr)(std::move(res));
+                                });
+                   });
+      },
+      asio::use_awaitable);
 }
 
 // Serializes a 16-byte BinaryFrameHeader followed immediately by its protobuf payload.
@@ -226,6 +250,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
                    std::shared_ptr<AuthRateLimiter> rate_limiter,
                    std::shared_ptr<PrincipalMessageRateLimiter> msg_rate_limiter,
                    std::shared_ptr<std::atomic<size_t>> active_connections,
+                   std::shared_ptr<asio::thread_pool> auth_worker_pool,
                    uint32_t auth_timeout_sec,
                    uint32_t idle_timeout_sec)
       : strand_(asio::make_strand(socket.get_executor())),
@@ -240,6 +265,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         rate_limiter_(std::move(rate_limiter)),
         msg_rate_limiter_(std::move(msg_rate_limiter)),
         active_connections_(std::move(active_connections)),
+        auth_worker_pool_(std::move(auth_worker_pool)),
         auth_timeout_sec_(auth_timeout_sec),
         idle_timeout_sec_(idle_timeout_sec) {
     asio::error_code ep_ec;
@@ -426,9 +452,20 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         co_return false;
       }
 
-      const auto auth_res = auth_svc_.authenticate_user(
-          req.username(), req.password_proof(), req.totp_code(), req.device_id(),
-          req.device_name(), sign_pub, dh_pub, now);
+      // Offload CPU-heavy Argon2id password verification off the I/O event loop thread.
+      const auto auth_res =
+          auth_worker_pool_
+              ? co_await offload_to_worker_pool(
+                    *auth_worker_pool_,
+                    [this, username = req.username(), pwd = req.password_proof(),
+                     totp = req.totp_code(), dev_id = req.device_id(),
+                     dev_name = req.device_name(), sign_pub, dh_pub, now]() {
+                      return auth_svc_.authenticate_user(username, pwd, totp, dev_id, dev_name,
+                                                         sign_pub, dh_pub, now);
+                    })
+              : auth_svc_.authenticate_user(req.username(), req.password_proof(), req.totp_code(),
+                                            req.device_id(), req.device_name(), sign_pub, dh_pub,
+                                            now);
       if (!auth_res.ok()) {
         if (rate_limiter_) {
           rate_limiter_->record_failure(ip_key, now);
@@ -576,9 +613,26 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
                   dh_pub.begin());
 
       std::string consumed_invite_id;
-      const auto reg_res = auth_svc_.register_user_with_invite(
-          req.invite_token(), req.username(), req.password_proof(), req.device_name(),
-          sign_pub, dh_pub, now, &consumed_invite_id);
+      storage::StorageResult<auth::AuthenticatedPrincipal> reg_res =
+          storage::StorageResult<auth::AuthenticatedPrincipal>::failure(
+              ProtocolErrorCode::InternalError, "uninitialized");
+      if (auth_worker_pool_) {
+        auto pair_res = co_await offload_to_worker_pool(
+            *auth_worker_pool_,
+            [this, invite = req.invite_token(), username = req.username(),
+             pwd = req.password_proof(), dev_name = req.device_name(), sign_pub, dh_pub, now]() {
+              std::string cid;
+              auto r = auth_svc_.register_user_with_invite(invite, username, pwd, dev_name,
+                                                           sign_pub, dh_pub, now, &cid);
+              return std::make_pair(std::move(r), std::move(cid));
+            });
+        reg_res = std::move(pair_res.first);
+        consumed_invite_id = std::move(pair_res.second);
+      } else {
+        reg_res = auth_svc_.register_user_with_invite(
+            req.invite_token(), req.username(), req.password_proof(), req.device_name(), sign_pub,
+            dh_pub, now, &consumed_invite_id);
+      }
       if (!reg_res.ok()) {
         if (rate_limiter_) {
           rate_limiter_->record_failure(ip_key, now);
@@ -730,6 +784,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
   std::shared_ptr<AuthRateLimiter> rate_limiter_;
   std::shared_ptr<PrincipalMessageRateLimiter> msg_rate_limiter_;
   std::shared_ptr<std::atomic<size_t>> active_connections_;
+  std::shared_ptr<asio::thread_pool> auth_worker_pool_;
   uint32_t auth_timeout_sec_ = 15;
   uint32_t idle_timeout_sec_ = 300;
   std::string remote_ip_;
@@ -787,6 +842,8 @@ TlsFrameGateway::TlsFrameGateway(asio::io_context& io_ctx,
           std::make_shared<PrincipalMessageRateLimiter>(cfg.max_messages_per_minute)),
       active_connections_(std::make_shared<std::atomic<size_t>>(0)),
       auth_rate_limiter_(std::make_shared<AuthRateLimiter>(cfg.auth_rate_limit)),
+      auth_worker_pool_(std::make_shared<asio::thread_pool>(
+          std::max<size_t>(1U, static_cast<size_t>(cfg.auth_worker_threads)))),
       auth_timeout_sec_(cfg.auth_timeout_sec),
       idle_timeout_sec_(cfg.idle_timeout_sec),
       max_connections_(cfg.max_connections) {
@@ -839,6 +896,13 @@ void TlsFrameGateway::start() {
   asio::co_spawn(io_ctx_, accept_loop(), asio::detached);
 }
 
+TlsFrameGateway::~TlsFrameGateway() {
+  stop();
+  if (auth_worker_pool_) {
+    auth_worker_pool_->join();
+  }
+}
+
 void TlsFrameGateway::stop() {
   if (!running_) return;
   running_ = false;
@@ -874,8 +938,8 @@ asio::awaitable<void> TlsFrameGateway::accept_loop() {
     auto msg_rl = std::static_pointer_cast<PrincipalMessageRateLimiter>(message_rate_limiter_);
     auto session = std::make_shared<TlsClientSession>(
         std::move(sock), ssl_ctx_, store_, auth_svc_, track_a_, track_b_, router_, std::move(reg),
-        auth_rate_limiter_, std::move(msg_rl), active_connections_, auth_timeout_sec_,
-        idle_timeout_sec_);
+        auth_rate_limiter_, std::move(msg_rl), active_connections_, auth_worker_pool_,
+        auth_timeout_sec_, idle_timeout_sec_);
     session->start();
   }
   co_return;

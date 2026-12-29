@@ -12,7 +12,9 @@
 
 #include <asio.hpp>
 #include <asio/ssl.hpp>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <istream>
 #include <memory>
 #include <ostream>
@@ -37,6 +39,7 @@ struct ControlPlaneHttpConfig {
   std::string tls_key_pem_path;            ///< Optional PEM private key paired with `tls_cert_pem_path`.
   std::string tls_client_ca_pem_path;      ///< Optional PEM CA bundle enabling mandatory mTLS client certificate auth.
   uint32_t request_timeout_sec = 15;       ///< Max seconds to receive & respond to an HTTP/HTTPS request (anti-Slowloris).
+  std::function<std::string()> extra_metrics_provider; ///< Optional callback appending Prometheus text metrics on `GET /metrics`.
 };
 
 /**
@@ -140,6 +143,9 @@ class ControlPlaneHttpServer {
   std::string mcp_bearer_token_;                ///< Optional Bearer token scoped exclusively to `/mcp`.
   std::unique_ptr<asio::ssl::context> ssl_ctx_; ///< Optional TLS 1.3 (or mTLS) context when HTTPS is configured.
   uint32_t request_timeout_sec_ = 15;           ///< Per-connection HTTP request timeout in seconds.
+  std::function<std::string()> extra_metrics_provider_; ///< Optional Prometheus metrics exporter callback.
+  std::atomic<uint64_t> requests_total_{0};     ///< Total control-plane HTTP requests served.
+  std::atomic<uint64_t> auth_failures_total_{0};///< Total 401 Bearer authentication failures.
   bool running_ = false;                        ///< True while `accept_loop()` is active.
 };
 

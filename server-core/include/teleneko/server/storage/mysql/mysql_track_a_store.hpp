@@ -67,6 +67,8 @@ class MysqlTrackAStore final : public ITrackAStore {
 
   /// @brief Returns true if the MySQL connection was established successfully.
   bool is_connected() const noexcept { return conn_ != nullptr; }
+  /// @brief Verifies connection liveness via `mysql_ping()` and reconnects if stale.
+  bool ping_or_reconnect();
   /// @brief Returns the last connection error string if `is_connected()` is false.
   const std::string& last_connect_error() const noexcept { return connect_error_; }
 
@@ -210,6 +212,10 @@ class MysqlTrackAStore final : public ITrackAStore {
       std::string_view blocker_user_id) override;
 
  private:
+  /// @brief Opens (or re-opens) `conn_` using stored `cfg_` (caller must hold `mutex_`).
+  bool connect_unlocked();
+  /// @brief Verifies `conn_` is alive and transparently reconnects when outside a transaction.
+  bool ensure_connected_unlocked();
   /// @brief Escapes and single-quotes a UTF-8 string using `mysql_real_escape_string` (caller must hold `mutex_`).
   std::string quote_str_unlocked(std::string_view s) const;
   /// @brief Encodes raw binary bytes as a MySQL hex literal (`X'...'` or `X''`).
@@ -217,8 +223,10 @@ class MysqlTrackAStore final : public ITrackAStore {
   /// @brief Executes a single SQL statement while `mutex_` is held and returns a `StorageStatus`.
   StorageStatus exec_unlocked(const std::string& sql);
 
+  MysqlConnectionConfig cfg_; ///< Saved connection & TLS/mTLS parameters for automatic reconnect.
   std::mutex mutex_;          ///< Serializes all queries and transactions on `conn_`.
   MYSQL* conn_ = nullptr;     ///< Owned MariaDB/MySQL C client connection handle.
+  bool in_transaction_ = false; ///< True between `START TRANSACTION` and `COMMIT`/`ROLLBACK`.
   std::string connect_error_; ///< Diagnostic captured if `mysql_real_connect()` failed.
 };
 

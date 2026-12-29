@@ -1,0 +1,74 @@
+# Teleneko Server — Production Configuration Reference (TOML)
+# Precedence: CLI flags > TELENEKO_* environment variables > this TOML file > built-in defaults.
+# Store this file at /etc/teleneko/server.toml with mode 0640 (root:teleneko).
+
+[storage]
+# Local SQLite3 Track A database (used when mysql_host is empty).
+db_path = "/var/lib/teleneko/track_a.db"
+# Root directory for Track A content-addressed encrypted media blobs.
+media_root = "/var/lib/teleneko/media"
+
+# Optional MySQL 8.0+ backend (uncomment mysql_host to switch from SQLite to MySQL).
+# mysql_host = "127.0.0.1"
+# mysql_port = 3306
+# mysql_user = "teleneko"
+# mysql_password = ""           # Prefer TELENEKO_MYSQL_PASSWORD env var in production
+# mysql_db = "teleneko"
+# Enforce TLS for server-to-MySQL transport (strongly recommended for non-loopback DB hosts).
+mysql_require_tls = true
+# mysql_ssl_ca_pem = "/etc/teleneko/certs/mysql-ca.pem"
+# mysql_ssl_cert_pem = "/etc/teleneko/certs/mysql-client.pem"
+# mysql_ssl_key_pem = "/etc/teleneko/certs/mysql-client.key"
+mysql_ssl_verify_server_cert = true
+
+[tls]
+# Mandatory TLS 1.3 binary frame gateway for Track A and Track B clients.
+bind = "0.0.0.0"
+port = 9443
+cert_pem = "/etc/teleneko/certs/server-fullchain.pem"
+key_pem = "/etc/teleneko/certs/server-privkey.pem"
+# Anti-Slowloris handshake + initial auth timeout (seconds).
+auth_timeout_sec = 15
+# Authenticated stream idle read timeout (seconds; 0 disables).
+idle_timeout_sec = 300
+# Hard concurrent TCP/TLS connection cap (0 = unlimited).
+max_connections = 4096
+# Sliding 60s per-principal message/reaction burst cap (0 = unlimited).
+max_messages_per_minute = 120
+# Bounded worker threads offloading CPU-heavy Argon2id login/registration off the I/O loop.
+auth_worker_threads = 2
+
+[control_plane]
+# Operator control plane (/healthz, /metrics, /v1/review/*, /mcp). Keep on loopback or mTLS.
+bind = "127.0.0.1"
+port = 8443
+# Prefer separate least-privilege tokens over a single shared bearer_token.
+# Supply via TELENEKO_CONTROL_REVIEW_TOKEN and TELENEKO_CONTROL_MCP_TOKEN in production.
+# review_bearer_token = ""
+# mcp_bearer_token = ""
+# Optional TLS 1.3 HTTPS & mandatory mTLS client certificate CA for control plane:
+# tls_cert_pem = "/etc/teleneko/certs/control-fullchain.pem"
+# tls_key_pem = "/etc/teleneko/certs/control-privkey.pem"
+# tls_client_ca_pem = "/etc/teleneko/certs/control-client-ca.pem"
+
+[maintenance]
+# Periodic Track A retention pruning, CAS media GC, and Merkle checkpoint sealing.
+enabled = true
+interval_sec = 300
+
+[keys]
+# Persistent 0600 Ed25519 signing key for Track A Merkle checkpoints.
+checkpoint_key_file = "/var/lib/teleneko/keys/checkpoint_ed25519.key"
+# Persistent 0600 32-byte KEK encrypting user TOTP secrets at rest.
+totp_kek_file = "/var/lib/teleneko/keys/totp_kek.key"
+
+[logging]
+format = "jsonl"
+level = "info"
+file = "/var/log/teleneko/server.jsonl"
+max_size_mb = 50
+max_files = 5
+
+[hardening]
+# Production MUST keep this false so RLIMIT_CORE=0, PR_SET_DUMPABLE=0, and PR_SET_NO_NEW_PRIVS=1 are enforced.
+allow_unhardened_dev = false

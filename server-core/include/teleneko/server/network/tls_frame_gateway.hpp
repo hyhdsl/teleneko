@@ -36,6 +36,7 @@ struct TlsGatewayConfig {
   uint32_t idle_timeout_sec = 300;         ///< Max idle read seconds on an authenticated stream (0 disables).
   uint32_t max_connections = 4096;         ///< Max simultaneous active TCP/TLS sessions (`0` = unlimited).
   uint32_t max_messages_per_minute = 120;  ///< Sliding 60s per-principal cap on sends/reactions (`0` = unlimited).
+  uint32_t auth_worker_threads = 2;        ///< Bounded worker threads for offloading CPU-heavy Argon2id login/registration.
   AuthRateLimitConfig auth_rate_limit{};   ///< Sliding-window login/TOTP failure rate-limit thresholds.
 };
 
@@ -86,6 +87,11 @@ class TlsFrameGateway {
                   TrackIsolationRouter& router);
 
   /**
+   * @brief Joins the bounded authentication worker pool cleanly on destruction.
+   */
+  ~TlsFrameGateway();
+
+  /**
    * @brief Starts the asynchronous TLS accept loop (idempotent if already running).
    */
   void start();
@@ -125,6 +131,7 @@ class TlsFrameGateway {
   std::shared_ptr<void> message_rate_limiter_; ///< Sliding-window per-principal message/reaction burst limiter.
   std::shared_ptr<std::atomic<size_t>> active_connections_; ///< Live accepted connection counter for `max_connections_`.
   std::shared_ptr<AuthRateLimiter> auth_rate_limiter_; ///< Shared sliding-window auth rate limiter.
+  std::shared_ptr<asio::thread_pool> auth_worker_pool_; ///< Bounded pool offloading Argon2id verification from `io_ctx_`.
   uint32_t auth_timeout_sec_ = 15;         ///< Handshake + initial authentication timeout in seconds.
   uint32_t idle_timeout_sec_ = 300;        ///< Authenticated stream idle read timeout in seconds.
   uint32_t max_connections_ = 4096;        ///< Maximum concurrent active TCP/TLS sessions (`0` = unlimited).

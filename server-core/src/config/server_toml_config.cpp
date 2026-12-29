@@ -56,6 +56,9 @@ bool load_server_config_toml(const std::filesystem::path& path,
   if (auto v = parsed.get_u32("tls.max_messages_per_minute")) {
     out_cfg.tls_max_messages_per_minute = *v;
   }
+  if (auto v = parsed.get_u32("tls.auth_worker_threads")) {
+    out_cfg.tls_auth_worker_threads = *v;
+  }
 
   // [maintenance] section for automated Track A retention pruning & Merkle checkpoints.
   if (auto v = parsed.get_bool("maintenance.enabled")) out_cfg.maintenance_enabled = *v;
