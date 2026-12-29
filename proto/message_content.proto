@@ -48,6 +48,15 @@ message ForwardOriginInfo {
   int64 origin_created_at_ms = 3;// Optional original message UTC timestamp
 }
 
+// Optional detached OpenPGP/GPG signature proving authorship by the sender's
+// long-term personal PGP identity (e.g. hardware token or offline GPG key).
+// Carried inside E2EE plaintext (or group announcements) so the server never
+// observes whether a specific message was GPG-signed.
+message GpgSignatureInfo {
+  string key_fingerprint = 1;    // 40-hex (v4) or 64-hex (v5/v6) OpenPGP key fingerprint
+  string armored_signature = 2;  // Detached ASCII-armored PGP signature block (<= 16 KiB)
+}
+
 // Versioned canonical plaintext payload encrypted inside Track A and Track B
 // message ciphertexts. Provides a unified content I/O standard across all
 // frontends (TUI, GUI, bots, and future clients).
@@ -63,4 +72,5 @@ message MessageContentPayload {
   bool mention_all = 9;                        // True for @all / @全体成员 (group chats only; daily quota)
   ReplyQuotePreview reply_quote = 10;          // Optional quoted message preview
   ForwardOriginInfo forward_origin = 11;       // Optional E2EE forward attribution
+  GpgSignatureInfo gpg_signature = 12;         // Optional detached personal OpenPGP/GPG signature
 }

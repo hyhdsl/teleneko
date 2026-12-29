@@ -6,6 +6,7 @@
 #include "teleneko/shared/protocol/message_content_codec.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 
 #include "message_content.pb.h"
@@ -40,6 +41,70 @@ bool is_safe_filename(const std::string& name) noexcept {
 }
 
 }  // namespace
+
+bool MessageContentCodec::is_valid_gpg_fingerprint(std::string_view fpr) noexcept {
+  if (fpr.size() != 40U && fpr.size() != 64U) {
+    return false;
+  }
+  for (const char ch : fpr) {
+    if (!std::isxdigit(static_cast<unsigned char>(ch))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string MessageContentCodec::normalize_gpg_fingerprint(std::string_view fpr) {
+  std::string out(fpr);
+  for (char& ch : out) {
+    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+  }
+  return out;
+}
+
+bool MessageContentCodec::is_valid_gpg_public_key_armored(std::string_view armored) noexcept {
+  if (armored.empty() || armored.size() > kMaxGpgPublicKeyBytes) {
+    return false;
+  }
+  static constexpr std::string_view kBegin = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
+  static constexpr std::string_view kEnd = "-----END PGP PUBLIC KEY BLOCK-----";
+  const size_t begin_pos = armored.find(kBegin);
+  const size_t end_pos = armored.find(kEnd);
+  return begin_pos != std::string_view::npos && end_pos != std::string_view::npos &&
+         end_pos > begin_pos;
+}
+
+bool MessageContentCodec::is_valid_gpg_signature_armored(std::string_view armored) noexcept {
+  if (armored.empty() || armored.size() > kMaxGpgSignatureBytes) {
+    return false;
+  }
+  static constexpr std::string_view kBegin = "-----BEGIN PGP SIGNATURE-----";
+  static constexpr std::string_view kEnd = "-----END PGP SIGNATURE-----";
+  const size_t begin_pos = armored.find(kBegin);
+  const size_t end_pos = armored.find(kEnd);
+  return begin_pos != std::string_view::npos && end_pos != std::string_view::npos &&
+         end_pos > begin_pos;
+}
+
+std::string MessageContentCodec::canonical_gpg_signable_text(
+    const StructuredMessageContent& content) {
+  // Deterministic LF-normalized canonical document signed by external GPG keys.
+  std::string out = "teleneko.v1.gpg.content\n";
+  out += "version=" + std::to_string(content.content_version) + "\n";
+  out += "kind=" + std::to_string(static_cast<uint32_t>(content.kind)) + "\n";
+  std::vector<std::string> shas;
+  shas.reserve(content.attachments.size());
+  for (const auto& att : content.attachments) {
+    shas.push_back(att.sha256_hex);
+  }
+  std::sort(shas.begin(), shas.end());
+  for (const auto& sha : shas) {
+    out += "attachment=" + sha + "\n";
+  }
+  out += "\n";
+  out += content.body;
+  return out;
+}
 
 bool MessageContentCodec::validate(const StructuredMessageContent& content,
                                    std::string* error_out) noexcept {
@@ -124,6 +189,14 @@ bool MessageContentCodec::validate(const StructuredMessageContent& content,
       return set_error(error_out, "forward_origin.origin_sender_hint exceeds 128 bytes");
     }
   }
+  if (content.gpg_signature.has_value()) {
+    if (!is_valid_gpg_fingerprint(content.gpg_signature->key_fingerprint)) {
+      return set_error(error_out, "gpg_signature.key_fingerprint must be 40 or 64 hex characters");
+    }
+    if (!is_valid_gpg_signature_armored(content.gpg_signature->armored_signature)) {
+      return set_error(error_out, "gpg_signature.armored_signature must be a valid PGP signature block (<= 16 KiB)");
+    }
+  }
   return true;
 }
 
@@ -153,6 +226,11 @@ std::optional<std::vector<uint8_t>> MessageContentCodec::encode(
     fo->set_is_forwarded(content.forward_origin->is_forwarded);
     fo->set_origin_sender_hint(content.forward_origin->origin_sender_hint);
     fo->set_origin_created_at_ms(content.forward_origin->origin_created_at_ms);
+  }
+  if (content.gpg_signature.has_value()) {
+    auto* gs = pb.mutable_gpg_signature();
+    gs->set_key_fingerprint(normalize_gpg_fingerprint(content.gpg_signature->key_fingerprint));
+    gs->set_armored_signature(content.gpg_signature->armored_signature);
   }
 
   for (const auto& att : content.attachments) {
@@ -213,6 +291,12 @@ std::optional<StructuredMessageContent> MessageContentCodec::decode(
         .is_forwarded = pb.forward_origin().is_forwarded(),
         .origin_sender_hint = pb.forward_origin().origin_sender_hint(),
         .origin_created_at_ms = pb.forward_origin().origin_created_at_ms(),
+    };
+  }
+  if (pb.has_gpg_signature()) {
+    out.gpg_signature = GpgSignature{
+        .key_fingerprint = pb.gpg_signature().key_fingerprint(),
+        .armored_signature = pb.gpg_signature().armored_signature(),
     };
   }
 

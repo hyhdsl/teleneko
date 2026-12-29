@@ -167,7 +167,9 @@ class MysqlTrackAStore final : public ITrackAStore {
   StorageStatus update_user_profile(std::string_view user_id,
                                     std::string_view display_name,
                                     std::string_view avatar_sha256,
-                                    std::string_view bio) override;
+                                    std::string_view bio,
+                                    std::string_view gpg_key_fingerprint,
+                                    std::string_view gpg_public_key_armored) override;
   StorageStatus rename_chat(std::string_view chat_id, std::string_view new_title) override;
   StorageStatus transfer_chat_ownership_atomic(std::string_view chat_id,
                                                std::string_view from_owner_id,

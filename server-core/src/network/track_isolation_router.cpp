@@ -1154,7 +1154,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       return make_error(ProtocolErrorCode::BadFrameHeader, "malformed UserProfileUpdateRequest");
     }
     const auto res = track_a_.update_user_profile(
-        principal.principal_id, req.display_name(), req.avatar_sha256(), req.bio());
+        principal.principal_id, req.display_name(), req.avatar_sha256(), req.bio(),
+        req.gpg_key_fingerprint(), req.gpg_public_key_armored(), now_ms);
     if (!res.ok()) {
       return make_error(res.status.code, res.status.message);
     }
@@ -1164,6 +1165,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     resp.set_display_name(res.value->display_name);
     resp.set_avatar_sha256(res.value->avatar_sha256);
     resp.set_bio(res.value->bio);
+    resp.set_gpg_key_fingerprint(res.value->gpg_key_fingerprint);
+    resp.set_gpg_public_key_armored(res.value->gpg_public_key_armored);
     std::string wire;
     resp.SerializeToString(&wire);
     return RoutedFrameResponse{
@@ -1191,6 +1194,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     resp.set_display_name(res.value->display_name);
     resp.set_avatar_sha256(res.value->avatar_sha256);
     resp.set_bio(res.value->bio);
+    resp.set_gpg_key_fingerprint(res.value->gpg_key_fingerprint);
+    resp.set_gpg_public_key_armored(res.value->gpg_public_key_armored);
     std::string wire;
     resp.SerializeToString(&wire);
     return RoutedFrameResponse{

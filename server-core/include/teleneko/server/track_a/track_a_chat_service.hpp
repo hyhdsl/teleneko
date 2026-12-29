@@ -334,13 +334,20 @@ class TrackAChatService {
                                          int64_t now_ms);
 
   /**
-   * @brief Updates a registered user's public profile (`display_name`, `avatar_sha256`, `bio`).
+   * @brief Updates a registered user's public profile and optional hosted OpenPGP public key.
+   *
+   * When @p gpg_key_fingerprint or @p gpg_public_key_armored is supplied, both must be valid
+   * (or both empty to clear). Any change to the hosted GPG key appends a `USER_GPG_KEY_UPDATED`
+   * entry to `audit_logs`.
    */
   storage::StorageResult<storage::UserRecord> update_user_profile(
       std::string_view user_id,
       std::string_view display_name,
       std::string_view avatar_sha256,
-      std::string_view bio);
+      std::string_view bio,
+      std::string_view gpg_key_fingerprint = {},
+      std::string_view gpg_public_key_armored = {},
+      int64_t now_ms = 0);
 
   /**
    * @brief Retrieves a registered user's public profile by `user_id` or `username`.
