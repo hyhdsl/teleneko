@@ -1,8 +1,15 @@
+# syntax=docker/dockerfile:1
 FROM debian:12-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Preserve downloaded .deb archives in BuildKit's apt cache mount across rebuilds.
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     cmake \
     ninja-build \
@@ -20,7 +27,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libmariadb-dev \
     libspdlog-dev \
     libcli11-dev \
-    libgtest-dev \
-    && rm -rf /var/lib/apt/lists/*
+    libgtest-dev
 
 WORKDIR /workspace
