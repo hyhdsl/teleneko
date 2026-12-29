@@ -29,7 +29,7 @@ namespace teleneko::server::storage {
 /**
  * @brief Outcome status returned by Track A storage operations.
  */
-struct StorageStatus {
+struct [[nodiscard]] StorageStatus {
   shared::protocol::ProtocolErrorCode code = shared::protocol::ProtocolErrorCode::Ok;  ///< Canonical protocol/storage error code.
   std::string message;  ///< Human-readable diagnostic message (empty on success).
 
@@ -49,7 +49,7 @@ struct StorageStatus {
  * @tparam T  Domain record or scalar returned on success.
  */
 template <typename T>
-struct StorageResult {
+struct [[nodiscard]] StorageResult {
   StorageStatus status;     ///< Operation outcome status.
   std::optional<T> value;   ///< Populated value when `status.ok()` is true.
 

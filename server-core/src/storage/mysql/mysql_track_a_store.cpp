@@ -833,7 +833,10 @@ StorageResult<uint64_t> MysqlTrackAStore::increment_chat_epoch(std::string_view 
     return StorageResult<uint64_t>::failure(ProtocolErrorCode::NotFound, "chat not found");
   }
   const uint64_t epoch = field_u64(row, 0);
-  (void)exec_unlocked("COMMIT");
+  if (auto cst = exec_unlocked("COMMIT"); !cst.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return StorageResult<uint64_t>::failure(cst.code, cst.message);
+  }
   return StorageResult<uint64_t>::success(epoch);
 }
 
@@ -913,7 +916,10 @@ StorageResult<uint64_t> MysqlTrackAStore::append_message(const TrackAMessageReco
     (void)exec_unlocked("ROLLBACK");
     return StorageResult<uint64_t>::failure(st.code, st.message);
   }
-  (void)exec_unlocked("COMMIT");
+  if (auto cst = exec_unlocked("COMMIT"); !cst.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return StorageResult<uint64_t>::failure(cst.code, cst.message);
+  }
   return StorageResult<uint64_t>::success(next_seq);
 }
 
@@ -1205,7 +1211,10 @@ StorageResult<uint64_t> MysqlTrackAStore::prune_expired_messages(std::string_vie
     return StorageResult<uint64_t>::failure(st.code, st.message);
   }
   const uint64_t deleted = static_cast<uint64_t>(mysql_affected_rows(conn_));
-  (void)exec_unlocked("COMMIT");
+  if (auto cst = exec_unlocked("COMMIT"); !cst.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return StorageResult<uint64_t>::failure(cst.code, cst.message);
+  }
   return StorageResult<uint64_t>::success(deleted);
 }
 
@@ -1339,7 +1348,10 @@ StorageResult<std::vector<MediaBlobRecord>> MysqlTrackAStore::collect_and_delete
                         quote_str_unlocked(b.sha256_hex) + " AND visibility_state='PURGEABLE'");
     (void)exec_unlocked("DELETE FROM media_blobs WHERE sha256_hex=" + quote_str_unlocked(b.sha256_hex));
   }
-  (void)exec_unlocked("COMMIT");
+  if (auto cst = exec_unlocked("COMMIT"); !cst.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return StorageResult<std::vector<MediaBlobRecord>>::failure(cst.code, cst.message);
+  }
   return StorageResult<std::vector<MediaBlobRecord>>::success(std::move(out));
 }
 

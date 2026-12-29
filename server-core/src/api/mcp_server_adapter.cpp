@@ -8,6 +8,8 @@
  */
 #include "teleneko/server/api/mcp_server_adapter.hpp"
 
+#include <cstdio>
+
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
 
 namespace teleneko::server::api {
@@ -123,9 +125,14 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
         };
       }
       // Unconditionally append an audit_logs entry attributed to actor_kind = "mcp".
-      (void)track_a_.record_audit_event(
-          mcp_actor_id, "mcp", "MCP_TRACK_A_GET_CHAT_INFO",
-          chat_id, std::nullopt, "{}", now_ms);
+      if (auto audit_st = track_a_.record_audit_event(
+              mcp_actor_id, "mcp", "MCP_TRACK_A_GET_CHAT_INFO",
+              chat_id, std::nullopt, "{}", now_ms);
+          !audit_st.ok()) {
+        std::fprintf(stderr,
+                     "[teleneko][warn] failed to record MCP_TRACK_A_GET_CHAT_INFO audit event: %s\n",
+                     audit_st.message.c_str());
+      }
       return make_tool_result({
           {"chat_id", chat.value->chat_id},
           {"chat_type", chat.value->chat_type},
@@ -144,9 +151,14 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
         };
       }
       // Unconditionally append an audit_logs entry attributed to actor_kind = "mcp".
-      (void)track_a_.record_audit_event(
-          mcp_actor_id, "mcp", "MCP_TRACK_A_LATEST_CHECKPOINT",
-          chat_id, (*ckpt.value)->checkpoint_id, "{}", now_ms);
+      if (auto audit_st = track_a_.record_audit_event(
+              mcp_actor_id, "mcp", "MCP_TRACK_A_LATEST_CHECKPOINT",
+              chat_id, (*ckpt.value)->checkpoint_id, "{}", now_ms);
+          !audit_st.ok()) {
+        std::fprintf(stderr,
+                     "[teleneko][warn] failed to record MCP_TRACK_A_LATEST_CHECKPOINT audit event: %s\n",
+                     audit_st.message.c_str());
+      }
       return make_tool_result({
           {"checkpoint_id", (*ckpt.value)->checkpoint_id},
           {"checkpoint_seq", (*ckpt.value)->checkpoint_seq},

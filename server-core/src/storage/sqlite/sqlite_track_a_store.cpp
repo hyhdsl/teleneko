@@ -916,7 +916,10 @@ StorageResult<uint64_t> SqliteTrackAStore::increment_chat_epoch(std::string_view
   if (sqlite3_step(s.stmt) == SQLITE_ROW) {
     new_epoch = static_cast<uint64_t>(sqlite3_column_int64(s.stmt, 0));
   }
-  (void)exec_sql_unlocked("COMMIT;");
+  if (auto cst = exec_sql_unlocked("COMMIT;"); !cst.ok()) {
+    (void)exec_sql_unlocked("ROLLBACK;");
+    return StorageResult<uint64_t>::failure(cst.code, cst.message);
+  }
   return StorageResult<uint64_t>::success(new_epoch);
 }
 
@@ -1045,7 +1048,10 @@ StorageResult<uint64_t> SqliteTrackAStore::append_message(const TrackAMessageRec
     }
   }
 
-  (void)exec_sql_unlocked("COMMIT;");
+  if (auto cst = exec_sql_unlocked("COMMIT;"); !cst.ok()) {
+    (void)exec_sql_unlocked("ROLLBACK;");
+    return StorageResult<uint64_t>::failure(cst.code, cst.message);
+  }
   return StorageResult<uint64_t>::success(next_seq);
 }
 
@@ -1403,7 +1409,10 @@ StorageStatus SqliteTrackAStore::recall_message_atomic(const RecallEventRecord& 
     (void)sqlite3_step(upd_media.stmt);
   }
 
-  (void)exec_sql_unlocked("COMMIT;");
+  if (auto cst = exec_sql_unlocked("COMMIT;"); !cst.ok()) {
+    (void)exec_sql_unlocked("ROLLBACK;");
+    return cst;
+  }
   return StorageStatus::success();
 }
 
@@ -1474,7 +1483,10 @@ StorageResult<uint64_t> SqliteTrackAStore::prune_expired_messages(std::string_vi
     deleted = static_cast<uint64_t>(sqlite3_changes(db_));
   }
 
-  (void)exec_sql_unlocked("COMMIT;");
+  if (auto cst = exec_sql_unlocked("COMMIT;"); !cst.ok()) {
+    (void)exec_sql_unlocked("ROLLBACK;");
+    return StorageResult<uint64_t>::failure(cst.code, cst.message);
+  }
   return StorageResult<uint64_t>::success(deleted);
 }
 
@@ -1651,7 +1663,10 @@ StorageResult<std::vector<MediaBlobRecord>> SqliteTrackAStore::collect_and_delet
     }
   }
 
-  (void)exec_sql_unlocked("COMMIT;");
+  if (auto cst = exec_sql_unlocked("COMMIT;"); !cst.ok()) {
+    (void)exec_sql_unlocked("ROLLBACK;");
+    return StorageResult<std::vector<MediaBlobRecord>>::failure(cst.code, cst.message);
+  }
   return StorageResult<std::vector<MediaBlobRecord>>::success(std::move(candidates));
 }
 

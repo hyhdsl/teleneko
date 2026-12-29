@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <deque>
 #include <mutex>
 #include <stdexcept>
@@ -590,10 +591,15 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       }
 
       principal_ = *reg_res.value;
-      (void)track_a_.record_audit_event(
-          principal_.principal_id, "user", "USER_REGISTERED_WITH_INVITE",
-          std::nullopt, consumed_invite_id,
-          "{\"username\":\"" + req.username() + "\"}", now);
+      if (auto audit_st = track_a_.record_audit_event(
+              principal_.principal_id, "user", "USER_REGISTERED_WITH_INVITE",
+              std::nullopt, consumed_invite_id,
+              "{\"username\":\"" + req.username() + "\"}", now);
+          !audit_st.ok()) {
+        std::fprintf(stderr,
+                     "[teleneko][warn] failed to record USER_REGISTERED_WITH_INVITE audit event: %s\n",
+                     audit_st.message.c_str());
+      }
 
       const auto pol = store_.get_policy();
       teleneko::proto::control::RegisterWithInviteResponse resp;

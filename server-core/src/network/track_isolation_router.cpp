@@ -10,6 +10,7 @@
 #include "teleneko/server/network/track_isolation_router.hpp"
 
 #include <algorithm>
+#include <cstdio>
 
 #include "control_frames.pb.h"
 #include "media_frames.pb.h"
@@ -137,8 +138,12 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         return make_error(rc, shared::protocol::error_code_name(rc));
       }
       // Forward the offer frame to the bound peer immediately in RAM.
-      (void)track_b_.forward_frame(offer.session_id(), sender, FrameMsgType::TrackBSessionOffer,
-                                   std::vector<uint8_t>(payload.begin(), payload.end()));
+      const auto fwd_rc = track_b_.forward_frame(
+          offer.session_id(), sender, FrameMsgType::TrackBSessionOffer,
+          std::vector<uint8_t>(payload.begin(), payload.end()));
+      if (fwd_rc != ProtocolErrorCode::Ok) {
+        return make_error(fwd_rc, shared::protocol::error_code_name(fwd_rc));
+      }
       return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
     }
 
@@ -313,9 +318,13 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     if (!st.ok()) {
       return make_error(st.code, st.message, false, header.request_id);
     }
-    (void)track_a_.record_audit_event(
-        principal.principal_id, "user", "USER_PASSWORD_CHANGED",
-        std::nullopt, principal.principal_id, "{}", now_ms);
+    if (auto audit_st = track_a_.record_audit_event(
+            principal.principal_id, "user", "USER_PASSWORD_CHANGED",
+            std::nullopt, principal.principal_id, "{}", now_ms);
+        !audit_st.ok()) {
+      std::fprintf(stderr, "[teleneko][warn] failed to record USER_PASSWORD_CHANGED audit event: %s\n",
+                   audit_st.message.c_str());
+    }
     teleneko::proto::control::ChangePasswordResponse resp;
     resp.set_user_id(principal.principal_id);
     resp.set_updated_at_ms(now_ms);
