@@ -30,6 +30,7 @@
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
 #include "teleneko/shared/identity/rbac_permission_mask.hpp"
+#include "media_frames.pb.h"
 #include "track_a_frames.pb.h"
 #include "track_b_frames.pb.h"
 
@@ -244,7 +245,31 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
   EXPECT_EQ(alice_login->user_id(), alice_id);
   EXPECT_EQ(bob_login->user_id(), bob_id);
 
-  // --- 1. Track A E2E: Send -> Sync -> Recall -> Tombstone ---
+  // --- 1. Track A E2E: Media Upload -> Send -> Live Push -> Media Download -> Checkpoint Fetch -> Recall -> Sync ---
+  const std::vector<uint8_t> encrypted_media_blob = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04};
+  std::string uploaded_sha256;
+  {
+    teleneko::proto::media::MediaUploadChunkRequest up_req;
+    up_req.set_chat_id(chat_a_id);
+    up_req.set_epoch(1);
+    up_req.set_mime_hint("application/octet-stream");
+    up_req.set_chunk_data(encrypted_media_blob.data(), encrypted_media_blob.size());
+    std::string up_wire;
+    ASSERT_TRUE(up_req.SerializeToString(&up_wire));
+    ASSERT_TRUE(alice_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAMediaUploadChunk,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(up_wire.data()), up_wire.size())));
+    const auto up_ack_frame = alice_cli.read_frame();
+    ASSERT_TRUE(up_ack_frame.has_value());
+    ASSERT_EQ(up_ack_frame->header.msg_type, FrameMsgType::TrackAMediaUploadAck);
+    teleneko::proto::media::MediaUploadChunkAck up_ack;
+    ASSERT_TRUE(up_ack.ParseFromArray(up_ack_frame->payload.data(),
+                                      static_cast<int>(up_ack_frame->payload.size())));
+    EXPECT_TRUE(up_ack.upload_complete());
+    ASSERT_EQ(up_ack.sha256_hex().size(), 64U);
+    uploaded_sha256 = up_ack.sha256_hex();
+  }
+
   const std::string msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
   TrackAEpochState alice_epoch(chat_a_id, 1, SecureByteBuffer::random(32));
   const std::string body = "Hello over live TLS 1.3 Track A!";
@@ -259,6 +284,7 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
   send_req.set_message_id(msg_id);
   send_req.set_epoch(1);
   send_req.set_created_at_ms(now);
+  send_req.add_media_sha256_refs(uploaded_sha256);
   auto* pe = send_req.mutable_envelope();
   pe->set_ciphertext(env->ciphertext.data(), env->ciphertext.size());
   pe->set_content_nonce(env->content_nonce.data(), env->content_nonce.size());
@@ -270,7 +296,7 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
     const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
         chat_a_id, msg_id, alice_id, alice_login->device_id(), 1, now, env->ciphertext,
         env->content_nonce, env->wrapped_dek_group, env->group_wrap_nonce,
-        env->wrapped_dek_audit, 1, {});
+        env->wrapped_dek_audit, 1, {uploaded_sha256});
     const auto sig = teleneko::shared::crypto::ed25519_sign(pre, alice_sign.secret_key);
     ASSERT_TRUE(sig.has_value());
     send_req.set_sig_sender(sig->data(), sig->size());
@@ -302,6 +328,55 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
   EXPECT_EQ(pushed_item.message_id(), msg_id);
   EXPECT_EQ(pushed_item.chat_seq(), send_ack.chat_seq());
   EXPECT_EQ(pushed_item.merkle_leaf_hash(), send_ack.merkle_leaf_hash());
+
+  // P0: Bob downloads the attached encrypted CAS media blob live over TLS 1.3
+  {
+    teleneko::proto::media::MediaDownloadRequest dl_req;
+    dl_req.set_chat_id(chat_a_id);
+    dl_req.set_sha256_hex(uploaded_sha256);
+    dl_req.set_offset(0);
+    dl_req.set_max_bytes(4096);
+    std::string dl_wire;
+    ASSERT_TRUE(dl_req.SerializeToString(&dl_wire));
+    ASSERT_TRUE(bob_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAMediaDownloadRequest,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(dl_wire.data()), dl_wire.size())));
+    const auto dl_frame = bob_cli.read_frame();
+    ASSERT_TRUE(dl_frame.has_value());
+    ASSERT_EQ(dl_frame->header.msg_type, FrameMsgType::TrackAMediaDownloadChunk);
+    teleneko::proto::media::MediaDownloadChunkResponse dl_resp;
+    ASSERT_TRUE(dl_resp.ParseFromArray(dl_frame->payload.data(),
+                                       static_cast<int>(dl_frame->payload.size())));
+    EXPECT_TRUE(dl_resp.is_final_chunk());
+    EXPECT_EQ(dl_resp.total_size_bytes(), encrypted_media_blob.size());
+    EXPECT_EQ(std::vector<uint8_t>(dl_resp.chunk_data().begin(), dl_resp.chunk_data().end()),
+              encrypted_media_blob);
+  }
+
+  // P0: Create a signed Merkle checkpoint and fetch it live over TLS 1.3 via TrackACheckpointFetch
+  {
+    std::array<uint8_t, 32> leaf{};
+    std::copy_n(reinterpret_cast<const uint8_t*>(send_ack.merkle_leaf_hash().data()), 32, leaf.begin());
+    ASSERT_TRUE(track_a.create_signed_checkpoint(chat_a_id, 1, 1, {leaf}, now + 50).ok());
+
+    teleneko::proto::track_a::CheckpointFetchRequest ck_req;
+    ck_req.set_chat_id(chat_a_id);
+    std::string ck_wire;
+    ASSERT_TRUE(ck_req.SerializeToString(&ck_wire));
+    ASSERT_TRUE(bob_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackACheckpointFetch,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(ck_wire.data()), ck_wire.size())));
+    const auto ck_frame = bob_cli.read_frame();
+    ASSERT_TRUE(ck_frame.has_value());
+    ASSERT_EQ(ck_frame->header.msg_type, FrameMsgType::TrackACheckpointFetch);
+    teleneko::proto::track_a::MerkleCheckpointPayload ck_resp;
+    ASSERT_TRUE(ck_resp.ParseFromArray(ck_frame->payload.data(),
+                                       static_cast<int>(ck_frame->payload.size())));
+    EXPECT_EQ(ck_resp.chat_id(), chat_a_id);
+    EXPECT_EQ(ck_resp.range_start_seq(), 1U);
+    EXPECT_EQ(ck_resp.range_end_seq(), 1U);
+    EXPECT_EQ(ck_resp.server_sig().size(), 64U);
+  }
 
   // Alice recalls message over TLS 1.3
   teleneko::proto::track_a::RecallMessageRequest rec_req;
@@ -417,6 +492,51 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
   const auto burned_pt = bob_ratchet->read_and_burn(*vid, now + 100);
   ASSERT_TRUE(burned_pt.has_value());
   EXPECT_EQ(std::string(reinterpret_cast<const char*>(burned_pt->data()), burned_pt->size()), secret_text);
+
+  // P1: Bob sends TrackBBurnAck over TLS 1.3 and Alice receives it live in RAM
+  {
+    teleneko::proto::track_b::BurnAckFrame burn_ack;
+    burn_ack.set_session_id(sid);
+    burn_ack.set_msg_num(rx_pkt.msg_num);
+    burn_ack.set_burned_at_ms(now + 100);
+    std::string burn_wire;
+    ASSERT_TRUE(burn_ack.SerializeToString(&burn_wire));
+    ASSERT_TRUE(bob_cli.send_frame(
+        FrameTrack::TrackB, FrameMsgType::TrackBBurnAck,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(burn_wire.data()), burn_wire.size())));
+    ASSERT_TRUE(bob_cli.read_frame().has_value());  // heartbeat ack
+    const auto alice_burn_push = alice_cli.read_frame();
+    ASSERT_TRUE(alice_burn_push.has_value());
+    EXPECT_EQ(alice_burn_push->header.track, FrameTrack::TrackB);
+    EXPECT_EQ(alice_burn_push->header.msg_type, FrameMsgType::TrackBBurnAck);
+  }
+
+  // P1: Online ControlDeviceRevoke revokes Alice's secondary device and immediately kicks its live TLS session
+  {
+    TlsBinaryClient alice_dev2(ccfg);
+    std::string dev2_err;
+    ASSERT_TRUE(alice_dev2.connect("127.0.0.1", port, &dev2_err)) << dev2_err;
+    const auto dev2_sign = Ed25519KeyPair::generate();
+    const auto dev2_dh = X25519KeyPair::generate();
+    const auto dev2_login = alice_dev2.login("alice", "alice-secret", "", "", "alice-tablet",
+                                             dev2_sign.public_key, dev2_dh.public_key);
+    ASSERT_TRUE(dev2_login.has_value());
+
+    teleneko::proto::control::DeviceRevokeRequest rev_req;
+    rev_req.set_target_device_id(dev2_login->device_id());
+    std::string rev_wire;
+    ASSERT_TRUE(rev_req.SerializeToString(&rev_wire));
+    ASSERT_TRUE(alice_cli.send_frame(
+        FrameTrack::Control, FrameMsgType::ControlDeviceRevoke,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rev_wire.data()), rev_wire.size())));
+    const auto rev_ack = alice_cli.read_frame();
+    ASSERT_TRUE(rev_ack.has_value());
+    EXPECT_EQ(rev_ack->header.msg_type, FrameMsgType::ControlHeartbeat);
+
+    // Secondary device's live TLS stream is immediately closed by the gateway.
+    EXPECT_FALSE(alice_dev2.read_frame().has_value());
+    alice_dev2.close();
+  }
 
   // H4: Verify strict TLS DNS SAN verification succeeds for "localhost" while gateway is live.
   {

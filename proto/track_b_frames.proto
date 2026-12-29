@@ -44,6 +44,13 @@ message EphemeralMediaChunkFrame {
   bytes ciphertext = 6;
 }
 
+// Read-and-burn acknowledgement relayed in RAM only between bound Track B devices.
+message BurnAckFrame {
+  string session_id = 1;         // s_<uuidv7>
+  uint32 msg_num = 2;
+  int64 burned_at_ms = 3;
+}
+
 // Broadcast by server on graceful shutdown so clients immediately zero Track B RAM state.
 message ShutdownWipeBroadcast {
   int64 server_time_ms = 1;

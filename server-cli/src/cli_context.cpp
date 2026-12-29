@@ -30,6 +30,10 @@ std::string env_or_empty(const char* name) {
 }  // namespace
 
 bool StoreConnectionConfig::apply_config_and_env_defaults(std::string* error_out) {
+  // Remember whether the caller explicitly selected SQLite (--db) without --mysql-host.
+  // An explicit CLI --db flag must NEVER be silently overridden by TELENEKO_MYSQL_HOST or TOML.
+  const bool explicit_sqlite_cli = !sqlite_db_path.empty() && mysql_host.empty();
+
   // Apply environment defaults first so env vars take precedence over TOML values.
   apply_env_defaults();
   if (config_toml_path.empty()) {
@@ -49,7 +53,7 @@ bool StoreConnectionConfig::apply_config_and_env_defaults(std::string* error_out
     if (media_root.empty()) {
       if (auto v = parsed.get_string("storage.media_root"); v && !v->empty()) media_root = *v;
     }
-    if (mysql_host.empty()) {
+    if (!explicit_sqlite_cli && mysql_host.empty()) {
       if (auto v = parsed.get_string("storage.mysql_host"); v && !v->empty()) mysql_host = *v;
     }
     if (mysql_port == 3306) {
@@ -72,6 +76,7 @@ bool StoreConnectionConfig::apply_config_and_env_defaults(std::string* error_out
 }
 
 void StoreConnectionConfig::apply_env_defaults() {
+  const bool explicit_sqlite_cli = !sqlite_db_path.empty() && mysql_host.empty();
   if (sqlite_db_path.empty()) {
     const auto v = env_or_empty("TELENEKO_DB");
     if (!v.empty()) sqlite_db_path = v;
@@ -80,7 +85,7 @@ void StoreConnectionConfig::apply_env_defaults() {
     const auto v = env_or_empty("TELENEKO_MEDIA_ROOT");
     if (!v.empty()) media_root = v;
   }
-  if (mysql_host.empty()) {
+  if (!explicit_sqlite_cli && mysql_host.empty()) {
     mysql_host = env_or_empty("TELENEKO_MYSQL_HOST");
   }
   if (const auto v = env_or_empty("TELENEKO_MYSQL_PORT"); !v.empty()) {

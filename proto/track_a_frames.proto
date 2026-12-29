@@ -79,6 +79,10 @@ message RecallMessageRequest {
   bytes actor_sig = 4;
 }
 
+message CheckpointFetchRequest {
+  string chat_id = 1;            // c_<uuidv7>
+}
+
 message MerkleCheckpointPayload {
   string checkpoint_id = 1;      // k_<uuidv7>
   string chat_id = 2;

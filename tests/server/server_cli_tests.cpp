@@ -387,6 +387,17 @@ TEST(ServerCliOpsTreeTest, FullUserDeviceChatPolicyAuditTreeAndSessionRepl) {
     EXPECT_EQ(nlohmann::json::parse(out.str())["guest_ttl_sec"], 7200);
   }
 
+  // 7b. Explicit CLI --db MUST NOT be silently overridden by TELENEKO_MYSQL_HOST
+  {
+    setenv("TELENEKO_MYSQL_HOST", "nonexistent-mysql-host.invalid", 1);
+    std::ostringstream out, err;
+    const int rc = invoke_argv({"teleneko", "--db", db_path.string(), "--json", "policy", "show"},
+                               out, err);
+    unsetenv("TELENEKO_MYSQL_HOST");
+    ASSERT_EQ(rc, 0) << err.str();
+    EXPECT_EQ(nlohmann::json::parse(out.str())["guest_ttl_sec"], 7200);
+  }
+
   // 8. Interactive REPL with session-scoped `use-db` & `json on`
   {
     std::istringstream in("use-db \"" + db_path.string() + "\"\njson on\nstatus\npolicy show\nuser info --username alice\nexit\n");

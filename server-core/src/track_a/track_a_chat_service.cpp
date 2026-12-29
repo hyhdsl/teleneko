@@ -175,6 +175,58 @@ storage::StorageResult<storage::SyncPageResult> TrackAChatService::sync_messages
   return store_.fetch_sync_page(chat_id, after_chat_seq, cutoff_ms, limit);
 }
 
+storage::StorageResult<int64_t> TrackAChatService::authorize_active_member_and_cutoff(
+    std::string_view chat_id,
+    std::string_view requester_principal_id,
+    int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageResult<int64_t>::failure(
+        ProtocolErrorCode::TrackViolation, "Track A media download requires c_<uuidv7>");
+  }
+  const auto member = store_.find_chat_member(chat_id, requester_principal_id);
+  if (!member.ok() || member.value->join_state != "active") {
+    return storage::StorageResult<int64_t>::failure(
+        ProtocolErrorCode::Forbidden, "requester is not an active chat member");
+  }
+  const auto chat = store_.find_chat(chat_id);
+  const auto pol = store_.get_policy();
+  if (!chat.ok() || !pol.ok()) {
+    return storage::StorageResult<int64_t>::failure(
+        ProtocolErrorCode::NotFound, "chat or server policy not found");
+  }
+  const policy::RetentionPolicyConfig cfg{pol.value->default_retention_days,
+                                          pol.value->max_retention_days};
+  return storage::StorageResult<int64_t>::success(
+      policy::RetentionPolicyEngine::compute_effective_cutoff_ms(
+          now_ms, cfg, chat.value->retention_days_override));
+}
+
+storage::StorageResult<storage::MerkleCheckpointRecord> TrackAChatService::fetch_latest_checkpoint(
+    std::string_view chat_id,
+    std::string_view requester_principal_id) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageResult<storage::MerkleCheckpointRecord>::failure(
+        ProtocolErrorCode::TrackViolation, "Track A checkpoint fetch requires c_<uuidv7>");
+  }
+  const auto member = store_.find_chat_member(chat_id, requester_principal_id);
+  if (!member.ok() || member.value->join_state != "active") {
+    return storage::StorageResult<storage::MerkleCheckpointRecord>::failure(
+        ProtocolErrorCode::Forbidden, "requester is not an active chat member");
+  }
+  const auto res = store_.latest_checkpoint(chat_id);
+  if (!res.ok()) {
+    return storage::StorageResult<storage::MerkleCheckpointRecord>::failure(
+        res.status.code, res.status.message);
+  }
+  if (!res.value->has_value()) {
+    return storage::StorageResult<storage::MerkleCheckpointRecord>::failure(
+        ProtocolErrorCode::NotFound, "no checkpoint found for chat");
+  }
+  return storage::StorageResult<storage::MerkleCheckpointRecord>::success(**res.value);
+}
+
 storage::StorageResult<storage::RecallEventRecord> TrackAChatService::recall_message(
     std::string_view chat_id,
     std::string_view target_message_id,
