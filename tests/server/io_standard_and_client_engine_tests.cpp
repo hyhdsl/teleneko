@@ -584,4 +584,152 @@ TEST(ServerP1LifecycleAndAsyncClientEngineE2E, FullDuplexCorrelationDedupRolesLe
   alice_sess.stop();
 }
 
+TEST(InviteTokenRegistrationE2E, RegistersViaInvitePreventsReuseAndEnforcesRevocation) {
+  TempDirGuard tmp("teleneko_invite_e2e");
+  EphemeralTestPki pki;
+  ASSERT_TRUE(generate_ephemeral_pki(tmp.dir, pki));
+
+  SqliteTrackAStore store((tmp.dir / "track_a.sqlite").string());
+  const std::filesystem::path mig =
+      std::filesystem::path(TELENEKO_SOURCE_DIR) / "migrations/sqlite/0001_initial_track_a_schema.sql";
+  ASSERT_TRUE(store.apply_migrations(load_text_file(mig)).ok());
+
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+  const auto tak = X25519KeyPair::generate();
+  ServerPolicyRecord pol;
+  pol.active_audit_key_version = 1;
+  pol.active_tak_pub = tak.public_key;
+  pol.updated_at_ms = now_ms;
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+
+  AuthenticationService auth_svc(store);
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+  RamOnlyFrameForwarder track_b;
+  TrackIsolationRouter router(track_a, track_b);
+
+  // Issue a single-use invite token and a revocable invite token.
+  const auto inv1 = auth_svc.issue_invite_token("cli", 1, 3600, "for-carol", now_ms);
+  ASSERT_TRUE(inv1.ok());
+  EXPECT_TRUE(inv1.value->plaintext_token.starts_with("tnk_inv_"));
+
+  const auto inv_revoked = auth_svc.issue_invite_token("cli", 5, 3600, "revoked", now_ms);
+  ASSERT_TRUE(inv_revoked.ok());
+  ASSERT_TRUE(store.revoke_invite_token(inv_revoked.value->record.invite_id, now_ms).ok());
+
+  // Pre-seed an existing user "alice" to verify duplicate username does NOT burn inv1.
+  {
+    UserRecord u;
+    u.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+    u.username = "alice";
+    u.password_hash = *TotpAuthenticator::hash_secret_argon2id("alice-pass-1");
+    u.identity_ed25519_pub = Ed25519KeyPair::generate().public_key;
+    u.status = "active";
+    u.created_at_ms = now_ms;
+    ASSERT_TRUE(store.create_user(u).ok());
+  }
+
+  asio::io_context server_io;
+  TlsGatewayConfig gw_cfg;
+  gw_cfg.bind_address = "127.0.0.1";
+  gw_cfg.port = 0;
+  gw_cfg.cert_chain_pem_path = pki.server_cert_pem.string();
+  gw_cfg.private_key_pem_path = pki.server_key_pem.string();
+  TlsFrameGateway gateway(server_io, gw_cfg, store, auth_svc, track_a, track_b, router);
+  gateway.start();
+  const uint16_t port = gateway.bound_port();
+  std::thread server_thread([&]() { server_io.run(); });
+  struct ServerStopGuard {
+    TlsFrameGateway& gw;
+    asio::io_context& io;
+    std::thread& th;
+    ~ServerStopGuard() {
+      gw.stop();
+      io.stop();
+      if (th.joinable()) th.join();
+    }
+  } server_guard{gateway, server_io, server_thread};
+
+  ClientSessionConfig cli_cfg;
+  cli_cfg.host = "127.0.0.1";
+  cli_cfg.port = port;
+  cli_cfg.tls.ca_bundle_pem_path = pki.ca_cert_pem.string();
+  cli_cfg.tls.verify_peer = true;
+  cli_cfg.heartbeat_interval_sec = 0;
+
+  const auto carol_sign = Ed25519KeyPair::generate();
+  const auto carol_dh = X25519KeyPair::generate();
+
+  // 1. Attempting to register with duplicate username "alice" must fail WITHOUT burning inv1.
+  {
+    AsyncClientSession dup_sess(cli_cfg);
+    ASSERT_TRUE(dup_sess.start());
+    ASSERT_TRUE(wait_for_event_type<EvtConnected>(dup_sess, std::chrono::seconds(5)).has_value());
+    const uint16_t rid = dup_sess.submit(CmdRegisterWithInvite{
+        inv1.value->plaintext_token, "alice", "carol-secret-1", "carol-box",
+        carol_sign.public_key, carol_dh.public_key});
+    const auto err_ev = wait_for_event_type<EvtProtocolError>(dup_sess, std::chrono::seconds(5));
+    ASSERT_TRUE(err_ev.has_value());
+    EXPECT_EQ(err_ev->request_id, rid);
+    EXPECT_EQ(err_ev->code, ProtocolErrorCode::Forbidden);
+    dup_sess.stop();
+  }
+
+  // 2. Registering "carol" with the still-unburned inv1 must succeed & auto-authenticate!
+  {
+    AsyncClientSession carol_sess(cli_cfg);
+    ASSERT_TRUE(carol_sess.start());
+    ASSERT_TRUE(wait_for_event_type<EvtConnected>(carol_sess, std::chrono::seconds(5)).has_value());
+    const uint16_t rid = carol_sess.submit(CmdRegisterWithInvite{
+        inv1.value->plaintext_token, "carol", "carol-secret-1", "carol-box",
+        carol_sign.public_key, carol_dh.public_key});
+    const auto resp_ev = wait_for_event_type<EvtResponseFrame>(carol_sess, std::chrono::seconds(5));
+    ASSERT_TRUE(resp_ev.has_value());
+    EXPECT_EQ(resp_ev->request_id, rid);
+    EXPECT_EQ(resp_ev->msg_type, FrameMsgType::ControlRegisterResponse);
+    teleneko::proto::control::RegisterWithInviteResponse resp;
+    ASSERT_TRUE(resp.ParseFromArray(resp_ev->payload.data(), static_cast<int>(resp_ev->payload.size())));
+    EXPECT_TRUE(PrefixedUuidV7::parse_expecting(resp.user_id(), EntityPrefix::User).has_value());
+    EXPECT_TRUE(PrefixedUuidV7::parse_expecting(resp.device_id(), EntityPrefix::Device).has_value());
+
+    // Immediately usable authenticated session: ListChats succeeds on the same TLS connection!
+    const uint16_t list_rid = carol_sess.submit(CmdSendWireFrame{
+        FrameTrack::TrackA, FrameMsgType::TrackAListChats, {}, 0});
+    const auto list_ev = wait_for_event_type<EvtResponseFrame>(carol_sess, std::chrono::seconds(5));
+    ASSERT_TRUE(list_ev.has_value());
+    EXPECT_EQ(list_ev->request_id, list_rid);
+    EXPECT_EQ(list_ev->msg_type, FrameMsgType::TrackAListChats);
+    carol_sess.stop();
+  }
+
+  // 3. Reusing the exhausted single-use inv1 must fail with AuthenticationFailed.
+  {
+    AsyncClientSession reuse_sess(cli_cfg);
+    ASSERT_TRUE(reuse_sess.start());
+    ASSERT_TRUE(wait_for_event_type<EvtConnected>(reuse_sess, std::chrono::seconds(5)).has_value());
+    reuse_sess.submit(CmdRegisterWithInvite{
+        inv1.value->plaintext_token, "dave", "dave-secret-1", "dave-box",
+        carol_sign.public_key, carol_dh.public_key});
+    const auto err_ev = wait_for_event_type<EvtProtocolError>(reuse_sess, std::chrono::seconds(5));
+    ASSERT_TRUE(err_ev.has_value());
+    EXPECT_EQ(err_ev->code, ProtocolErrorCode::AuthenticationFailed);
+    reuse_sess.stop();
+  }
+
+  // 4. Using a revoked invite token must fail with AuthenticationFailed.
+  {
+    AsyncClientSession rev_sess(cli_cfg);
+    ASSERT_TRUE(rev_sess.start());
+    ASSERT_TRUE(wait_for_event_type<EvtConnected>(rev_sess, std::chrono::seconds(5)).has_value());
+    rev_sess.submit(CmdRegisterWithInvite{
+        inv_revoked.value->plaintext_token, "erin", "erin-secret-1", "erin-box",
+        carol_sign.public_key, carol_dh.public_key});
+    const auto err_ev = wait_for_event_type<EvtProtocolError>(rev_sess, std::chrono::seconds(5));
+    ASSERT_TRUE(err_ev.has_value());
+    EXPECT_EQ(err_ev->code, ProtocolErrorCode::AuthenticationFailed);
+    rev_sess.stop();
+  }
+}
+
 }  // namespace

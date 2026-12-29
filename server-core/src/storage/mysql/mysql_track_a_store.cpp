@@ -1162,4 +1162,108 @@ StorageResult<std::vector<AuditLogRecord>> MysqlTrackAStore::list_audit_logs(uin
   return StorageResult<std::vector<AuditLogRecord>>::success(std::move(out));
 }
 
+StorageStatus MysqlTrackAStore::create_invite_token(const InviteTokenRecord& invite) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return exec_unlocked(
+      "INSERT INTO invite_tokens (invite_id, token_hash_sha256, created_by, max_uses, used_count, "
+      "expires_at_ms, revoked_at_ms, note, created_at_ms) VALUES (" +
+      quote_str_unlocked(invite.invite_id) + "," +
+      quote_str_unlocked(invite.token_hash_sha256) + "," +
+      quote_str_unlocked(invite.created_by) + "," +
+      std::to_string(invite.max_uses) + "," +
+      std::to_string(invite.used_count) + "," +
+      std::to_string(invite.expires_at_ms) + "," +
+      (invite.revoked_at_ms ? std::to_string(*invite.revoked_at_ms) : "NULL") + "," +
+      quote_str_unlocked(invite.note) + "," +
+      std::to_string(invite.created_at_ms) + ")");
+}
+
+StorageResult<InviteTokenRecord> MysqlTrackAStore::consume_invite_token_atomic(
+    std::string_view token_hash_sha256,
+    int64_t now_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (conn_ == nullptr) {
+    return StorageResult<InviteTokenRecord>::failure(
+        ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string upd =
+      "UPDATE invite_tokens SET used_count = used_count + 1 "
+      "WHERE token_hash_sha256=" + quote_str_unlocked(token_hash_sha256) +
+      " AND revoked_at_ms IS NULL AND expires_at_ms > " + std::to_string(now_ms) +
+      " AND used_count < max_uses";
+  if (mysql_real_query(conn_, upd.data(), static_cast<unsigned long>(upd.size())) != 0) {
+    return StorageResult<InviteTokenRecord>::failure(
+        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  if (mysql_affected_rows(conn_) != 1) {
+    return StorageResult<InviteTokenRecord>::failure(
+        ProtocolErrorCode::AuthenticationFailed, "invalid, expired, revoked, or exhausted invite token");
+  }
+  const std::string sel =
+      "SELECT invite_id, token_hash_sha256, created_by, max_uses, used_count, "
+      "expires_at_ms, revoked_at_ms, note, created_at_ms "
+      "FROM invite_tokens WHERE token_hash_sha256=" + quote_str_unlocked(token_hash_sha256);
+  if (mysql_real_query(conn_, sel.data(), static_cast<unsigned long>(sel.size())) != 0) {
+    return StorageResult<InviteTokenRecord>::failure(
+        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  MYSQL_ROW row = mysql_fetch_row(g.res);
+  if (row == nullptr) {
+    return StorageResult<InviteTokenRecord>::failure(ProtocolErrorCode::NotFound, "invite not found");
+  }
+  auto* lens = mysql_fetch_lengths(g.res);
+  InviteTokenRecord rec;
+  rec.invite_id = field_str(row, lens, 0);
+  rec.token_hash_sha256 = field_str(row, lens, 1);
+  rec.created_by = field_str(row, lens, 2);
+  rec.max_uses = static_cast<uint32_t>(field_u64(row, 3));
+  rec.used_count = static_cast<uint32_t>(field_u64(row, 4));
+  rec.expires_at_ms = field_i64(row, 5);
+  if (row[6] != nullptr) rec.revoked_at_ms = field_i64(row, 6);
+  rec.note = field_str(row, lens, 7);
+  rec.created_at_ms = field_i64(row, 8);
+  return StorageResult<InviteTokenRecord>::success(std::move(rec));
+}
+
+StorageResult<std::vector<InviteTokenRecord>> MysqlTrackAStore::list_invite_tokens(uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (conn_ == nullptr) {
+    return StorageResult<std::vector<InviteTokenRecord>>::failure(
+        ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "SELECT invite_id, token_hash_sha256, created_by, max_uses, used_count, "
+      "expires_at_ms, revoked_at_ms, note, created_at_ms "
+      "FROM invite_tokens ORDER BY created_at_ms DESC LIMIT " + std::to_string(limit);
+  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    return StorageResult<std::vector<InviteTokenRecord>>::failure(
+        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  std::vector<InviteTokenRecord> out;
+  while (MYSQL_ROW row = mysql_fetch_row(g.res)) {
+    auto* lens = mysql_fetch_lengths(g.res);
+    InviteTokenRecord rec;
+    rec.invite_id = field_str(row, lens, 0);
+    rec.token_hash_sha256 = field_str(row, lens, 1);
+    rec.created_by = field_str(row, lens, 2);
+    rec.max_uses = static_cast<uint32_t>(field_u64(row, 3));
+    rec.used_count = static_cast<uint32_t>(field_u64(row, 4));
+    rec.expires_at_ms = field_i64(row, 5);
+    if (row[6] != nullptr) rec.revoked_at_ms = field_i64(row, 6);
+    rec.note = field_str(row, lens, 7);
+    rec.created_at_ms = field_i64(row, 8);
+    out.push_back(std::move(rec));
+  }
+  return StorageResult<std::vector<InviteTokenRecord>>::success(std::move(out));
+}
+
+StorageStatus MysqlTrackAStore::revoke_invite_token(std::string_view invite_id,
+                                                    int64_t revoked_at_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return exec_unlocked("UPDATE invite_tokens SET revoked_at_ms=" + std::to_string(revoked_at_ms) +
+                       " WHERE invite_id=" + quote_str_unlocked(invite_id));
+}
+
 }  // namespace teleneko::server::storage

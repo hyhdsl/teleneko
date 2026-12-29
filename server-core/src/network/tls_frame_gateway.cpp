@@ -434,6 +434,102 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       co_return true;
     }
 
+    if (hdr.msg_type == FrameMsgType::ControlRegisterRequest) {
+      teleneko::proto::control::RegisterWithInviteRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        co_return false;
+      }
+      if (req.device_sign_ed25519_pub().size() != 32 || req.device_dh_x25519_pub().size() != 32) {
+        const auto err = TrackIsolationRouter::make_error(
+            ProtocolErrorCode::InvalidSignature,
+            "registration requires 32-byte Ed25519 and X25519 device public keys",
+            true, hdr.request_id);
+        queue_write_on_strand(
+            pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
+        co_return false;
+      }
+
+      const std::string ip_key = remote_ip_.empty() ? "" : ("ip:" + remote_ip_);
+      const std::string user_key = req.username().empty() ? "" : ("reg:" + req.username());
+      if (rate_limiter_ &&
+          (rate_limiter_->is_blocked(ip_key, now) || rate_limiter_->is_blocked(user_key, now))) {
+        const auto err = TrackIsolationRouter::make_error(
+            ProtocolErrorCode::RateLimited, "too many failed registration attempts", true,
+            hdr.request_id);
+        queue_write_on_strand(
+            pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
+        co_return false;
+      }
+
+      std::array<uint8_t, 32> sign_pub{};
+      std::array<uint8_t, 32> dh_pub{};
+      std::copy_n(reinterpret_cast<const uint8_t*>(req.device_sign_ed25519_pub().data()), 32,
+                  sign_pub.begin());
+      std::copy_n(reinterpret_cast<const uint8_t*>(req.device_dh_x25519_pub().data()), 32,
+                  dh_pub.begin());
+
+      std::string consumed_invite_id;
+      const auto reg_res = auth_svc_.register_user_with_invite(
+          req.invite_token(), req.username(), req.password_proof(), req.device_name(),
+          sign_pub, dh_pub, now, &consumed_invite_id);
+      if (!reg_res.ok()) {
+        if (rate_limiter_) {
+          rate_limiter_->record_failure(ip_key, now);
+          rate_limiter_->record_failure(user_key, now);
+        }
+        const auto err = TrackIsolationRouter::make_error(
+            reg_res.status.code, reg_res.status.message, true, hdr.request_id);
+        queue_write_on_strand(
+            pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
+        co_return false;
+      }
+      if (rate_limiter_) {
+        rate_limiter_->record_success(user_key);
+      }
+
+      principal_ = *reg_res.value;
+      (void)track_a_.record_audit_event(
+          principal_.principal_id, "user", "USER_REGISTERED_WITH_INVITE",
+          std::nullopt, consumed_invite_id,
+          "{\"username\":\"" + req.username() + "\"}", now);
+
+      const auto pol = store_.get_policy();
+      teleneko::proto::control::RegisterWithInviteResponse resp;
+      resp.set_user_id(principal_.principal_id);
+      resp.set_device_id(principal_.device_id);
+      if (pol.ok()) {
+        resp.set_active_audit_key_version(pol.value->active_audit_key_version);
+        resp.set_active_tak_x25519_pub(pol.value->active_tak_pub.data(),
+                                       pol.value->active_tak_pub.size());
+      }
+      const auto& ckpt_pub = track_a_.checkpoint_public_key();
+      resp.set_server_checkpoint_ed25519_pub(ckpt_pub.data(), ckpt_pub.size());
+      std::string wire;
+      resp.SerializeToString(&wire);
+      queue_write_on_strand(pack_wire_frame(
+          FrameTrack::Control, FrameMsgType::ControlRegisterResponse, 0,
+          std::vector<uint8_t>(wire.begin(), wire.end()), hdr.request_id));
+
+      std::weak_ptr<TlsClientSession> weak_self = shared_from_this();
+      registered_track_b_endpoint_ =
+          track_b::DeviceEndpointKey{principal_.principal_id, principal_.device_id};
+      (void)track_b_.register_online_device(
+          *registered_track_b_endpoint_,
+          [weak_self](FrameMsgType mt, std::vector<uint8_t> data) {
+            if (auto locked = weak_self.lock()) {
+              const uint16_t flags = (mt == FrameMsgType::TrackBShutdownWipe)
+                                         ? static_cast<uint16_t>(FrameFlags::ShutdownWipe)
+                                         : 0;
+              locked->enqueue_push(FrameTrack::TrackB, mt, flags, std::move(data));
+            }
+          });
+      if (registry_) {
+        registry_->add(principal_.principal_id, principal_.device_id, weak_self);
+        registered_in_online_registry_ = true;
+      }
+      co_return true;
+    }
+
     co_return false;
   }
 

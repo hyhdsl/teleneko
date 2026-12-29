@@ -137,6 +137,41 @@ class AuthenticationService {
                                               std::string_view totp_code,
                                               int64_t now_ms);
 
+  /**
+   * @brief Result of issuing a new registration invite token (plaintext shown once).
+   */
+  struct IssuedInviteToken {
+    storage::InviteTokenRecord record;  ///< Persisted invite metadata (stores SHA-256 hash only).
+    std::string plaintext_token;        ///< High-entropy `tnk_inv_<32-hex>` token returned once.
+  };
+
+  /**
+   * @brief Generates a high-entropy invite token, persists its SHA-256 hash, and returns plaintext once.
+   */
+  storage::StorageResult<IssuedInviteToken> issue_invite_token(
+      std::string_view created_by,
+      uint32_t max_uses,
+      uint32_t ttl_sec,
+      std::string_view note,
+      int64_t now_ms);
+
+  /**
+   * @brief Self-registers a new user + initial device using an admin-issued invite token.
+   *
+   * Validates username format/availability and password strength BEFORE atomically
+   * consuming the invite token so invalid input or duplicate usernames never burn a
+   * single-use invite.
+   */
+  storage::StorageResult<AuthenticatedPrincipal> register_user_with_invite(
+      std::string_view invite_token,
+      std::string_view username,
+      std::string_view password,
+      std::string_view device_name,
+      const std::array<uint8_t, 32>& device_sign_pub,
+      const std::array<uint8_t, 32>& device_dh_pub,
+      int64_t now_ms,
+      std::string* out_invite_id = nullptr);
+
  private:
   storage::ITrackAStore& store_;                     ///< Track A repository for user, device, recovery code, and lease persistence.
   std::optional<std::array<uint8_t, 32>> totp_kek_;  ///< Optional 256-bit KEK for decrypting at-rest TOTP secrets.

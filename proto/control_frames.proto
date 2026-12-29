@@ -83,3 +83,21 @@ message ChangePasswordResponse {
   string user_id = 1;            // u_<uuidv7>
   int64 updated_at_ms = 2;
 }
+
+// Invite-token gated self-service user registration (sent as initial Control frame).
+message RegisterWithInviteRequest {
+  string invite_token = 1;       // Plaintext admin-issued invite token (verified against SHA-256 hash)
+  string username = 2;           // Desired unique username (3..64 ASCII [a-zA-Z0-9._-])
+  bytes password_proof = 3;      // User-chosen password (min 8 bytes; hashed with Argon2id)
+  string device_name = 4;        // Human-readable initial device label
+  bytes device_sign_ed25519_pub = 5; // 32-byte Ed25519 signing public key
+  bytes device_dh_x25519_pub = 6;    // 32-byte X25519 key-agreement public key
+}
+
+message RegisterWithInviteResponse {
+  string user_id = 1;            // Newly assigned u_<uuidv7>
+  string device_id = 2;          // Newly enrolled d_<uuidv7>
+  uint32 active_audit_key_version = 3;
+  bytes active_tak_x25519_pub = 4;
+  bytes server_checkpoint_ed25519_pub = 5;
+}

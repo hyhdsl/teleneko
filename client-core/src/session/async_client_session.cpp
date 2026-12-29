@@ -119,6 +119,21 @@ uint16_t AsyncClientSession::submit(ClientCommand cmd) {
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(serialized.data()),
                                  serialized.size()),
         req_id);
+  } else if (const auto* reg = std::get_if<CmdRegisterWithInvite>(&cmd)) {
+    teleneko::proto::control::RegisterWithInviteRequest req;
+    req.set_invite_token(reg->invite_token);
+    req.set_username(reg->username);
+    req.set_password_proof(reg->password);
+    req.set_device_name(reg->device_name);
+    req.set_device_sign_ed25519_pub(reg->device_sign_pub.data(), reg->device_sign_pub.size());
+    req.set_device_dh_x25519_pub(reg->device_dh_pub.data(), reg->device_dh_pub.size());
+    std::string serialized;
+    if (!req.SerializeToString(&serialized)) return 0;
+    wire = network::serialize_wire_frame(
+        FrameTrack::Control, FrameMsgType::ControlRegisterRequest, 0,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(serialized.data()),
+                                 serialized.size()),
+        req_id);
   } else if (const auto* raw = std::get_if<CmdSendWireFrame>(&cmd)) {
     wire = network::serialize_wire_frame(raw->track, raw->msg_type, raw->flags, raw->payload,
                                          req_id);

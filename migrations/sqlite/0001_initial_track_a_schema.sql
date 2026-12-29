@@ -187,3 +187,16 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at_ms INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at_ms);
+
+CREATE TABLE IF NOT EXISTS invite_tokens (
+  invite_id TEXT PRIMARY KEY CHECK (invite_id LIKE 'i_%'),
+  token_hash_sha256 TEXT NOT NULL UNIQUE CHECK (length(token_hash_sha256) = 64),
+  created_by TEXT NOT NULL,
+  max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses >= 1),
+  used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+  expires_at_ms INTEGER NOT NULL,
+  revoked_at_ms INTEGER,
+  note TEXT NOT NULL DEFAULT '',
+  created_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_invite_tokens_expires ON invite_tokens(expires_at_ms);

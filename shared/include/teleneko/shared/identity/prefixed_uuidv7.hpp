@@ -35,6 +35,7 @@ enum class EntityPrefix : char {
   Recall = 'r',      ///< Track A message recall event.
   AuditLog = 'a',    ///< Track A tamper-evident audit log entry.
   Checkpoint = 'k',  ///< Track A Merkle hash-tree checkpoint.
+  Invite = 'i',      ///< Tenant-scoped user registration invite token metadata.
 };
 
 /**

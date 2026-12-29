@@ -197,3 +197,16 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at_ms BIGINT NOT NULL,
   INDEX idx_audit_logs_created (created_at_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS invite_tokens (
+  invite_id VARCHAR(40) PRIMARY KEY CHECK (invite_id LIKE 'i_%'),
+  token_hash_sha256 CHAR(64) NOT NULL UNIQUE,
+  created_by VARCHAR(64) NOT NULL,
+  max_uses INT UNSIGNED NOT NULL DEFAULT 1,
+  used_count INT UNSIGNED NOT NULL DEFAULT 0,
+  expires_at_ms BIGINT NOT NULL,
+  revoked_at_ms BIGINT NULL,
+  note VARCHAR(255) NOT NULL DEFAULT '',
+  created_at_ms BIGINT NOT NULL,
+  INDEX idx_invite_tokens_expires (expires_at_ms)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
