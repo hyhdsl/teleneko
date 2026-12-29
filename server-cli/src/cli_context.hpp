@@ -63,6 +63,11 @@ struct StoreConnectionConfig {
   std::string mysql_user = "teleneko";     ///< MySQL 8.0 username.
   std::string mysql_password;              ///< MySQL 8.0 password.
   std::string mysql_db = "teleneko";       ///< MySQL 8.0 schema/database name.
+  bool mysql_require_tls = false;          ///< Enforce TLS for MySQL 8.0 transport (`--mysql-require-tls`).
+  std::string mysql_ssl_ca_pem;            ///< Optional PEM CA bundle for MySQL 8.0 server verification.
+  std::string mysql_ssl_cert_pem;          ///< Optional PEM client certificate for MySQL 8.0 mTLS.
+  std::string mysql_ssl_key_pem;           ///< Optional PEM client private key for MySQL 8.0 mTLS.
+  bool mysql_ssl_verify_server_cert = true;///< Verify MySQL server certificate when `mysql_ssl_ca_pem` is set.
   std::filesystem::path totp_kek_file;     ///< Optional 32-byte hex KEK file (`--totp-kek-file` / `TELENEKO_TOTP_KEK_FILE`).
 
   /** @brief Returns `true` when MySQL backend is selected (`mysql_host` is non-empty). */

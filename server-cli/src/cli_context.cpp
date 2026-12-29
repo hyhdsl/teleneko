@@ -68,6 +68,27 @@ bool StoreConnectionConfig::apply_config_and_env_defaults(std::string* error_out
     if (mysql_db == "teleneko") {
       if (auto v = parsed.get_string("storage.mysql_db"); v && !v->empty()) mysql_db = *v;
     }
+    if (!mysql_require_tls) {
+      if (auto v = parsed.get_bool("storage.mysql_require_tls")) mysql_require_tls = *v;
+    }
+    if (mysql_ssl_ca_pem.empty()) {
+      if (auto v = parsed.get_string("storage.mysql_ssl_ca_pem"); v && !v->empty()) {
+        mysql_ssl_ca_pem = *v;
+      }
+    }
+    if (mysql_ssl_cert_pem.empty()) {
+      if (auto v = parsed.get_string("storage.mysql_ssl_cert_pem"); v && !v->empty()) {
+        mysql_ssl_cert_pem = *v;
+      }
+    }
+    if (mysql_ssl_key_pem.empty()) {
+      if (auto v = parsed.get_string("storage.mysql_ssl_key_pem"); v && !v->empty()) {
+        mysql_ssl_key_pem = *v;
+      }
+    }
+    if (auto v = parsed.get_bool("storage.mysql_ssl_verify_server_cert")) {
+      mysql_ssl_verify_server_cert = *v;
+    }
     if (totp_kek_file.empty()) {
       if (auto v = parsed.get_string("keys.totp_kek_file"); v && !v->empty()) totp_kek_file = *v;
     }
@@ -102,6 +123,20 @@ void StoreConnectionConfig::apply_env_defaults() {
   }
   if (const auto v = env_or_empty("TELENEKO_MYSQL_DB"); !v.empty() && mysql_db == "teleneko") {
     mysql_db = v;
+  }
+  if (!mysql_require_tls) {
+    if (const auto v = env_or_empty("TELENEKO_MYSQL_REQUIRE_TLS"); !v.empty()) {
+      mysql_require_tls = (v == "1" || v == "true" || v == "TRUE" || v == "yes");
+    }
+  }
+  if (mysql_ssl_ca_pem.empty()) {
+    mysql_ssl_ca_pem = env_or_empty("TELENEKO_MYSQL_SSL_CA");
+  }
+  if (mysql_ssl_cert_pem.empty()) {
+    mysql_ssl_cert_pem = env_or_empty("TELENEKO_MYSQL_SSL_CERT");
+  }
+  if (mysql_ssl_key_pem.empty()) {
+    mysql_ssl_key_pem = env_or_empty("TELENEKO_MYSQL_SSL_KEY");
   }
   if (totp_kek_file.empty()) {
     const auto v = env_or_empty("TELENEKO_TOTP_KEK_FILE");
@@ -185,6 +220,11 @@ std::unique_ptr<server::storage::ITrackAStore> open_track_a_store(
     mcfg.user = cfg.mysql_user;
     mcfg.password = cfg.mysql_password;
     mcfg.database = cfg.mysql_db;
+    mcfg.require_tls = cfg.mysql_require_tls;
+    mcfg.ssl_ca_pem = cfg.mysql_ssl_ca_pem;
+    mcfg.ssl_cert_pem = cfg.mysql_ssl_cert_pem;
+    mcfg.ssl_key_pem = cfg.mysql_ssl_key_pem;
+    mcfg.ssl_verify_server_cert = cfg.mysql_ssl_verify_server_cert;
     auto store = std::make_unique<server::storage::MysqlTrackAStore>(mcfg);
     if (!store->is_connected()) {
       if (error_out) *error_out = "MySQL connection failed: " + store->last_connect_error();

@@ -394,6 +394,14 @@ int run_cli_argv(int argc,
   app.add_option("--mysql-user", global_conn.mysql_user, "MySQL 8.0 user (default: teleneko)");
   app.add_option("--mysql-password", global_conn.mysql_password, "MySQL 8.0 password");
   app.add_option("--mysql-db", global_conn.mysql_db, "MySQL 8.0 database name (default: teleneko)");
+  app.add_flag("--mysql-require-tls", global_conn.mysql_require_tls,
+               "Enforce TLS for MySQL 8.0 transport (env: TELENEKO_MYSQL_REQUIRE_TLS)");
+  app.add_option("--mysql-ssl-ca", global_conn.mysql_ssl_ca_pem,
+                 "Optional PEM CA bundle for MySQL 8.0 server verification (env: TELENEKO_MYSQL_SSL_CA)");
+  app.add_option("--mysql-ssl-cert", global_conn.mysql_ssl_cert_pem,
+                 "Optional PEM client certificate for MySQL 8.0 mTLS (env: TELENEKO_MYSQL_SSL_CERT)");
+  app.add_option("--mysql-ssl-key", global_conn.mysql_ssl_key_pem,
+                 "Optional PEM client private key for MySQL 8.0 mTLS (env: TELENEKO_MYSQL_SSL_KEY)");
   app.add_option("--media-root", global_conn.media_root, "Track A CAS media root directory (env: TELENEKO_MEDIA_ROOT)");
   app.add_option("--totp-kek-file", global_conn.totp_kek_file, "Optional 32-byte hex TOTP at-rest KEK file (env: TELENEKO_TOTP_KEK_FILE)");
   app.add_flag("--json", json_flag, "Emit machine-readable JSON output");
