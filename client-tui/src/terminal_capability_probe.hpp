@@ -63,4 +63,16 @@ TerminalGraphicsCapability probe_graphics_capability(const TerminalEnvironmentSn
  */
 std::string_view capability_name(TerminalGraphicsCapability cap) noexcept;
 
+/**
+ * @brief Initializes the host terminal for UTF-8 I/O and ANSI virtual terminal escape sequences.
+ *
+ * On Windows, switches both console input and output code pages to UTF-8 (`CP_UTF8`) and enables
+ * `ENABLE_VIRTUAL_TERMINAL_PROCESSING` on `STD_OUTPUT_HANDLE` when attached to a console.
+ * On POSIX/Linux, initializes the process locale from the environment (`LC_ALL=""`) so multi-byte
+ * UTF-8 and CJK/Emoji glyphs measure and render consistently.
+ *
+ * @return `true` if initialization succeeded (or no console handle was attached in headless mode).
+ */
+bool initialize_terminal_utf8_and_ansi() noexcept;
+
 }  // namespace teleneko::tui
