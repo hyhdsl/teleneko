@@ -30,6 +30,7 @@ using namespace teleneko::server::api;
 
 struct RawHttpReply {
   int status_code = 0;
+  std::string raw_headers;
   nlohmann::json json_body;
 };
 
@@ -56,7 +57,11 @@ RawHttpReply send_http_request(uint16_t port, const std::string& raw_request) {
   }
   const size_t sep = response.find("\r\n\r\n");
   if (sep != std::string::npos) {
-    out.json_body = nlohmann::json::parse(response.substr(sep + 4));
+    out.raw_headers = response.substr(0, sep);
+    const std::string body = response.substr(sep + 4);
+    if (!body.empty()) {
+      out.json_body = nlohmann::json::parse(body);
+    }
   }
   return out;
 }
@@ -137,12 +142,33 @@ TEST(ControlPlaneHttpAndMcpE2ETest, LiveHttpReviewApiAndStreamableHttpPlusStdioM
   EXPECT_EQ(r_health.status_code, 200);
   EXPECT_EQ(r_health.json_body["status"], "ok");
 
-  // 2. Review API over live HTTP: Track B s_<uuidv7> MUST return 403 Forbidden
+  // 2. Review API over live HTTP: Track B s_<uuidv7> MUST return 403 Forbidden with unified error envelope + X-Request-Id
   const auto r_403 = send_http_request(
       port,
       "GET /v1/review/chats/" + secret_b_id + "/retained/" + msg_id +
-          " HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Teleneko-Reviewer: " + admin_id + "\r\n\r\n");
+          " HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Request-Id: trace-403-b\r\nX-Teleneko-Reviewer: " +
+          admin_id + "\r\n\r\n");
   EXPECT_EQ(r_403.status_code, 403);
+  EXPECT_NE(r_403.raw_headers.find("X-Request-Id: trace-403-b"), std::string::npos);
+  EXPECT_EQ(r_403.json_body["error"]["code"], "TRACK_B_FORBIDDEN");
+  EXPECT_EQ(r_403.json_body["error"]["request_id"], "trace-403-b");
+
+  // 2b. Review API checkpoints/latest MUST enforce TriggerAuditReview RBAC (non-reviewer -> 403)
+  const std::string non_reviewer = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const auto r_ckpt_403 = send_http_request(
+      port,
+      "GET /v1/review/chats/" + chat_a_id + "/checkpoints/latest"
+          " HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Teleneko-Reviewer: " +
+          non_reviewer + "\r\n\r\n");
+  EXPECT_EQ(r_ckpt_403.status_code, 403);
+  EXPECT_EQ(r_ckpt_403.json_body["error"]["code"], "FORBIDDEN");
+
+  // 2c. Oversized Content-Length (> 1 MiB) MUST return 413 Payload Too Large
+  const auto r_413 = send_http_request(
+      port,
+      "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2097152\r\n\r\n");
+  EXPECT_EQ(r_413.status_code, 413);
+  EXPECT_EQ(r_413.json_body["error"]["code"], "PAYLOAD_TOO_LARGE");
 
   // 3. Review API over live HTTP: Track A retained message -> 200 OK
   const auto r_200 = send_http_request(
@@ -153,7 +179,17 @@ TEST(ControlPlaneHttpAndMcpE2ETest, LiveHttpReviewApiAndStreamableHttpPlusStdioM
   EXPECT_EQ(r_200.json_body["message_id"], msg_id);
   EXPECT_EQ(r_200.json_body["ciphertext_hex"], "aabbcc");
 
-  // 4. Streamable HTTP MCP POST /mcp: s_<uuidv7> hidden, c_<uuidv7> succeeds
+  // 4. Streamable HTTP MCP POST /mcp: notifications/initialized -> 202, s_<uuidv7> hidden, c_<uuidv7> succeeds
+  const std::string mcp_notif =
+      nlohmann::json{{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}}.dump();
+  const auto r_mcp_202 = send_http_request(
+      port,
+      "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+      "Content-Length: " +
+          std::to_string(mcp_notif.size()) + "\r\n\r\n" + mcp_notif);
+  EXPECT_EQ(r_mcp_202.status_code, 202);
+  EXPECT_TRUE(r_mcp_202.json_body.is_null());
+
   const std::string mcp_body_b =
       nlohmann::json{{"jsonrpc", "2.0"},
                      {"id", 10},
@@ -180,17 +216,20 @@ TEST(ControlPlaneHttpAndMcpE2ETest, LiveHttpReviewApiAndStreamableHttpPlusStdioM
       "X-Teleneko-Actor: bot_http\r\nContent-Length: " +
           std::to_string(mcp_body_a.size()) + "\r\n\r\n" + mcp_body_a);
   EXPECT_EQ(r_mcp_a.status_code, 200);
-  EXPECT_EQ(r_mcp_a.json_body["result"]["title"], "AuditRoom");
+  EXPECT_EQ(r_mcp_a.json_body["result"]["structuredContent"]["title"], "AuditRoom");
+  EXPECT_FALSE(r_mcp_a.json_body["result"]["isError"].get<bool>());
 
-  // 5. Stdio MCP transport loop
+  // 5. Stdio MCP transport loop (notifications/initialized produces no response line)
   std::istringstream stdio_in(
       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n"
+      "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
       "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"track_a_get_chat_info\",\"arguments\":{\"chat_id\":\"" +
       chat_a_id + "\"}}}\n");
   std::ostringstream stdio_out;
   run_mcp_stdio_loop(mcp_adapter, "bot_stdio", stdio_in, stdio_out);
   EXPECT_NE(stdio_out.str().find("\"teleneko-mcp\""), std::string::npos);
-  EXPECT_NE(stdio_out.str().find("\"AuditRoom\""), std::string::npos);
+  EXPECT_NE(stdio_out.str().find("AuditRoom"), std::string::npos);
+  EXPECT_EQ(stdio_out.str().find("-32601"), std::string::npos);
 
   asio::post(io_ctx, [&http_server]() { http_server.stop(); });
   io_ctx.stop();

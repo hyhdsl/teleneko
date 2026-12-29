@@ -41,13 +41,29 @@ std::string to_lower(std::string_view s) {
 std::string status_reason(int code) {
   switch (code) {
     case 200: return "OK";
+    case 202: return "Accepted";
     case 400: return "Bad Request";
     case 401: return "Unauthorized";
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
+    case 413: return "Payload Too Large";
     default: return "Internal Server Error";
   }
+}
+
+// Generates a compact 16-hex-char fallback request correlation ID when `X-Request-Id` is absent.
+std::string generate_request_id() {
+  uint8_t raw[8]{};
+  randombytes_buf(raw, sizeof(raw));
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out = "req_";
+  out.reserve(20);
+  for (uint8_t b : raw) {
+    out.push_back(kHex[(b >> 4U) & 0x0FU]);
+    out.push_back(kHex[b & 0x0FU]);
+  }
+  return out;
 }
 
 std::unique_ptr<asio::ssl::context> maybe_create_control_tls_context(
@@ -150,6 +166,7 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
                                                       std::string_view auth_header,
                                                       std::string_view reviewer_header,
                                                       std::string_view actor_header,
+                                                      std::string_view request_id,
                                                       std::string_view body) {
   const int64_t now = current_utc_ms();
 
@@ -160,7 +177,7 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
 
   // Enforce Bearer token authentication on all review and MCP routes when configured.
   if (!verify_bearer_auth(auth_header)) {
-    return HttpApiResponse{401, {{"error", "unauthorized"}}};
+    return make_http_error(401, "UNAUTHORIZED", "missing or invalid bearer token", request_id);
   }
 
   // Streamable HTTP JSON-RPC 2.0 MCP endpoint (Track A only; Track B hard-filtered).
@@ -168,7 +185,12 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
     try {
       const auto req_json = nlohmann::json::parse(body.begin(), body.end());
       const std::string_view actor = actor_header.empty() ? "mcp_http_client" : actor_header;
-      return HttpApiResponse{200, mcp_adapter_.handle_jsonrpc_request(actor, req_json, now)};
+      const auto mcp_resp = mcp_adapter_.handle_jsonrpc_request(actor, req_json, now);
+      if (mcp_resp.is_null()) {
+        // MCP Streamable HTTP spec: JSON-RPC notifications receive 202 Accepted with empty body.
+        return HttpApiResponse{202, nullptr};
+      }
+      return HttpApiResponse{200, mcp_resp};
     } catch (const std::exception&) {
       // Return standard JSON-RPC 2.0 Parse Error (-32700) on malformed JSON body.
       return HttpApiResponse{
@@ -185,16 +207,17 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
   // GET /v1/review/chats/<chat_id>/retained/<message_id>
   if (method == "GET" && segs.size() == 6 && segs[0] == "v1" && segs[1] == "review" &&
       segs[2] == "chats" && segs[4] == "retained") {
-    return review_api_.handle_get_retained_message(reviewer_header, segs[3], segs[5], now);
+    return review_api_.handle_get_retained_message(reviewer_header, segs[3], segs[5], now,
+                                                   request_id);
   }
 
   // GET /v1/review/chats/<chat_id>/checkpoints/latest
   if (method == "GET" && segs.size() == 6 && segs[0] == "v1" && segs[1] == "review" &&
       segs[2] == "chats" && segs[4] == "checkpoints" && segs[5] == "latest") {
-    return review_api_.handle_get_latest_checkpoint(reviewer_header, segs[3], now);
+    return review_api_.handle_get_latest_checkpoint(reviewer_header, segs[3], now, request_id);
   }
 
-  return HttpApiResponse{404, {{"error", "route not found"}}};
+  return make_http_error(404, "NOT_FOUND", "route not found", request_id);
 }
 
 template <typename AsyncStream>
@@ -223,6 +246,7 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& st
   std::string auth_header;
   std::string reviewer_header;
   std::string actor_header;
+  std::string request_id_header;
   while (std::getline(iss, line) && !line.empty() && line != "\r") {
     if (!line.empty() && line.back() == '\r') line.pop_back();
     const size_t colon = line.find(':');
@@ -242,11 +266,24 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& st
       reviewer_header = val;
     } else if (key == "x-teleneko-actor" || key == "x-teleneko-mcp-actor") {
       actor_header = val;
+    } else if (key == "x-request-id") {
+      if (val.size() <= 128) request_id_header = val;
     }
   }
+  const std::string req_id =
+      request_id_header.empty() ? generate_request_id() : request_id_header;
 
-  // 3. Cap control-plane HTTP body at 1 MiB to prevent unbounded memory allocation.
+  // 3. Cap control-plane HTTP body at 1 MiB and return standard 413 Payload Too Large.
   if (content_length > 1U * 1024U * 1024U) {
+    const auto err_resp = make_http_error(
+        413, "PAYLOAD_TOO_LARGE", "control-plane request body exceeds 1 MiB limit", req_id);
+    const std::string json_str = err_resp.body.dump();
+    const std::string http_413 =
+        "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nX-Request-Id: " +
+        req_id + "\r\nContent-Length: " + std::to_string(json_str.size()) +
+        "\r\nConnection: close\r\n\r\n" + json_str;
+    co_await asio::async_write(stream, asio::buffer(http_413),
+                               asio::redirect_error(asio::use_awaitable, ec));
     co_return;
   }
 
@@ -263,17 +300,19 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& st
                 asio::buffers_begin(buf.data()) + static_cast<std::ptrdiff_t>(content_length));
   }
 
-  // 5. Dispatch request and write a single HTTP/1.1 JSON response with Connection: close.
+  // 5. Dispatch request and write a single HTTP/1.1 response with X-Request-Id and Connection: close.
   const auto resp =
-      route_request(method, target, auth_header, reviewer_header, actor_header, body);
-  const std::string json_str = resp.body.dump();
-  std::string extra_headers;
+      route_request(method, target, auth_header, reviewer_header, actor_header, req_id, body);
+  const std::string json_str = resp.body.is_null() ? std::string{} : resp.body.dump();
+  std::string extra_headers = "X-Request-Id: " + req_id + "\r\n";
   if (resp.status_code == 401) {
-    extra_headers = "WWW-Authenticate: Bearer\r\n";
+    extra_headers += "WWW-Authenticate: Bearer\r\n";
   }
+  const std::string content_type_hdr =
+      json_str.empty() ? std::string{} : "Content-Type: application/json\r\n";
   const std::string http_resp =
       "HTTP/1.1 " + std::to_string(resp.status_code) + " " + status_reason(resp.status_code) +
-      "\r\nContent-Type: application/json\r\n" + extra_headers +
+      "\r\n" + content_type_hdr + extra_headers +
       "Content-Length: " + std::to_string(json_str.size()) +
       "\r\nConnection: close\r\n\r\n" + json_str;
 
@@ -324,8 +363,10 @@ void run_mcp_stdio_loop(McpServerAdapter& mcp_adapter,
     try {
       const auto req = nlohmann::json::parse(line);
       const auto resp = mcp_adapter.handle_jsonrpc_request(mcp_actor_id, req, current_utc_ms());
-      out << resp.dump() << "\n";
-      out.flush();
+      if (!resp.is_null()) {
+        out << resp.dump() << "\n";
+        out.flush();
+      }
     } catch (const std::exception&) {
       // Emit JSON-RPC 2.0 Parse Error (-32700) without terminating the stdio transport loop.
       out << nlohmann::json{{"jsonrpc", "2.0"},

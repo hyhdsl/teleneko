@@ -22,9 +22,28 @@ namespace teleneko::server::api {
  * @brief Structured HTTP response returned by control-plane API handlers.
  */
 struct HttpApiResponse {
-  int status_code = 200;  ///< HTTP status code (e.g., 200, 400, 403, 404, 500).
-  nlohmann::json body;    ///< JSON response body serialized back to the HTTP client.
+  int status_code = 200;  ///< HTTP status code (e.g., 200, 202, 400, 401, 403, 404, 413, 500).
+  nlohmann::json body;    ///< JSON response body (`nullptr` for empty 202/204 responses).
 };
+
+/**
+ * @brief Builds a unified structured HTTP JSON error envelope.
+ *
+ * Format: `{"error": {"code": "<MACHINE_CODE>", "message": "<human text>", "request_id": "<id>"}}`.
+ */
+inline HttpApiResponse make_http_error(int status_code,
+                                       std::string_view code,
+                                       std::string_view message,
+                                       std::string_view request_id = {}) {
+  nlohmann::json err_obj = {
+      {"code", std::string(code)},
+      {"message", std::string(message)},
+  };
+  if (!request_id.empty()) {
+    err_obj["request_id"] = std::string(request_id);
+  }
+  return HttpApiResponse{status_code, {{"error", std::move(err_obj)}}};
+}
 
 /**
  * @brief Controlled Track A Audit Review API.
@@ -62,22 +81,25 @@ class ReviewHttpApi {
   HttpApiResponse handle_get_retained_message(std::string_view reviewer_user_id,
                                               std::string_view chat_id,
                                               std::string_view message_id,
-                                              int64_t now_ms);
+                                              int64_t now_ms,
+                                              std::string_view request_id = {});
 
   /**
    * @brief Handles `GET /v1/review/chats/<chat_id>/checkpoints/latest`.
    *
-   * Rejects `s_*` IDs with HTTP 403. For valid Track A `c_*` chats, logs the
-   * review access in `audit_logs` and returns the latest signed audit checkpoint.
+   * Rejects `s_*` IDs with HTTP 403, enforces `TriggerAuditReview` RBAC, logs the
+   * review access in `audit_logs`, and returns the latest signed audit checkpoint.
    *
    * @param reviewer_user_id  Authenticated reviewer identity recorded in `audit_logs`.
    * @param chat_id           Target chat identifier (must be Track A `c_<uuidv7>`).
    * @param now_ms            Current wall-clock timestamp in milliseconds since Unix epoch.
-   * @return HTTP 200 with checkpoint metadata, 403 for Track B, 400/404 on invalid/missing data.
+   * @param request_id        Optional correlation ID echoed in unified error envelopes.
+   * @return HTTP 200 with checkpoint metadata, 403 for Track B / missing RBAC, 400/404 on invalid/missing data.
    */
   HttpApiResponse handle_get_latest_checkpoint(std::string_view reviewer_user_id,
                                                std::string_view chat_id,
-                                               int64_t now_ms);
+                                               int64_t now_ms,
+                                               std::string_view request_id = {});
 
  private:
   storage::ITrackAStore& store_;        ///< Track A repository for audit log writes and retained record lookups.

@@ -22,8 +22,25 @@ McpServerAdapter::McpServerAdapter(storage::ITrackAStore& store,
 nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_actor_id,
                                                         const nlohmann::json& request,
                                                         int64_t now_ms) {
-  const auto id = request.contains("id") ? request["id"] : nlohmann::json(nullptr);
+  const bool has_id = request.contains("id") && !request["id"].is_null();
+  const auto id = has_id ? request["id"] : nlohmann::json(nullptr);
   const std::string method = request.value("method", "");
+
+  // JSON-RPC 2.0 notifications (e.g. `notifications/initialized`) have no `id` and
+  // MUST NOT produce a JSON-RPC response body (stdio skips output; HTTP returns 202).
+  if (method == "notifications/initialized" ||
+      (!has_id && method.rfind("notifications/", 0) == 0)) {
+    return nullptr;
+  }
+
+  // MCP liveness ping -> empty result object.
+  if (method == "ping") {
+    return {
+        {"jsonrpc", "2.0"},
+        {"id", id},
+        {"result", nlohmann::json::object()},
+    };
+  }
 
   // MCP handshake advertising server identity and tool capabilities.
   if (method == "initialize") {
@@ -39,8 +56,17 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
     };
   }
 
-  // Expose only Track A read-only metadata tools; Track B is never advertised.
+  // Expose only Track A read-only metadata tools with full JSON Schema inputSchema.
   if (method == "tools/list") {
+    const nlohmann::json chat_id_schema = {
+        {"type", "object"},
+        {"properties",
+         {{"chat_id",
+           {{"type", "string"},
+            {"description", "Track A chat identifier in c_<uuidv7> format."}}}}},
+        {"required", nlohmann::json::array({"chat_id"})},
+        {"additionalProperties", false},
+    };
     return {
         {"jsonrpc", "2.0"},
         {"id", id},
@@ -48,9 +74,11 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
          {{"tools",
            nlohmann::json::array({
                {{"name", "track_a_get_chat_info"},
-                {"description", "Fetch Track A (c_<uuidv7>) chat metadata. Track B is invisible."}},
+                {"description", "Fetch Track A (c_<uuidv7>) chat metadata. Track B is invisible."},
+                {"inputSchema", chat_id_schema}},
                {{"name", "track_a_latest_checkpoint"},
-                {"description", "Fetch latest Merkle checkpoint for a Track A (c_<uuidv7>) chat."}},
+                {"description", "Fetch latest Merkle checkpoint for a Track A (c_<uuidv7>) chat."},
+                {"inputSchema", chat_id_schema}},
            })}}},
     };
   }
@@ -61,16 +89,29 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
     const auto args = params.value("arguments", nlohmann::json::object());
     const std::string chat_id = args.value("chat_id", "");
 
-    // Hard-filter: s_<uuidv7> has ZERO metadata visibility (indistinguishable from non-existent).
-    // Note: no audit log or DB lookup is performed on Track B IDs so s_* never reaches disk.
+    // Hard-filter: s_<uuidv7> has ZERO metadata visibility and MUST return the exact
+    // same error code (-32004) and message as a non-existent Track A chat to eliminate
+    // any existence/track-type side channel. No DB lookup or audit write is performed.
     if (chat_id.rfind("s_", 0) == 0 ||
         !PrefixedUuidV7::parse_expecting(chat_id, EntityPrefix::ChatA).has_value()) {
       return {
           {"jsonrpc", "2.0"},
           {"id", id},
-          {"error", {{"code", -32602}, {"message", "chat not found"}}},
+          {"error", {{"code", -32004}, {"message", "chat not found"}}},
       };
     }
+
+    auto make_tool_result = [&](const nlohmann::json& structured) -> nlohmann::json {
+      return {
+          {"jsonrpc", "2.0"},
+          {"id", id},
+          {"result",
+           {{"content",
+             nlohmann::json::array({{{"type", "text"}, {"text", structured.dump()}}})},
+            {"structuredContent", structured},
+            {"isError", false}}},
+      };
+    };
 
     if (tool_name == "track_a_get_chat_info") {
       const auto chat = store_.find_chat(chat_id);
@@ -85,15 +126,12 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
       (void)track_a_.record_audit_event(
           mcp_actor_id, "mcp", "MCP_TRACK_A_GET_CHAT_INFO",
           chat_id, std::nullopt, "{}", now_ms);
-      return {
-          {"jsonrpc", "2.0"},
-          {"id", id},
-          {"result",
-           {{"chat_id", chat.value->chat_id},
-            {"chat_type", chat.value->chat_type},
-            {"title", chat.value->title},
-            {"current_epoch", chat.value->current_epoch}}},
-      };
+      return make_tool_result({
+          {"chat_id", chat.value->chat_id},
+          {"chat_type", chat.value->chat_type},
+          {"title", chat.value->title},
+          {"current_epoch", chat.value->current_epoch},
+      });
     }
 
     if (tool_name == "track_a_latest_checkpoint") {
@@ -109,14 +147,11 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
       (void)track_a_.record_audit_event(
           mcp_actor_id, "mcp", "MCP_TRACK_A_LATEST_CHECKPOINT",
           chat_id, (*ckpt.value)->checkpoint_id, "{}", now_ms);
-      return {
-          {"jsonrpc", "2.0"},
-          {"id", id},
-          {"result",
-           {{"checkpoint_id", (*ckpt.value)->checkpoint_id},
-            {"checkpoint_seq", (*ckpt.value)->checkpoint_seq},
-            {"epoch", (*ckpt.value)->epoch}}},
-      };
+      return make_tool_result({
+          {"checkpoint_id", (*ckpt.value)->checkpoint_id},
+          {"checkpoint_seq", (*ckpt.value)->checkpoint_seq},
+          {"epoch", (*ckpt.value)->epoch},
+      });
     }
   }
 
