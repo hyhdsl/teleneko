@@ -1816,4 +1816,230 @@ StorageResult<std::vector<std::string>> MysqlTrackAStore::list_blocked_users(
   return StorageResult<std::vector<std::string>>::success(std::move(out));
 }
 
+StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page_before(
+    std::string_view chat_id,
+    uint64_t before_chat_seq,
+    int64_t effective_cutoff_ms,
+    uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const uint32_t safe_limit = std::clamp<uint32_t>(limit, 1U, 500U);
+  const std::string sql =
+      "SELECT m.message_id, m.chat_id, m.chat_seq, m.sender_id, m.sender_device_id, m.epoch, "
+      "m.created_at_ms, m.is_recalled, m.ciphertext, m.content_nonce, m.wrapped_dek_group, "
+      "m.group_wrap_nonce, m.wrapped_dek_audit, m.audit_key_version, m.sig_sender, m.merkle_leaf_hash, "
+      "r.recall_event_id, r.actor_id, r.actor_role, r.reason_code, r.recalled_at_ms, r.tombstone_sig, r.tombstone_leaf_hash, "
+      "m.reply_to_message_id, m.mentioned_principal_ids_json, m.mention_all, "
+      "CASE WHEN m.reply_to_message_id IS NOT NULL AND (p.message_id IS NULL OR p.is_recalled=1) THEN 1 ELSE 0 END, "
+      "CASE WHEN m.reply_to_message_id IS NOT NULL AND p.message_id IS NOT NULL AND p.is_recalled=0 THEN p.chat_seq ELSE 0 END "
+      "FROM messages m LEFT JOIN recall_events r ON r.target_message_id=m.message_id "
+      "LEFT JOIN messages p ON p.message_id=m.reply_to_message_id "
+      "WHERE m.chat_id=" + quote_str_unlocked(chat_id) + " AND m.chat_seq < " +
+      std::to_string(before_chat_seq) + " AND m.created_at_ms >= " +
+      std::to_string(effective_cutoff_ms) + " ORDER BY m.chat_seq DESC LIMIT " +
+      std::to_string(safe_limit + 1U);
+  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  SyncPageResult page;
+  page.effective_cutoff_ms = effective_cutoff_ms;
+  while (MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr) {
+    if (page.items.size() == safe_limit) {
+      page.has_more = true;
+      break;
+    }
+    auto* lens = mysql_fetch_lengths(g.res);
+    SyncItemRecord item;
+    auto& m = item.message;
+    m.message_id = field_str(row, lens, 0);
+    m.chat_id = field_str(row, lens, 1);
+    m.chat_seq = field_u64(row, 2);
+    m.sender_id = field_str(row, lens, 3);
+    m.sender_device_id = field_str(row, lens, 4);
+    m.epoch = field_u64(row, 5);
+    m.created_at_ms = field_i64(row, 6);
+    m.is_recalled = field_i64(row, 7) != 0;
+    m.audit_key_version = static_cast<uint32_t>(field_u64(row, 13));
+    m.sig_sender = field_fixed<64>(row, lens, 14);
+    m.merkle_leaf_hash = field_fixed<32>(row, lens, 15);
+    if (row[23] != nullptr) m.reply_to_message_id = field_str(row, lens, 23);
+    if (row[24] != nullptr) {
+      const std::string mj = field_str(row, lens, 24);
+      size_t pos = 0;
+      while ((pos = mj.find('"', pos)) != std::string::npos) {
+        const size_t end = mj.find('"', pos + 1U);
+        if (end == std::string::npos) break;
+        if (end > pos + 1U) m.mentioned_principal_ids.push_back(mj.substr(pos + 1U, end - pos - 1U));
+        pos = end + 1U;
+      }
+    }
+    m.mention_all = field_i64(row, 25) != 0;
+    m.reply_target_recalled = field_i64(row, 26) != 0;
+    m.reply_to_chat_seq = field_u64(row, 27);
+    if (!m.is_recalled) {
+      m.ciphertext = field_blob(row, lens, 8);
+      m.content_nonce = field_blob(row, lens, 9);
+      m.wrapped_dek_group = field_blob(row, lens, 10);
+      m.group_wrap_nonce = field_blob(row, lens, 11);
+      m.wrapped_dek_audit = field_blob(row, lens, 12);
+    } else if (row[16] != nullptr) {
+      RecallEventRecord tomb;
+      tomb.recall_event_id = field_str(row, lens, 16);
+      tomb.chat_id = m.chat_id;
+      tomb.target_message_id = m.message_id;
+      tomb.actor_id = field_str(row, lens, 17);
+      tomb.actor_role = field_str(row, lens, 18);
+      tomb.reason_code = static_cast<uint32_t>(field_u64(row, 19));
+      tomb.recalled_at_ms = field_i64(row, 20);
+      tomb.tombstone_sig = field_fixed<64>(row, lens, 21);
+      tomb.tombstone_leaf_hash = field_fixed<32>(row, lens, 22);
+      item.recall_tombstone = std::move(tomb);
+    }
+    page.items.push_back(std::move(item));
+  }
+
+  std::reverse(page.items.begin(), page.items.end());
+  if (!page.items.empty()) {
+    page.earliest_chat_seq = page.items.front().message.chat_seq;
+    page.next_after_chat_seq = page.items.back().message.chat_seq;
+  }
+  return StorageResult<SyncPageResult>::success(std::move(page));
+}
+
+StorageResult<std::vector<std::string>> MysqlTrackAStore::list_pinned_message_ids(
+    std::string_view chat_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<std::vector<std::string>>::failure(
+        ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "SELECT p.message_id FROM pinned_messages p "
+      "JOIN messages m ON m.message_id=p.message_id AND m.chat_id=p.chat_id "
+      "WHERE p.chat_id=" + quote_str_unlocked(chat_id) +
+      " AND p.pinned_flag=1 AND m.is_recalled=0 ORDER BY p.pinned_at_ms DESC";
+  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    return StorageResult<std::vector<std::string>>::failure(
+        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  std::vector<std::string> out;
+  while (MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr) {
+    auto* lens = mysql_fetch_lengths(g.res);
+    out.push_back(field_str(row, lens, 0));
+  }
+  return StorageResult<std::vector<std::string>>::success(std::move(out));
+}
+
+StorageResult<uint64_t> MysqlTrackAStore::count_unread_mentions(std::string_view chat_id,
+                                                                std::string_view principal_id,
+                                                                uint64_t last_read_seq,
+                                                                int64_t effective_cutoff_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string quoted_pid = "\"" + std::string(principal_id) + "\"";
+  const std::string sql =
+      "SELECT COUNT(*) FROM messages WHERE chat_id=" + quote_str_unlocked(chat_id) +
+      " AND chat_seq > " + std::to_string(last_read_seq) +
+      " AND created_at_ms >= " + std::to_string(effective_cutoff_ms) +
+      " AND is_recalled=0 AND sender_id != " + quote_str_unlocked(principal_id) +
+      " AND (mention_all=1 OR LOCATE(" + quote_str_unlocked(quoted_pid) +
+      ", mentioned_principal_ids_json) > 0)";
+  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  uint64_t cnt = 0;
+  if (MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr) {
+    cnt = field_u64(row, 0);
+  }
+  return StorageResult<uint64_t>::success(cnt);
+}
+
+StorageResult<std::vector<UserRecord>> MysqlTrackAStore::search_users(std::string_view query,
+                                                                      uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<std::vector<UserRecord>>::failure(
+        ProtocolErrorCode::InternalError, "not connected");
+  }
+  const uint32_t safe_limit = std::clamp<uint32_t>(limit, 1U, 20U);
+  std::string like_pat = "%";
+  for (char c : query) {
+    if (c == '%' || c == '_' || c == '\\') like_pat.push_back('\\');
+    like_pat.push_back(c);
+  }
+  like_pat.push_back('%');
+  const std::string q_like = quote_str_unlocked(like_pat);
+  const std::string sql =
+      "SELECT user_id, username, display_name, avatar_sha256, bio, status FROM users "
+      "WHERE status='active' AND (LOWER(username) LIKE LOWER(" + q_like +
+      ") OR LOWER(display_name) LIKE LOWER(" + q_like + ")) ORDER BY username ASC LIMIT " +
+      std::to_string(safe_limit);
+  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    return StorageResult<std::vector<UserRecord>>::failure(
+        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  std::vector<UserRecord> out;
+  while (MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr) {
+    auto* lens = mysql_fetch_lengths(g.res);
+    UserRecord u;
+    u.user_id = field_str(row, lens, 0);
+    u.username = field_str(row, lens, 1);
+    u.display_name = field_str(row, lens, 2);
+    u.avatar_sha256 = field_str(row, lens, 3);
+    u.bio = field_str(row, lens, 4);
+    u.status = field_str(row, lens, 5);
+    out.push_back(std::move(u));
+  }
+  return StorageResult<std::vector<UserRecord>>::success(std::move(out));
+}
+
+StorageResult<std::vector<PublicChatSummaryRecord>> MysqlTrackAStore::list_public_chats(
+    std::string_view query,
+    uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<std::vector<PublicChatSummaryRecord>>::failure(
+        ProtocolErrorCode::InternalError, "not connected");
+  }
+  const uint32_t safe_limit = std::clamp<uint32_t>(limit, 1U, 50U);
+  std::string where_title;
+  if (!query.empty()) {
+    std::string like_pat = "%";
+    for (char c : query) {
+      if (c == '%' || c == '_' || c == '\\') like_pat.push_back('\\');
+      like_pat.push_back(c);
+    }
+    like_pat.push_back('%');
+    where_title = " AND LOWER(c.title) LIKE LOWER(" + quote_str_unlocked(like_pat) + ")";
+  }
+  const std::string sql =
+      "SELECT c.chat_id, c.title, "
+      "(SELECT COUNT(*) FROM chat_members cm WHERE cm.chat_id=c.chat_id AND cm.join_state='active') "
+      "FROM chats c WHERE c.chat_type='public_channel'" + where_title +
+      " ORDER BY c.created_at_ms DESC LIMIT " + std::to_string(safe_limit);
+  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    return StorageResult<std::vector<PublicChatSummaryRecord>>::failure(
+        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  std::vector<PublicChatSummaryRecord> out;
+  while (MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr) {
+    auto* lens = mysql_fetch_lengths(g.res);
+    PublicChatSummaryRecord item;
+    item.chat_id = field_str(row, lens, 0);
+    item.title = field_str(row, lens, 1);
+    item.member_count = field_u64(row, 2);
+    out.push_back(std::move(item));
+  }
+  return StorageResult<std::vector<PublicChatSummaryRecord>>::success(std::move(out));
+}
+
 }  // namespace teleneko::server::storage

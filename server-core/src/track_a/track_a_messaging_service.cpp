@@ -281,7 +281,8 @@ storage::StorageResult<storage::SyncPageResult> TrackAChatService::sync_messages
     std::string_view requester_principal_id,
     uint64_t after_chat_seq,
     uint32_t limit,
-    int64_t now_ms) {
+    int64_t now_ms,
+    uint64_t before_chat_seq) {
   const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
   if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
     return storage::StorageResult<storage::SyncPageResult>::failure(
@@ -308,7 +309,14 @@ storage::StorageResult<storage::SyncPageResult> TrackAChatService::sync_messages
   const int64_t cutoff_ms = policy::RetentionPolicyEngine::compute_effective_cutoff_ms(
       now_ms, cfg, chat.value->retention_days_override);
 
-  return store_.fetch_sync_page(chat_id, after_chat_seq, cutoff_ms, limit);
+  if (before_chat_seq > 0) {
+    return store_.fetch_sync_page_before(chat_id, before_chat_seq, cutoff_ms, limit);
+  }
+  auto res = store_.fetch_sync_page(chat_id, after_chat_seq, cutoff_ms, limit);
+  if (res.ok() && !res.value->items.empty()) {
+    res.value->earliest_chat_seq = res.value->items.front().message.chat_seq;
+  }
+  return res;
 }
 
 storage::StorageResult<int64_t> TrackAChatService::authorize_active_member_and_cutoff(

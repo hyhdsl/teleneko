@@ -2298,4 +2298,291 @@ StorageResult<std::vector<std::string>> SqliteTrackAStore::list_blocked_users(
   return StorageResult<std::vector<std::string>>::success(std::move(out));
 }
 
+StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page_before(
+    std::string_view chat_id,
+    uint64_t before_chat_seq,
+    int64_t effective_cutoff_ms,
+    uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard q;
+  const char* sql =
+      "SELECT m.message_id, m.chat_id, m.chat_seq, m.sender_id, m.sender_device_id, m.epoch, "
+      "m.created_at_ms, m.is_recalled, m.ciphertext, m.content_nonce, m.wrapped_dek_group, "
+      "m.group_wrap_nonce, m.wrapped_dek_audit, m.audit_key_version, m.sig_sender, m.merkle_leaf_hash, "
+      "r.recall_event_id, r.actor_id, r.actor_role, r.reason_code, r.recalled_at_ms, r.tombstone_sig, r.tombstone_leaf_hash, "
+      "m.reply_to_message_id, m.mentioned_principal_ids_json, m.mention_all, "
+      "CASE WHEN m.reply_to_message_id IS NOT NULL AND (p.message_id IS NULL OR p.is_recalled = 1) THEN 1 ELSE 0 END, "
+      "CASE WHEN m.reply_to_message_id IS NOT NULL AND p.message_id IS NOT NULL AND p.is_recalled = 0 THEN p.chat_seq ELSE 0 END "
+      "FROM messages m "
+      "LEFT JOIN recall_events r ON r.target_message_id = m.message_id "
+      "LEFT JOIN messages p ON p.message_id = m.reply_to_message_id "
+      "WHERE m.chat_id = ? AND m.chat_seq < ? AND m.created_at_ms >= ? "
+      "ORDER BY m.chat_seq DESC LIMIT ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &q.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  const uint32_t safe_limit = std::clamp<uint32_t>(limit, 1U, 500U);
+  const int64_t safe_before = static_cast<int64_t>(
+      std::min<uint64_t>(before_chat_seq, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+  bind_text(q.stmt, 1, chat_id);
+  sqlite3_bind_int64(q.stmt, 2, safe_before);
+  sqlite3_bind_int64(q.stmt, 3, effective_cutoff_ms);
+  sqlite3_bind_int64(q.stmt, 4, static_cast<int64_t>(safe_limit + 1U));
+
+  SyncPageResult page;
+  page.effective_cutoff_ms = effective_cutoff_ms;
+  while (sqlite3_step(q.stmt) == SQLITE_ROW) {
+    if (page.items.size() == safe_limit) {
+      page.has_more = true;
+      break;
+    }
+    SyncItemRecord item;
+    auto& m = item.message;
+    m.message_id = col_text(q.stmt, 0);
+    m.chat_id = col_text(q.stmt, 1);
+    m.chat_seq = static_cast<uint64_t>(sqlite3_column_int64(q.stmt, 2));
+    m.sender_id = col_text(q.stmt, 3);
+    m.sender_device_id = col_text(q.stmt, 4);
+    m.epoch = static_cast<uint64_t>(sqlite3_column_int64(q.stmt, 5));
+    m.created_at_ms = sqlite3_column_int64(q.stmt, 6);
+    m.is_recalled = sqlite3_column_int(q.stmt, 7) != 0;
+    m.audit_key_version = static_cast<uint32_t>(sqlite3_column_int64(q.stmt, 13));
+    m.sig_sender = col_fixed_blob<64>(q.stmt, 14);
+    m.merkle_leaf_hash = col_fixed_blob<32>(q.stmt, 15);
+    if (sqlite3_column_type(q.stmt, 23) != SQLITE_NULL) {
+      m.reply_to_message_id = col_text(q.stmt, 23);
+    }
+    {
+      const std::string mj = col_text(q.stmt, 24);
+      size_t pos = 0;
+      while ((pos = mj.find('"', pos)) != std::string::npos) {
+        const size_t end = mj.find('"', pos + 1U);
+        if (end == std::string::npos) break;
+        if (end > pos + 1U) {
+          m.mentioned_principal_ids.push_back(mj.substr(pos + 1U, end - pos - 1U));
+        }
+        pos = end + 1U;
+      }
+    }
+    m.mention_all = sqlite3_column_int(q.stmt, 25) != 0;
+    m.reply_target_recalled = sqlite3_column_int(q.stmt, 26) != 0;
+    m.reply_to_chat_seq = static_cast<uint64_t>(sqlite3_column_int64(q.stmt, 27));
+    if (!m.is_recalled) {
+      m.ciphertext = col_blob(q.stmt, 8);
+      m.content_nonce = col_blob(q.stmt, 9);
+      m.wrapped_dek_group = col_blob(q.stmt, 10);
+      m.group_wrap_nonce = col_blob(q.stmt, 11);
+      m.wrapped_dek_audit = col_blob(q.stmt, 12);
+    } else if (sqlite3_column_type(q.stmt, 16) != SQLITE_NULL) {
+      RecallEventRecord tomb;
+      tomb.recall_event_id = col_text(q.stmt, 16);
+      tomb.chat_id = m.chat_id;
+      tomb.target_message_id = m.message_id;
+      tomb.actor_id = col_text(q.stmt, 17);
+      tomb.actor_role = col_text(q.stmt, 18);
+      tomb.reason_code = static_cast<uint32_t>(sqlite3_column_int64(q.stmt, 19));
+      tomb.recalled_at_ms = sqlite3_column_int64(q.stmt, 20);
+      tomb.tombstone_sig = col_fixed_blob<64>(q.stmt, 21);
+      tomb.tombstone_leaf_hash = col_fixed_blob<32>(q.stmt, 22);
+      item.recall_tombstone = std::move(tomb);
+    }
+    page.items.push_back(std::move(item));
+  }
+
+  // Reverse into chronological ascending `chat_seq` display order.
+  std::reverse(page.items.begin(), page.items.end());
+  if (!page.items.empty()) {
+    page.earliest_chat_seq = page.items.front().message.chat_seq;
+    page.next_after_chat_seq = page.items.back().message.chat_seq;
+  }
+
+  std::unordered_map<std::string, size_t> active_msg_idx;
+  std::vector<std::string> active_msg_ids;
+  for (size_t i = 0; i < page.items.size(); ++i) {
+    if (!page.items[i].message.is_recalled) {
+      active_msg_idx.emplace(page.items[i].message.message_id, i);
+      active_msg_ids.push_back(page.items[i].message.message_id);
+    }
+  }
+  if (!active_msg_ids.empty()) {
+    std::string msql =
+        "SELECT message_id, sha256_hex FROM chat_media_refs "
+        "WHERE chat_id = ? AND visibility_state = 'ACTIVE' AND message_id IN (";
+    for (size_t i = 0; i < active_msg_ids.size(); ++i) {
+      if (i > 0) msql += ',';
+      msql += '?';
+    }
+    msql += ") ORDER BY ref_id ASC";
+    StmtGuard mq;
+    if (sqlite3_prepare_v2(db_, msql.c_str(), -1, &mq.stmt, nullptr) == SQLITE_OK) {
+      bind_text(mq.stmt, 1, chat_id);
+      for (size_t i = 0; i < active_msg_ids.size(); ++i) {
+        bind_text(mq.stmt, static_cast<int>(i + 2U), active_msg_ids[i]);
+      }
+      while (sqlite3_step(mq.stmt) == SQLITE_ROW) {
+        const auto it = active_msg_idx.find(col_text(mq.stmt, 0));
+        if (it != active_msg_idx.end()) {
+          page.items[it->second].message.media_sha256_refs.push_back(col_text(mq.stmt, 1));
+        }
+      }
+    }
+    std::string rsql =
+        "SELECT message_id, emoji, principal_id FROM message_reactions "
+        "WHERE chat_id = ? AND message_id IN (";
+    for (size_t i = 0; i < active_msg_ids.size(); ++i) {
+      if (i > 0) rsql += ',';
+      rsql += '?';
+    }
+    rsql += ") ORDER BY created_at_ms ASC";
+    StmtGuard rq;
+    if (sqlite3_prepare_v2(db_, rsql.c_str(), -1, &rq.stmt, nullptr) == SQLITE_OK) {
+      bind_text(rq.stmt, 1, chat_id);
+      for (size_t i = 0; i < active_msg_ids.size(); ++i) {
+        bind_text(rq.stmt, static_cast<int>(i + 2U), active_msg_ids[i]);
+      }
+      while (sqlite3_step(rq.stmt) == SQLITE_ROW) {
+        const auto it = active_msg_idx.find(col_text(rq.stmt, 0));
+        if (it == active_msg_idx.end()) continue;
+        const std::string em = col_text(rq.stmt, 1);
+        const std::string pid = col_text(rq.stmt, 2);
+        auto& groups = page.items[it->second].message.reactions;
+        auto git = std::find_if(groups.begin(), groups.end(),
+                                [&](const MessageReactionGroup& grp) { return grp.emoji == em; });
+        if (git == groups.end()) {
+          groups.push_back(MessageReactionGroup{em, {pid}});
+        } else {
+          git->principal_ids.push_back(pid);
+        }
+      }
+    }
+  }
+  return StorageResult<SyncPageResult>::success(std::move(page));
+}
+
+StorageResult<std::vector<std::string>> SqliteTrackAStore::list_pinned_message_ids(
+    std::string_view chat_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT p.message_id FROM pinned_messages p "
+      "JOIN messages m ON m.message_id = p.message_id AND m.chat_id = p.chat_id "
+      "WHERE p.chat_id = ? AND p.pinned_flag = 1 AND m.is_recalled = 0 "
+      "ORDER BY p.pinned_at_ms DESC";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::vector<std::string>>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, chat_id);
+  std::vector<std::string> out;
+  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    out.push_back(col_text(g.stmt, 0));
+  }
+  return StorageResult<std::vector<std::string>>::success(std::move(out));
+}
+
+StorageResult<uint64_t> SqliteTrackAStore::count_unread_mentions(std::string_view chat_id,
+                                                                 std::string_view principal_id,
+                                                                 uint64_t last_read_seq,
+                                                                 int64_t effective_cutoff_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT COUNT(*) FROM messages "
+      "WHERE chat_id = ? AND chat_seq > ? AND created_at_ms >= ? AND is_recalled = 0 "
+      "AND sender_id != ? AND (mention_all = 1 OR instr(mentioned_principal_ids_json, ?) > 0)";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  const std::string quoted_pid = "\"" + std::string(principal_id) + "\"";
+  bind_text(g.stmt, 1, chat_id);
+  sqlite3_bind_int64(g.stmt, 2, static_cast<int64_t>(last_read_seq));
+  sqlite3_bind_int64(g.stmt, 3, effective_cutoff_ms);
+  bind_text(g.stmt, 4, principal_id);
+  bind_text(g.stmt, 5, quoted_pid);
+  uint64_t cnt = 0;
+  if (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    cnt = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 0));
+  }
+  return StorageResult<uint64_t>::success(cnt);
+}
+
+StorageResult<std::vector<UserRecord>> SqliteTrackAStore::search_users(std::string_view query,
+                                                                       uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const uint32_t safe_limit = std::clamp<uint32_t>(limit, 1U, 20U);
+  std::string escaped;
+  escaped.reserve(query.size() + 2);
+  escaped.push_back('%');
+  for (char c : query) {
+    if (c == '%' || c == '_' || c == '\\') escaped.push_back('\\');
+    escaped.push_back(c);
+  }
+  escaped.push_back('%');
+
+  StmtGuard g;
+  const char* sql =
+      "SELECT user_id, username, display_name, avatar_sha256, bio, status "
+      "FROM users WHERE status = 'active' "
+      "AND (LOWER(username) LIKE LOWER(?) ESCAPE '\\' OR LOWER(display_name) LIKE LOWER(?) ESCAPE '\\') "
+      "ORDER BY username ASC LIMIT ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::vector<UserRecord>>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, escaped);
+  bind_text(g.stmt, 2, escaped);
+  sqlite3_bind_int64(g.stmt, 3, static_cast<int64_t>(safe_limit));
+  std::vector<UserRecord> out;
+  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    UserRecord u;
+    u.user_id = col_text(g.stmt, 0);
+    u.username = col_text(g.stmt, 1);
+    u.display_name = col_text(g.stmt, 2);
+    u.avatar_sha256 = col_text(g.stmt, 3);
+    u.bio = col_text(g.stmt, 4);
+    u.status = col_text(g.stmt, 5);
+    out.push_back(std::move(u));
+  }
+  return StorageResult<std::vector<UserRecord>>::success(std::move(out));
+}
+
+StorageResult<std::vector<PublicChatSummaryRecord>> SqliteTrackAStore::list_public_chats(
+    std::string_view query,
+    uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const uint32_t safe_limit = std::clamp<uint32_t>(limit, 1U, 50U);
+  std::string escaped;
+  escaped.reserve(query.size() + 2);
+  escaped.push_back('%');
+  for (char c : query) {
+    if (c == '%' || c == '_' || c == '\\') escaped.push_back('\\');
+    escaped.push_back(c);
+  }
+  escaped.push_back('%');
+
+  StmtGuard g;
+  const char* sql =
+      "SELECT c.chat_id, c.title, "
+      "(SELECT COUNT(*) FROM chat_members cm WHERE cm.chat_id = c.chat_id AND cm.join_state = 'active') "
+      "FROM chats c WHERE c.chat_type = 'public_channel' "
+      "AND (? = '' OR LOWER(c.title) LIKE LOWER(?) ESCAPE '\\') "
+      "ORDER BY c.created_at_ms DESC LIMIT ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::vector<PublicChatSummaryRecord>>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, query);
+  bind_text(g.stmt, 2, escaped);
+  sqlite3_bind_int64(g.stmt, 3, static_cast<int64_t>(safe_limit));
+  std::vector<PublicChatSummaryRecord> out;
+  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    PublicChatSummaryRecord item;
+    item.chat_id = col_text(g.stmt, 0);
+    item.title = col_text(g.stmt, 1);
+    item.member_count = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 2));
+    out.push_back(std::move(item));
+  }
+  return StorageResult<std::vector<PublicChatSummaryRecord>>::success(std::move(out));
+}
+
 }  // namespace teleneko::server::storage

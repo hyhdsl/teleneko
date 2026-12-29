@@ -258,6 +258,17 @@ struct ChatSummaryRecord {
   ChatRecord chat;              ///< Chat metadata, current epoch, and announcement.
   ChatMemberRecord membership;  ///< Caller's role, permissions, wrapped epoch key, and read cursor.
   uint64_t latest_chat_seq = 0; ///< Highest `chat_seq` currently persisted in this chat.
+  std::vector<std::string> pinned_message_ids; ///< Currently pinned message IDs (newest pin first).
+  uint64_t unread_mention_count = 0;           ///< Unread active messages mentioning caller or `@all`.
+};
+
+/**
+ * @brief Lightweight public-channel discovery item returned by `list_public_chats()`.
+ */
+struct PublicChatSummaryRecord {
+  std::string chat_id;          ///< Track A chat identifier (`c_<uuidv7>`).
+  std::string title;            ///< Public channel display title.
+  uint64_t member_count = 0;    ///< Active member count in this channel.
 };
 
 /**
@@ -361,10 +372,11 @@ struct SyncItemRecord {
  * @brief Paginated result returned by `ITrackAStore::fetch_sync_page()`.
  */
 struct SyncPageResult {
-  std::vector<SyncItemRecord> items;  ///< Ordered slice of messages with `chat_seq > after_chat_seq` and `created_at_ms >= effective_cutoff_ms`.
-  uint64_t next_after_chat_seq = 0;   ///< Cursor (`chat_seq` of last returned item) for fetching the next page.
-  bool has_more = false;              ///< True if additional unexpired messages exist beyond this page.
+  std::vector<SyncItemRecord> items;  ///< Ordered slice of messages in ascending `chat_seq` display order.
+  uint64_t next_after_chat_seq = 0;   ///< Highest `chat_seq` returned (cursor for forward sync).
+  bool has_more = false;              ///< True if additional unexpired messages exist in the requested direction.
   int64_t effective_cutoff_ms = 0;    ///< Retention cutoff timestamp enforced while building this page.
+  uint64_t earliest_chat_seq = 0;     ///< Lowest `chat_seq` returned (pass as `before_chat_seq` to scroll older history).
 };
 
 /**
@@ -492,6 +504,13 @@ class ITrackAStore {
       std::string_view principal_id) = 0;
   /// @brief Lists up to @p limit Track A chats (for background retention pruning & Merkle checkpoints).
   virtual StorageResult<std::vector<ChatRecord>> list_all_chats(uint32_t limit) = 0;
+  /// @brief Lists discoverable `public_channel` Track A chats matching optional title substring @p query.
+  virtual StorageResult<std::vector<PublicChatSummaryRecord>> list_public_chats(
+      std::string_view query,
+      uint32_t limit) = 0;
+  /// @brief Case-insensitive prefix/substring search over active registered users (capped at 20).
+  virtual StorageResult<std::vector<UserRecord>> search_users(std::string_view query,
+                                                              uint32_t limit) = 0;
   /// @brief Monotonically advances a member's `last_read_seq` read cursor in @p chat_id.
   virtual StorageStatus update_member_read_cursor(std::string_view chat_id,
                                                   std::string_view principal_id,
@@ -543,6 +562,19 @@ class ITrackAStore {
                                                         uint64_t after_chat_seq,
                                                         int64_t effective_cutoff_ms,
                                                         uint32_t limit) = 0;
+  /// @brief Fetches up to @p limit unexpired messages with `chat_seq < before_chat_seq`, returned in ascending order.
+  virtual StorageResult<SyncPageResult> fetch_sync_page_before(std::string_view chat_id,
+                                                               uint64_t before_chat_seq,
+                                                               int64_t effective_cutoff_ms,
+                                                               uint32_t limit) = 0;
+  /// @brief Lists currently pinned message IDs (`pinned_flag = 1`) for @p chat_id, newest pin first.
+  virtual StorageResult<std::vector<std::string>> list_pinned_message_ids(
+      std::string_view chat_id) = 0;
+  /// @brief Counts unread active messages in @p chat_id mentioning @p principal_id or `@all`.
+  virtual StorageResult<uint64_t> count_unread_mentions(std::string_view chat_id,
+                                                        std::string_view principal_id,
+                                                        uint64_t last_read_seq,
+                                                        int64_t effective_cutoff_ms) = 0;
 
   /**
    * @brief Atomically recalls a Track A message within a single database transaction.
