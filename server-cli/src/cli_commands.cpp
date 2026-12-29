@@ -494,6 +494,32 @@ int run_cli_argv(int argc,
   auto* opt_chat_ret_days = cmd_chat_ret->add_option("--days", chat_ret_days_val, "Retention override in days");
   cmd_chat_ret->add_flag("--clear", chat_ret_opts.clear_override, "Clear override and inherit global policy");
 
+  ChatRenameOptions chat_rename_opts;
+  auto* cmd_chat_rename = grp_chat->add_subcommand("rename", "Rename a Track A group/channel/room (Admin/Owner)");
+  cmd_chat_rename->fallthrough(true);
+  cmd_chat_rename->add_option("--chat-id", chat_rename_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+  cmd_chat_rename->add_option("--actor", chat_rename_opts.actor_user_id, "Acting Admin/Owner user ID (u_<uuidv7>)")->required();
+  cmd_chat_rename->add_option("--title", chat_rename_opts.title, "New UTF-8 chat title (<= 128 bytes)")->required();
+
+  ChatTransferOwnerOptions chat_transfer_opts;
+  auto* cmd_chat_transfer = grp_chat->add_subcommand("transfer-owner", "Atomically transfer Track A group ownership");
+  cmd_chat_transfer->fallthrough(true);
+  cmd_chat_transfer->add_option("--chat-id", chat_transfer_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+  cmd_chat_transfer->add_option("--actor", chat_transfer_opts.actor_user_id, "Current Owner user ID (u_<uuidv7>)")->required();
+  cmd_chat_transfer->add_option("--new-owner", chat_transfer_opts.new_owner_user_id, "New Owner user ID (u_<uuidv7>)")->required();
+
+  ChatMuteMemberOptions chat_mute_opts;
+  uint64_t chat_mute_dur_val = 0;
+  int64_t chat_mute_until_val = 0;
+  auto* cmd_chat_mute = grp_chat->add_subcommand("mute-member", "Temporarily mute or unmute a lower-role Track A member");
+  cmd_chat_mute->fallthrough(true);
+  cmd_chat_mute->add_option("--chat-id", chat_mute_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+  cmd_chat_mute->add_option("--actor", chat_mute_opts.actor_user_id, "Acting Moderator/Admin/Owner user ID")->required();
+  cmd_chat_mute->add_option("--target", chat_mute_opts.target_principal_id, "Target principal ID (u_* or g_*)")->required();
+  auto* opt_chat_mute_dur = cmd_chat_mute->add_option("--duration-sec", chat_mute_dur_val, "Mute duration in seconds from now");
+  auto* opt_chat_mute_until = cmd_chat_mute->add_option("--until-ms", chat_mute_until_val, "Absolute mute expiry (UTC epoch ms)");
+  cmd_chat_mute->add_flag("--unmute", chat_mute_opts.unmute, "Clear active mute on target member");
+
   // --- policy command tree ---
   auto* grp_policy = app.add_subcommand("policy", "Inspect and update global server policies");
   grp_policy->require_subcommand(1);
@@ -682,6 +708,20 @@ int run_cli_argv(int argc,
     chat_ret_opts.conn = global_conn;
     if (opt_chat_ret_days->count() > 0) chat_ret_opts.retention_days = chat_ret_days_val;
     return static_cast<int>(run_cmd_chat_set_retention(chat_ret_opts, style, out, err));
+  }
+  if (cmd_chat_rename->parsed()) {
+    chat_rename_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_chat_rename(chat_rename_opts, style, out, err));
+  }
+  if (cmd_chat_transfer->parsed()) {
+    chat_transfer_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_chat_transfer_owner(chat_transfer_opts, style, out, err));
+  }
+  if (cmd_chat_mute->parsed()) {
+    chat_mute_opts.conn = global_conn;
+    if (opt_chat_mute_dur->count() > 0) chat_mute_opts.duration_sec = chat_mute_dur_val;
+    if (opt_chat_mute_until->count() > 0) chat_mute_opts.until_ms = chat_mute_until_val;
+    return static_cast<int>(run_cmd_chat_mute_member(chat_mute_opts, style, out, err));
   }
   if (cmd_policy_show->parsed()) {
     return static_cast<int>(run_cmd_policy_show(PolicyShowOptions{global_conn}, style, out, err));
