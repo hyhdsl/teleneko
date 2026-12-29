@@ -11,9 +11,11 @@
 #include "teleneko/server/api/control_plane_http_server.hpp"
 #include "teleneko/server/api/mcp_server_adapter.hpp"
 #include "teleneko/server/api/review_http_api.hpp"
+#include "teleneko/server/auth/authentication_service.hpp"
 #include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/totp_authenticator.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
 #include "teleneko/shared/identity/rbac_permission_mask.hpp"
@@ -122,7 +124,10 @@ TEST(ControlPlaneHttpAndMcpE2ETest, LiveHttpReviewApiAndStreamableHttpPlusStdioM
   McpServerAdapter mcp_adapter(store, track_a);
 
   asio::io_context io_ctx;
-  ControlPlaneHttpServer http_server(io_ctx, ControlPlaneHttpConfig{"127.0.0.1", 0}, review_api, mcp_adapter);
+  ControlPlaneHttpConfig cp_cfg;
+  cp_cfg.bind_address = "127.0.0.1";
+  cp_cfg.port = 0;
+  ControlPlaneHttpServer http_server(io_ctx, cp_cfg, review_api, mcp_adapter);
   const uint16_t port = http_server.bound_port();
   http_server.start();
   std::thread srv_thread([&io_ctx]() { io_ctx.run(); });
@@ -186,6 +191,146 @@ TEST(ControlPlaneHttpAndMcpE2ETest, LiveHttpReviewApiAndStreamableHttpPlusStdioM
   run_mcp_stdio_loop(mcp_adapter, "bot_stdio", stdio_in, stdio_out);
   EXPECT_NE(stdio_out.str().find("\"teleneko-mcp\""), std::string::npos);
   EXPECT_NE(stdio_out.str().find("\"AuditRoom\""), std::string::npos);
+
+  asio::post(io_ctx, [&http_server]() { http_server.stop(); });
+  io_ctx.stop();
+  srv_thread.join();
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
+}
+
+TEST(CoreHardeningTest, ControlPlaneBearerAuthAndAuditChainContinuityAndTotpKekAndEd25519Reload) {
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   ("teleneko_harden_" + PrefixedUuidV7::generate(EntityPrefix::ChatA).str());
+  std::filesystem::create_directories(tmp);
+
+  SqliteTrackAStore store((tmp / "track_a.db").string());
+  ASSERT_TRUE(store.is_open());
+  {
+    std::ifstream ifs(std::filesystem::path(TELENEKO_SOURCE_DIR) /
+                      "migrations/sqlite/0001_initial_track_a_schema.sql");
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    ASSERT_TRUE(store.apply_migrations(oss.str()).ok());
+  }
+
+  const int64_t now = 1'700'000'000'000LL;
+  const auto tak_kp = X25519KeyPair::generate();
+  ASSERT_TRUE(store.upsert_policy(ServerPolicyRecord{true, 3600, 90, 365, 1, tak_kp.public_key, now}).ok());
+
+  // H2: Ed25519KeyPair::from_secret_key roundtrip preserves public key & signatures.
+  const auto orig_ckpt = Ed25519KeyPair::generate();
+  auto reloaded_ckpt = Ed25519KeyPair::from_secret_key(orig_ckpt.secret_key.span());
+  ASSERT_TRUE(reloaded_ckpt.has_value());
+  EXPECT_EQ(reloaded_ckpt->public_key, orig_ckpt.public_key);
+
+  // H3: Audit log hash chain continuity across TrackAChatService restarts.
+  {
+    TrackAChatService svc_boot1(store, Ed25519KeyPair::generate());
+    ASSERT_TRUE(svc_boot1.record_audit_event("u_admin", "admin", "BOOT1_EVENT", std::nullopt,
+                                             std::nullopt, "{}", now)
+                    .ok());
+  }
+  {
+    TrackAChatService svc_boot2(store, std::move(*reloaded_ckpt));
+    ASSERT_TRUE(svc_boot2.record_audit_event("u_admin", "admin", "BOOT2_EVENT", std::nullopt,
+                                             std::nullopt, "{}", now + 1000)
+                    .ok());
+  }
+  const auto logs = store.list_audit_logs(10);
+  ASSERT_TRUE(logs.ok());
+  ASSERT_EQ(logs.value->size(), 2U);
+  // list_audit_logs is newest-first: logs[0] is BOOT2_EVENT, logs[1] is BOOT1_EVENT.
+  EXPECT_EQ((*logs.value)[0].action_type, "BOOT2_EVENT");
+  EXPECT_EQ((*logs.value)[1].action_type, "BOOT1_EVENT");
+  EXPECT_EQ((*logs.value)[0].prev_log_hash, (*logs.value)[1].entry_hash);
+
+  // H5: TOTP secret encrypted at rest with 32-byte KEK + user_id AAD.
+  std::array<uint8_t, 32> kek{};
+  kek.fill(0x5A);
+  std::array<uint8_t, 32> wrong_kek{};
+  wrong_kek.fill(0xA5);
+
+  const std::string user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const auto raw_totp = TotpAuthenticator::generate_secret();
+  const auto enc_totp = TotpAuthenticator::encrypt_totp_secret(raw_totp.span(), kek, user_id);
+  ASSERT_TRUE(enc_totp.has_value());
+  EXPECT_TRUE(TotpAuthenticator::is_encrypted_totp_secret(*enc_totp));
+  EXPECT_FALSE(TotpAuthenticator::decrypt_totp_secret(*enc_totp, wrong_kek, user_id).has_value());
+  EXPECT_FALSE(TotpAuthenticator::decrypt_totp_secret(*enc_totp, kek, "u_other_user").has_value());
+
+  UserRecord u;
+  u.user_id = user_id;
+  u.username = "totp_kek_user";
+  u.password_hash = *TotpAuthenticator::hash_secret_argon2id("pw-123");
+  u.identity_ed25519_pub = Ed25519KeyPair::generate().public_key;
+  u.totp_enabled = true;
+  u.totp_secret_enc = *enc_totp;
+  u.created_at_ms = now;
+  ASSERT_TRUE(store.create_user(u).ok());
+
+  const auto valid_code = TotpAuthenticator::generate_code(raw_totp.span(), now / 1000LL);
+  ASSERT_TRUE(valid_code.has_value());
+
+  teleneko::server::auth::AuthenticationService auth_wrong_kek(store, wrong_kek);
+  EXPECT_FALSE(auth_wrong_kek
+                   .authenticate_user("totp_kek_user", "pw-123", *valid_code, "", "dev1",
+                                      Ed25519KeyPair::generate().public_key,
+                                      X25519KeyPair::generate().public_key, now)
+                   .ok());
+
+  teleneko::server::auth::AuthenticationService auth_good_kek(store, kek);
+  EXPECT_TRUE(auth_good_kek
+                  .authenticate_user("totp_kek_user", "pw-123", *valid_code, "", "dev1",
+                                     Ed25519KeyPair::generate().public_key,
+                                     X25519KeyPair::generate().public_key, now)
+                  .ok());
+
+  // H1: ControlPlaneHttpServer Bearer token enforcement (/healthz open, /mcp & /v1/review/* require token).
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+  ReviewHttpApi review_api(store, track_a);
+  McpServerAdapter mcp_adapter(store, track_a);
+
+  asio::io_context io_ctx;
+  ControlPlaneHttpConfig hcfg;
+  hcfg.bind_address = "127.0.0.1";
+  hcfg.port = 0;
+  hcfg.bearer_token = "super-secret-ops-token";
+  ControlPlaneHttpServer http_server(io_ctx, hcfg, review_api, mcp_adapter);
+  const uint16_t port = http_server.bound_port();
+  http_server.start();
+  std::thread srv_thread([&io_ctx]() { io_ctx.run(); });
+
+  // /healthz stays accessible without Bearer token
+  const auto r_health = send_http_request(port, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  EXPECT_EQ(r_health.status_code, 200);
+
+  // /mcp without Authorization -> 401
+  const std::string init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}";
+  const auto r_unauth = send_http_request(
+      port,
+      "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+      "Content-Length: " +
+          std::to_string(init_body.size()) + "\r\n\r\n" + init_body);
+  EXPECT_EQ(r_unauth.status_code, 401);
+
+  // /mcp with wrong Bearer token -> 401
+  const auto r_wrong = send_http_request(
+      port,
+      "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong-token\r\n"
+      "Content-Type: application/json\r\nContent-Length: " +
+          std::to_string(init_body.size()) + "\r\n\r\n" + init_body);
+  EXPECT_EQ(r_wrong.status_code, 401);
+
+  // /mcp with valid Bearer token -> 200
+  const auto r_ok = send_http_request(
+      port,
+      "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer super-secret-ops-token\r\n"
+      "Content-Type: application/json\r\nContent-Length: " +
+          std::to_string(init_body.size()) + "\r\n\r\n" + init_body);
+  EXPECT_EQ(r_ok.status_code, 200);
+  EXPECT_TRUE(r_ok.json_body.contains("result"));
 
   asio::post(io_ctx, [&http_server]() { http_server.stop(); });
   io_ctx.stop();

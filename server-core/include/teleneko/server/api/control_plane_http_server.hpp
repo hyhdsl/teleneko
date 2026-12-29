@@ -11,8 +11,10 @@
 #pragma once
 
 #include <asio.hpp>
+#include <asio/ssl.hpp>
 #include <cstdint>
 #include <istream>
+#include <memory>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -28,6 +30,9 @@ namespace teleneko::server::api {
 struct ControlPlaneHttpConfig {
   std::string bind_address = "127.0.0.1";  ///< Local interface IP to bind (defaults to loopback).
   uint16_t port = 0;                       ///< TCP listening port; `0` requests an ephemeral OS-assigned port.
+  std::string bearer_token;                ///< Optional static Bearer token required on `/v1/review/*` and `/mcp`.
+  std::string tls_cert_pem_path;           ///< Optional PEM certificate chain to enable HTTPS (TLS 1.3) on control plane.
+  std::string tls_key_pem_path;            ///< Optional PEM private key paired with `tls_cert_pem_path`.
 };
 
 /**
@@ -85,33 +90,48 @@ class ControlPlaneHttpServer {
   asio::awaitable<void> accept_loop();
 
   /**
-   * @brief Coroutine that parses a single HTTP/1.1 request, routes it, and writes the response.
+   * @brief Coroutine that handles a single accepted client connection (plain HTTP or TLS 1.3 HTTPS).
    *
    * @param socket Accepted client TCP socket.
    */
   asio::awaitable<void> handle_connection(asio::ip::tcp::socket socket);
 
   /**
+   * @brief Parses a single HTTP/1.1 request over @p stream, enforces Bearer auth, routes it, and writes the response.
+   */
+  template <typename AsyncStream>
+  asio::awaitable<void> handle_http_stream(AsyncStream& stream);
+
+  /**
+   * @brief Constant-time verification of the `Authorization: Bearer <token>` header when configured.
+   */
+  bool verify_bearer_auth(std::string_view authorization_header) const noexcept;
+
+  /**
    * @brief Dispatches a parsed HTTP request to healthz, review API, or MCP handlers.
    *
    * @param method           HTTP method (e.g., `"GET"`, `"POST"`).
    * @param target           Request target path (query string stripped or ignored as appropriate).
+   * @param auth_header      Value of `Authorization` header for Bearer token authentication.
    * @param reviewer_header  Value of `X-Teleneko-Reviewer` header for audit attribution.
-   * @param actor_header     Value of `X-Teleneko-Mcp-Actor` header for MCP attribution.
+   * @param actor_header     Value of `X-Teleneko-Actor` / `X-Teleneko-Mcp-Actor` header for MCP attribution.
    * @param body             Raw HTTP request body.
    * @return Structured HTTP status code and JSON response payload.
    */
   HttpApiResponse route_request(std::string_view method,
                                 std::string_view target,
+                                std::string_view auth_header,
                                 std::string_view reviewer_header,
                                 std::string_view actor_header,
                                 std::string_view body);
 
-  asio::io_context& io_ctx_;         ///< Execution context for async accept and socket I/O.
-  asio::ip::tcp::acceptor acceptor_; ///< Listening TCP acceptor.
-  ReviewHttpApi& review_api_;        ///< Track A controlled review API service.
-  McpServerAdapter& mcp_adapter_;    ///< Track A MCP JSON-RPC 2.0 adapter.
-  bool running_ = false;             ///< True while `accept_loop()` is active.
+  asio::io_context& io_ctx_;                    ///< Execution context for async accept and socket I/O.
+  asio::ip::tcp::acceptor acceptor_;            ///< Listening TCP acceptor.
+  ReviewHttpApi& review_api_;                   ///< Track A controlled review API service.
+  McpServerAdapter& mcp_adapter_;               ///< Track A MCP JSON-RPC 2.0 adapter.
+  std::string bearer_token_;                    ///< Optional static Bearer token for control-plane authentication.
+  std::unique_ptr<asio::ssl::context> ssl_ctx_; ///< Optional TLS 1.3 context when HTTPS is configured.
+  bool running_ = false;                        ///< True while `accept_loop()` is active.
 };
 
 /**

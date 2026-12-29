@@ -1276,7 +1276,7 @@ StorageResult<std::vector<AuditLogRecord>> SqliteTrackAStore::list_audit_logs(ui
   const char* sql =
       "SELECT audit_id, actor_id, actor_kind, action_type, target_chat_id, target_entity_id, "
       "metadata_json, prev_log_hash, entry_hash, created_at_ms "
-      "FROM audit_logs ORDER BY created_at_ms DESC LIMIT ?";
+      "FROM audit_logs ORDER BY created_at_ms DESC, audit_id DESC LIMIT ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<std::vector<AuditLogRecord>>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }

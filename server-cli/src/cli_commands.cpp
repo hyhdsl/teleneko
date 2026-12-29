@@ -371,6 +371,7 @@ int run_cli_argv(int argc,
   app.add_option("--mysql-password", global_conn.mysql_password, "MySQL 8.0 password");
   app.add_option("--mysql-db", global_conn.mysql_db, "MySQL 8.0 database name (default: teleneko)");
   app.add_option("--media-root", global_conn.media_root, "Track A CAS media root directory (env: TELENEKO_MEDIA_ROOT)");
+  app.add_option("--totp-kek-file", global_conn.totp_kek_file, "Optional 32-byte hex TOTP at-rest KEK file (env: TELENEKO_TOTP_KEK_FILE)");
   app.add_flag("--json", json_flag, "Emit machine-readable JSON output");
 
   // --- Top-level lifecycle commands ---

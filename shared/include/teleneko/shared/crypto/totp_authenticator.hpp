@@ -29,6 +29,7 @@ class TotpAuthenticator {
   static constexpr uint32_t kDefaultPeriodSec = 30;     ///< Default TOTP step duration (30s).
   static constexpr uint32_t kDefaultDigits = 6;         ///< Default 6-digit decimal OTP length.
   static constexpr size_t kDefaultSecretBytes = 20;     ///< Default 160-bit TOTP shared secret size.
+  static constexpr size_t kTotpKekBytes = 32;           ///< 256-bit server KEK for encrypting TOTP secrets at rest.
 
   /**
    * @brief Generates a fresh cryptographically random TOTP shared secret.
@@ -103,6 +104,42 @@ class TotpAuthenticator {
    * @return Vector of formatted recovery code strings.
    */
   static std::vector<std::string> generate_recovery_codes(size_t count = 8);
+
+  /**
+   * @brief Encrypts a raw TOTP shared secret at rest using XChaCha20-Poly1305 under @p kek.
+   *
+   * Output envelope format: `"TKT1" (4B magic) || nonce (24B) || ciphertext+tag`.
+   * The AEAD associated data binds the envelope to `"teleneko.v1.totp_kek|" + user_id`
+   * so an encrypted secret cannot be transplanted across user accounts.
+   *
+   * @param raw_secret Raw TOTP shared secret bytes (must be non-empty).
+   * @param kek        32-byte server Key Encryption Key (`kTotpKekBytes`).
+   * @param user_id    Canonical user ID (`u_<uuidv7>`) bound into AAD.
+   * @return Encrypted envelope bytes on success, or `std::nullopt` on invalid inputs.
+   */
+  static std::optional<std::vector<uint8_t>> encrypt_totp_secret(
+      std::span<const uint8_t> raw_secret,
+      std::span<const uint8_t> kek,
+      std::string_view user_id);
+
+  /**
+   * @brief Decrypts an at-rest encrypted TOTP secret envelope produced by encrypt_totp_secret().
+   *
+   * @param stored_blob Encrypted `"TKT1"` envelope bytes loaded from `users.totp_secret_enc`.
+   * @param kek         32-byte server Key Encryption Key (`kTotpKekBytes`).
+   * @param user_id     Canonical user ID (`u_<uuidv7>`) expected in AAD.
+   * @return Self-wiping SecureByteBuffer holding the raw TOTP secret, or `std::nullopt`
+   *         if the magic header, KEK, user_id AAD, or Poly1305 tag fails verification.
+   */
+  static std::optional<SecureByteBuffer> decrypt_totp_secret(
+      std::span<const uint8_t> stored_blob,
+      std::span<const uint8_t> kek,
+      std::string_view user_id);
+
+  /**
+   * @brief Returns `true` if @p stored_blob carries the `"TKT1"` encrypted TOTP envelope header.
+   */
+  static bool is_encrypted_totp_secret(std::span<const uint8_t> stored_blob) noexcept;
 };
 
 }  // namespace teleneko::shared::crypto

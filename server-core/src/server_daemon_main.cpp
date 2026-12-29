@@ -10,10 +10,20 @@
  */
 #include <CLI/CLI.hpp>
 #include <asio.hpp>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
+#include <sstream>
 #include <string>
 
 #include "teleneko/server/api/control_plane_http_server.hpp"
@@ -31,6 +41,131 @@
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 #include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/secure_byte_buffer.hpp"
+#include "teleneko/shared/crypto/totp_authenticator.hpp"
+
+namespace {
+
+std::string encode_hex(std::span<const uint8_t> data) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(data.size() * 2);
+  for (uint8_t b : data) {
+    out.push_back(kHex[(b >> 4U) & 0x0FU]);
+    out.push_back(kHex[b & 0x0FU]);
+  }
+  return out;
+}
+
+std::optional<teleneko::shared::crypto::SecureByteBuffer> decode_hex_secret(
+    std::string_view hex) {
+  while (!hex.empty() &&
+         (hex.back() == '\n' || hex.back() == '\r' || hex.back() == ' ' || hex.back() == '\t')) {
+    hex.remove_suffix(1);
+  }
+  if (hex.empty() || (hex.size() % 2) != 0) {
+    return std::nullopt;
+  }
+  auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+  };
+  teleneko::shared::crypto::SecureByteBuffer buf(hex.size() / 2);
+  for (size_t i = 0; i < buf.size(); ++i) {
+    const int hi = nib(hex[i * 2]);
+    const int lo = nib(hex[i * 2 + 1]);
+    if (hi < 0 || lo < 0) return std::nullopt;
+    buf.data()[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return buf;
+}
+
+bool write_secret_file_0600(const std::filesystem::path& path, std::string_view content) {
+  std::error_code ec;
+  if (path.has_parent_path()) {
+    std::filesystem::create_directories(path.parent_path(), ec);
+  }
+  const int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+  if (fd < 0) {
+    return false;
+  }
+  (void)::fchmod(fd, 0600);
+  const ssize_t written = ::write(fd, content.data(), content.size());
+  const bool ok = (written == static_cast<ssize_t>(content.size())) && (::fsync(fd) == 0);
+  ::close(fd);
+  return ok;
+}
+
+std::optional<teleneko::shared::crypto::Ed25519KeyPair> load_or_create_checkpoint_key(
+    const std::filesystem::path& path,
+    teleneko::server::logging::StructuredJsonlLogger& logger) {
+  if (path.empty()) {
+    logger.warn("keys", "checkpoint_key_ephemeral",
+                {{"reason", "checkpoint_key_file is empty; generating ephemeral key"}});
+    return teleneko::shared::crypto::Ed25519KeyPair::generate();
+  }
+  if (std::filesystem::exists(path)) {
+    std::ifstream ifs(path);
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    auto raw = decode_hex_secret(oss.str());
+    if (!raw.has_value()) {
+      logger.fatal("keys", "checkpoint_key_invalid", {{"path", path.string()}});
+      return std::nullopt;
+    }
+    auto kp = teleneko::shared::crypto::Ed25519KeyPair::from_secret_key(raw->span());
+    if (!kp.has_value()) {
+      logger.fatal("keys", "checkpoint_key_invalid_length", {{"path", path.string()}});
+      return std::nullopt;
+    }
+    logger.info("keys", "checkpoint_key_loaded", {{"path", path.string()}});
+    return kp;
+  }
+  auto kp = teleneko::shared::crypto::Ed25519KeyPair::generate();
+  const std::string hex = encode_hex(kp.secret_key.span()) + "\n";
+  if (!write_secret_file_0600(path, hex)) {
+    logger.fatal("keys", "checkpoint_key_write_failed", {{"path", path.string()}});
+    return std::nullopt;
+  }
+  logger.info("keys", "checkpoint_key_generated", {{"path", path.string()}});
+  return kp;
+}
+
+std::optional<std::array<uint8_t, 32>> load_or_create_totp_kek(
+    const std::filesystem::path& path,
+    teleneko::server::logging::StructuredJsonlLogger& logger) {
+  if (path.empty()) {
+    return std::nullopt;
+  }
+  if (std::filesystem::exists(path)) {
+    std::ifstream ifs(path);
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    auto raw = decode_hex_secret(oss.str());
+    if (!raw.has_value() || raw->size() != 32) {
+      logger.fatal("keys", "totp_kek_invalid", {{"path", path.string()}});
+      return std::nullopt;
+    }
+    std::array<uint8_t, 32> kek{};
+    std::copy_n(raw->data(), 32, kek.begin());
+    logger.info("keys", "totp_kek_loaded", {{"path", path.string()}});
+    return kek;
+  }
+  auto raw = teleneko::shared::crypto::SecureByteBuffer::random(32);
+  const std::string hex = encode_hex(raw.span()) + "\n";
+  if (!write_secret_file_0600(path, hex)) {
+    logger.fatal("keys", "totp_kek_write_failed", {{"path", path.string()}});
+    return std::nullopt;
+  }
+  std::array<uint8_t, 32> kek{};
+  std::copy_n(raw.data(), 32, kek.begin());
+  logger.info("keys", "totp_kek_generated", {{"path", path.string()}});
+  return kek;
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
   CLI::App app{"teleneko-server — C++20 Dual-Track Encrypted Chat Server (x86-64 Linux)"};
@@ -55,6 +190,12 @@ int main(int argc, char** argv) {
 
   std::string cli_control_bind;
   uint16_t cli_control_port = 8443;
+  std::string cli_control_token;
+  std::string cli_control_tls_cert;
+  std::string cli_control_tls_key;
+
+  std::string cli_checkpoint_key;
+  std::string cli_totp_kek;
 
   std::string cli_log_format;
   std::string cli_log_level;
@@ -77,6 +218,16 @@ int main(int argc, char** argv) {
   auto* opt_tkey = app.add_option("--tls-key", cli_tls_key, "Server TLS private key PEM path");
   auto* opt_cbind = app.add_option("--control-bind", cli_control_bind, "Control-plane HTTP bind address");
   auto* opt_cport = app.add_option("--control-port", cli_control_port, "Control-plane HTTP port");
+  auto* opt_ctoken = app.add_option("--control-token", cli_control_token,
+                                    "Control-plane Bearer token (env: TELENEKO_CONTROL_TOKEN)");
+  auto* opt_ccert = app.add_option("--control-tls-cert", cli_control_tls_cert,
+                                   "Optional control-plane HTTPS certificate chain PEM path");
+  auto* opt_ckey = app.add_option("--control-tls-key", cli_control_tls_key,
+                                  "Optional control-plane HTTPS private key PEM path");
+  auto* opt_ckpt = app.add_option("--checkpoint-key", cli_checkpoint_key,
+                                  "Persistent Ed25519 checkpoint signing key file (env: TELENEKO_CHECKPOINT_KEY)");
+  auto* opt_tkek = app.add_option("--totp-kek-file", cli_totp_kek,
+                                  "Persistent 32-byte TOTP at-rest KEK file (env: TELENEKO_TOTP_KEK_FILE)");
   auto* opt_lfmt = app.add_option("--log-format", cli_log_format, "Log format: jsonl (default) | text");
   auto* opt_llvl = app.add_option("--log-level", cli_log_level, "Log level: debug | info | warn | error");
   auto* opt_lfile = app.add_option("--log-file", cli_log_file, "Rotating log file path (default: stderr)");
@@ -111,6 +262,11 @@ int main(int argc, char** argv) {
   if (opt_tkey->count() > 0) cfg.tls_key_pem = cli_tls_key;
   if (opt_cbind->count() > 0) cfg.control_bind = cli_control_bind;
   if (opt_cport->count() > 0) cfg.control_port = cli_control_port;
+  if (opt_ctoken->count() > 0) cfg.control_bearer_token = cli_control_token;
+  if (opt_ccert->count() > 0) cfg.control_tls_cert_pem = cli_control_tls_cert;
+  if (opt_ckey->count() > 0) cfg.control_tls_key_pem = cli_control_tls_key;
+  if (opt_ckpt->count() > 0) cfg.checkpoint_key_path = cli_checkpoint_key;
+  if (opt_tkek->count() > 0) cfg.totp_kek_path = cli_totp_kek;
   if (opt_lfmt->count() > 0) {
     cfg.logging.format = teleneko::server::logging::StructuredJsonlLogger::parse_format(cli_log_format);
   }
@@ -160,8 +316,12 @@ int main(int argc, char** argv) {
     store = std::move(sqlite_store);
   }
 
-  teleneko::server::track_a::TrackAChatService track_a(
-      *store, teleneko::shared::crypto::Ed25519KeyPair::generate());
+  auto checkpoint_kp = load_or_create_checkpoint_key(cfg.checkpoint_key_path, logger);
+  if (!checkpoint_kp.has_value()) {
+    return 1;
+  }
+
+  teleneko::server::track_a::TrackAChatService track_a(*store, std::move(*checkpoint_kp));
   teleneko::server::api::McpServerAdapter mcp_adapter(*store, track_a);
 
   // Optional stdio-only mode for direct MCP client integration (no TLS/HTTP sockets opened).
@@ -177,7 +337,15 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  teleneko::server::auth::AuthenticationService auth_svc(*store);
+  std::optional<std::array<uint8_t, 32>> totp_kek;
+  if (!cfg.totp_kek_path.empty()) {
+    totp_kek = load_or_create_totp_kek(cfg.totp_kek_path, logger);
+    if (!totp_kek.has_value()) {
+      return 1;
+    }
+  }
+
+  teleneko::server::auth::AuthenticationService auth_svc(*store, totp_kek);
   teleneko::server::track_a::CasMediaStorage cas(cfg.media_root, *store);
   teleneko::server::track_b::RamOnlyFrameForwarder track_b;
   teleneko::server::network::TrackIsolationRouter router(track_a, track_b, &cas);
@@ -189,7 +357,13 @@ int main(int argc, char** argv) {
   teleneko::server::network::TlsFrameGateway gateway(
       io_ctx, gcfg, *store, auth_svc, track_a, track_b, router);
 
-  teleneko::server::api::ControlPlaneHttpConfig hcfg{cfg.control_bind, cfg.control_port};
+  teleneko::server::api::ControlPlaneHttpConfig hcfg{
+      cfg.control_bind,
+      cfg.control_port,
+      cfg.control_bearer_token,
+      cfg.control_tls_cert_pem,
+      cfg.control_tls_key_pem,
+  };
   teleneko::server::api::ControlPlaneHttpServer control_http(io_ctx, hcfg, review_api, mcp_adapter);
 
   // Wire SIGINT/SIGTERM handler to trigger graceful Track B shutdown-wipe before stopping io_ctx.

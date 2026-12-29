@@ -109,6 +109,7 @@ class TlsFrameGateway {
   track_a::TrackAChatService& track_a_;    ///< Track A chat service.
   track_b::RamOnlyFrameForwarder& track_b_;///< RAM-only Track B forwarder.
   TrackIsolationRouter& router_;           ///< Central dual-track isolation gate.
+  std::shared_ptr<void> session_registry_; ///< Thread-safe registry of online sessions for Track A live push.
   bool running_ = false;                   ///< True while `accept_loop()` is active.
 };
 

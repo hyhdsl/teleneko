@@ -44,9 +44,13 @@ class AuthenticationService {
   /**
    * @brief Constructs the authentication service backed by Track A storage.
    *
-   * @param store  Track A persistent repository (must outlive this service).
+   * @param store     Track A persistent repository (must outlive this service).
+   * @param totp_kek  Optional 32-byte server Key Encryption Key used to decrypt
+   *                  `"TKT1"` XChaCha20-Poly1305 encrypted TOTP secrets at rest.
    */
-  explicit AuthenticationService(storage::ITrackAStore& store);
+  explicit AuthenticationService(
+      storage::ITrackAStore& store,
+      std::optional<std::array<uint8_t, 32>> totp_kek = std::nullopt);
 
   /**
    * @brief Authenticates a registered user and enrolls or updates their device keys.
@@ -115,7 +119,8 @@ class AuthenticationService {
       size_t count = 8);
 
  private:
-  storage::ITrackAStore& store_;  ///< Track A repository for user, device, recovery code, and lease persistence.
+  storage::ITrackAStore& store_;                     ///< Track A repository for user, device, recovery code, and lease persistence.
+  std::optional<std::array<uint8_t, 32>> totp_kek_;  ///< Optional 256-bit KEK for decrypting at-rest TOTP secrets.
 };
 
 }  // namespace teleneko::server::auth

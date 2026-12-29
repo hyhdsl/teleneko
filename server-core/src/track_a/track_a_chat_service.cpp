@@ -8,6 +8,8 @@
  */
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 
+#include <algorithm>
+
 #include "teleneko/server/policy/retention_policy_engine.hpp"
 #include "teleneko/shared/crypto/epoch_key_distributor.hpp"
 #include "teleneko/shared/crypto/merkle_hash_tree.hpp"
@@ -28,11 +30,19 @@ using shared::protocol::ProtocolErrorCode;
 
 TrackAChatService::TrackAChatService(storage::ITrackAStore& store,
                                      shared::crypto::Ed25519KeyPair server_checkpoint_key)
-    : store_(store), server_checkpoint_key_(std::move(server_checkpoint_key)) {}
+    : store_(store), server_checkpoint_key_(std::move(server_checkpoint_key)) {
+  // Restore tamper-evident audit hash-chain tip from persistent storage so
+  // restarts never reset prev_log_hash back to all-zeros.
+  const auto latest_audit = store_.list_audit_logs(1);
+  if (latest_audit.ok() && !latest_audit.value->empty()) {
+    last_audit_hash_ = latest_audit.value->front().entry_hash;
+  }
+}
 
 storage::StorageResult<uint64_t> TrackAChatService::send_message(
     const storage::TrackAMessageRecord& msg,
-    int64_t now_ms) {
+    int64_t now_ms,
+    std::array<uint8_t, 32>* out_leaf_hash) {
   // Hard Track A isolation: reject any non-c_<uuidv7> chat ID (e.g. s_<uuidv7>).
   const auto parsed_chat = PrefixedUuidV7::parse(msg.chat_id);
   if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
@@ -103,13 +113,29 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
         ProtocolErrorCode::InvalidSignature, "Track A message Ed25519 sig_sender verification failed");
   }
 
-  auto seq_res = store_.append_message(msg);
+  // Auto-populate Merkle leaf hash deterministically when caller leaves it all-zero.
+  storage::TrackAMessageRecord persisted_msg = msg;
+  const bool leaf_is_zero = std::all_of(
+      persisted_msg.merkle_leaf_hash.begin(), persisted_msg.merkle_leaf_hash.end(),
+      [](uint8_t b) { return b == 0; });
+  if (leaf_is_zero) {
+    const auto canonical_digest = shared::crypto::sha256_digest(canonical_msg);
+    persisted_msg.merkle_leaf_hash = shared::crypto::MerkleHashTree::compute_leaf_hash(
+        persisted_msg.chat_id, 0, shared::crypto::MerkleLeafKind::TrackAMessage,
+        persisted_msg.message_id, canonical_digest, persisted_msg.sig_sender);
+  }
+
+  auto seq_res = store_.append_message(persisted_msg);
   if (!seq_res.ok()) {
     return seq_res;
   }
+  if (out_leaf_hash != nullptr) {
+    *out_leaf_hash = persisted_msg.merkle_leaf_hash;
+  }
 
-  for (const auto& sha : msg.media_sha256_refs) {
-    (void)store_.attach_media_ref(msg.chat_id, msg.message_id, sha, msg.epoch, now_ms);
+  for (const auto& sha : persisted_msg.media_sha256_refs) {
+    (void)store_.attach_media_ref(persisted_msg.chat_id, persisted_msg.message_id, sha,
+                                  persisted_msg.epoch, now_ms);
   }
   return seq_res;
 }

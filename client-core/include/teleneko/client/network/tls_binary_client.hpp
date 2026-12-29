@@ -160,6 +160,7 @@ class TlsBinaryClient {
   asio::ssl::context ssl_ctx_;                                       ///< TLS 1.3-only OpenSSL context.
   std::unique_ptr<asio::ssl::stream<asio::ip::tcp::socket>> stream_; ///< Active TLS-over-TCP stream.
   std::mutex write_mutex_;                                           ///< Serializes concurrent send_frame() calls.
+  bool verify_peer_ = true;                                          ///< Enables strict peer cert & hostname/IP verification.
   bool connected_ = false;                                           ///< Connection liveness flag.
 };
 

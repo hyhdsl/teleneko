@@ -47,6 +47,13 @@ bool load_server_config_toml(const std::filesystem::path& path,
   // [control_plane] section for the HTTP/1.1 review & MCP server.
   if (auto v = parsed.get_string("control_plane.bind")) out_cfg.control_bind = *v;
   if (auto v = parsed.get_u16("control_plane.port")) out_cfg.control_port = *v;
+  if (auto v = parsed.get_string("control_plane.bearer_token")) out_cfg.control_bearer_token = *v;
+  if (auto v = parsed.get_string("control_plane.tls_cert_pem")) out_cfg.control_tls_cert_pem = *v;
+  if (auto v = parsed.get_string("control_plane.tls_key_pem")) out_cfg.control_tls_key_pem = *v;
+
+  // [keys] section for persistent server signing & at-rest KEK files.
+  if (auto v = parsed.get_string("keys.checkpoint_key_file")) out_cfg.checkpoint_key_path = *v;
+  if (auto v = parsed.get_string("keys.totp_kek_file")) out_cfg.totp_kek_path = *v;
 
   // [logging] section for structured JSONL / text logger.
   if (auto v = parsed.get_string("logging.format")) {
@@ -80,6 +87,11 @@ void apply_server_config_env(ServerRuntimeConfig& cfg) {
   if (auto v = env_str("TELENEKO_MYSQL_DB"); !v.empty()) cfg.mysql_db = v;
   if (auto v = env_str("TELENEKO_TLS_CERT"); !v.empty()) cfg.tls_cert_pem = v;
   if (auto v = env_str("TELENEKO_TLS_KEY"); !v.empty()) cfg.tls_key_pem = v;
+  if (auto v = env_str("TELENEKO_CONTROL_TOKEN"); !v.empty()) cfg.control_bearer_token = v;
+  if (auto v = env_str("TELENEKO_CONTROL_TLS_CERT"); !v.empty()) cfg.control_tls_cert_pem = v;
+  if (auto v = env_str("TELENEKO_CONTROL_TLS_KEY"); !v.empty()) cfg.control_tls_key_pem = v;
+  if (auto v = env_str("TELENEKO_CHECKPOINT_KEY"); !v.empty()) cfg.checkpoint_key_path = v;
+  if (auto v = env_str("TELENEKO_TOTP_KEK_FILE"); !v.empty()) cfg.totp_kek_path = v;
   if (auto v = env_str("TELENEKO_LOG_FORMAT"); !v.empty()) {
     cfg.logging.format = logging::StructuredJsonlLogger::parse_format(v);
   }

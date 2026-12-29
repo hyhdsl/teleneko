@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <stdexcept>
 
+#include "teleneko/shared/crypto/aead_cipher.hpp"
+
 namespace teleneko::shared::crypto {
 
 namespace {
@@ -160,6 +162,69 @@ std::vector<std::string> TotpAuthenticator::generate_recovery_codes(size_t count
     codes.push_back(std::move(code));
   }
   return codes;
+}
+
+namespace {
+
+constexpr std::array<uint8_t, 4> kTotpEncMagic = {'T', 'K', 'T', '1'};
+
+std::vector<uint8_t> make_totp_kek_aad(std::string_view user_id) {
+  static constexpr std::string_view kPrefix = "teleneko.v1.totp_kek|";
+  std::vector<uint8_t> aad;
+  aad.reserve(kPrefix.size() + user_id.size());
+  aad.insert(aad.end(), kPrefix.begin(), kPrefix.end());
+  aad.insert(aad.end(), user_id.begin(), user_id.end());
+  return aad;
+}
+
+}  // namespace
+
+bool TotpAuthenticator::is_encrypted_totp_secret(
+    std::span<const uint8_t> stored_blob) noexcept {
+  constexpr size_t kMinLen =
+      kTotpEncMagic.size() + XChaCha20Poly1305Cipher::kNonceBytes + XChaCha20Poly1305Cipher::kTagBytes + 1;
+  return stored_blob.size() >= kMinLen &&
+         stored_blob[0] == kTotpEncMagic[0] &&
+         stored_blob[1] == kTotpEncMagic[1] &&
+         stored_blob[2] == kTotpEncMagic[2] &&
+         stored_blob[3] == kTotpEncMagic[3];
+}
+
+std::optional<std::vector<uint8_t>> TotpAuthenticator::encrypt_totp_secret(
+    std::span<const uint8_t> raw_secret,
+    std::span<const uint8_t> kek,
+    std::string_view user_id) {
+  if (raw_secret.empty() || kek.size() != kTotpKekBytes || user_id.empty()) {
+    return std::nullopt;
+  }
+  const auto nonce = XChaCha20Poly1305Cipher::generate_nonce();
+  const auto aad = make_totp_kek_aad(user_id);
+  const auto ct = XChaCha20Poly1305Cipher::encrypt(kek, nonce, raw_secret, aad);
+  if (!ct.has_value()) {
+    return std::nullopt;
+  }
+
+  std::vector<uint8_t> out;
+  out.reserve(kTotpEncMagic.size() + nonce.size() + ct->size());
+  out.insert(out.end(), kTotpEncMagic.begin(), kTotpEncMagic.end());
+  out.insert(out.end(), nonce.begin(), nonce.end());
+  out.insert(out.end(), ct->begin(), ct->end());
+  return out;
+}
+
+std::optional<SecureByteBuffer> TotpAuthenticator::decrypt_totp_secret(
+    std::span<const uint8_t> stored_blob,
+    std::span<const uint8_t> kek,
+    std::string_view user_id) {
+  if (kek.size() != kTotpKekBytes || user_id.empty() || !is_encrypted_totp_secret(stored_blob)) {
+    return std::nullopt;
+  }
+  const size_t nonce_off = kTotpEncMagic.size();
+  const size_t ct_off = nonce_off + XChaCha20Poly1305Cipher::kNonceBytes;
+  const auto nonce = stored_blob.subspan(nonce_off, XChaCha20Poly1305Cipher::kNonceBytes);
+  const auto ct = stored_blob.subspan(ct_off);
+  const auto aad = make_totp_kek_aad(user_id);
+  return XChaCha20Poly1305Cipher::decrypt(kek, nonce, ct, aad);
 }
 
 }  // namespace teleneko::shared::crypto

@@ -63,6 +63,7 @@ struct StoreConnectionConfig {
   std::string mysql_user = "teleneko";     ///< MySQL 8.0 username.
   std::string mysql_password;              ///< MySQL 8.0 password.
   std::string mysql_db = "teleneko";       ///< MySQL 8.0 schema/database name.
+  std::filesystem::path totp_kek_file;     ///< Optional 32-byte hex KEK file (`--totp-kek-file` / `TELENEKO_TOTP_KEK_FILE`).
 
   /** @brief Returns `true` when MySQL backend is selected (`mysql_host` is non-empty). */
   bool uses_mysql() const noexcept { return !mysql_host.empty(); }

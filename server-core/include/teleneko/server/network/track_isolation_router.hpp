@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -48,6 +49,17 @@ struct RoutedFrameResponse {
 class TrackIsolationRouter {
  public:
   /**
+   * @brief Callback invoked after a Track A message or recall is committed to fan out
+   *        a live push frame to other online active members of the target `c_<uuidv7>` chat.
+   */
+  using TrackAPushFanoutFn = std::function<void(
+      std::string_view chat_id,
+      std::string_view exclude_principal_id,
+      std::string_view exclude_device_id,
+      shared::protocol::FrameMsgType msg_type,
+      std::vector<uint8_t> payload)>;
+
+  /**
    * @brief Constructs the isolation router with Track A, Track B, and optional CAS media services.
    *
    * @param track_a    Track A persistent chat service (must outlive router).
@@ -84,10 +96,19 @@ class TrackIsolationRouter {
                                         std::string_view message,
                                         bool disconnect = false);
 
+  /**
+   * @brief Registers a Track A online fan-out callback (wired by `TlsFrameGateway`).
+   *
+   * When set, committed `TrackASendMessage` and `TrackARecallRequest` events are
+   * pushed live to all other online active devices in the target `c_<uuidv7>` chat.
+   */
+  void set_track_a_push_fanout(TrackAPushFanoutFn fn);
+
  private:
   track_a::TrackAChatService& track_a_;         ///< Track A chat service.
   track_b::RamOnlyFrameForwarder& track_b_;     ///< Track B RAM-only forwarder.
   track_a::CasMediaStorage* cas_media_ = nullptr; ///< Optional Track A CAS media backend.
+  TrackAPushFanoutFn track_a_push_fanout_;      ///< Optional live Track A online push callback.
 };
 
 }  // namespace teleneko::server::network

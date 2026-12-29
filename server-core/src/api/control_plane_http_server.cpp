@@ -8,10 +8,14 @@
  */
 #include "teleneko/server/api/control_plane_http_server.hpp"
 
+#include <openssl/ssl.h>
+#include <sodium.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <sstream>
+#include <stdexcept>
 #include <vector>
 
 namespace teleneko::server::api {
@@ -38,11 +42,30 @@ std::string status_reason(int code) {
   switch (code) {
     case 200: return "OK";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     default: return "Internal Server Error";
   }
+}
+
+std::unique_ptr<asio::ssl::context> maybe_create_control_tls_context(
+    const ControlPlaneHttpConfig& cfg) {
+  if (cfg.tls_cert_pem_path.empty() || cfg.tls_key_pem_path.empty()) {
+    return nullptr;
+  }
+  auto ctx = std::make_unique<asio::ssl::context>(asio::ssl::context::tls_server);
+  ctx->set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
+                   asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 |
+                   asio::ssl::context::no_tlsv1_1 | asio::ssl::context::no_tlsv1_2 |
+                   asio::ssl::context::single_dh_use);
+  if (SSL_CTX_set_min_proto_version(ctx->native_handle(), TLS1_3_VERSION) != 1) {
+    throw std::runtime_error("failed to enforce TLS 1.3 on control-plane HTTP server");
+  }
+  ctx->use_certificate_chain_file(cfg.tls_cert_pem_path);
+  ctx->use_private_key_file(cfg.tls_key_pem_path, asio::ssl::context::pem);
+  return ctx;
 }
 
 // Splits a URL target path on '/' while discarding any trailing '?query' component.
@@ -69,7 +92,31 @@ ControlPlaneHttpServer::ControlPlaneHttpServer(asio::io_context& io_ctx,
       acceptor_(io_ctx_,
                 asio::ip::tcp::endpoint(asio::ip::make_address(cfg.bind_address), cfg.port)),
       review_api_(review_api),
-      mcp_adapter_(mcp_adapter) {}
+      mcp_adapter_(mcp_adapter),
+      bearer_token_(cfg.bearer_token),
+      ssl_ctx_(maybe_create_control_tls_context(cfg)) {}
+
+bool ControlPlaneHttpServer::verify_bearer_auth(std::string_view authorization_header) const noexcept {
+  if (bearer_token_.empty()) {
+    return true;
+  }
+  static constexpr std::string_view kPrefix = "Bearer ";
+  if (authorization_header.size() <= kPrefix.size()) {
+    return false;
+  }
+  // Case-insensitive "Bearer " prefix check.
+  for (size_t i = 0; i < kPrefix.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(authorization_header[i])) !=
+        std::tolower(static_cast<unsigned char>(kPrefix[i]))) {
+      return false;
+    }
+  }
+  const std::string_view supplied = authorization_header.substr(kPrefix.size());
+  if (supplied.size() != bearer_token_.size()) {
+    return false;
+  }
+  return sodium_memcmp(supplied.data(), bearer_token_.data(), bearer_token_.size()) == 0;
+}
 
 void ControlPlaneHttpServer::start() {
   if (running_) return;
@@ -99,14 +146,20 @@ asio::awaitable<void> ControlPlaneHttpServer::accept_loop() {
 
 HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
                                                       std::string_view target,
+                                                      std::string_view auth_header,
                                                       std::string_view reviewer_header,
                                                       std::string_view actor_header,
                                                       std::string_view body) {
   const int64_t now = current_utc_ms();
 
-  // Lightweight liveness probe (no storage dependency).
+  // Lightweight liveness probe (unauthenticated, no storage dependency).
   if (method == "GET" && target == "/healthz") {
     return HttpApiResponse{200, {{"status", "ok"}}};
+  }
+
+  // Enforce Bearer token authentication on all review and MCP routes when configured.
+  if (!verify_bearer_auth(auth_header)) {
+    return HttpApiResponse{401, {{"error", "unauthorized"}}};
   }
 
   // Streamable HTTP JSON-RPC 2.0 MCP endpoint (Track A only; Track B hard-filtered).
@@ -143,12 +196,13 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
   return HttpApiResponse{404, {{"error", "route not found"}}};
 }
 
-asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::socket socket) {
+template <typename AsyncStream>
+asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& stream) {
   // 1. Read up through the HTTP header terminator (\r\n\r\n).
   asio::streambuf buf;
   asio::error_code ec;
   const size_t header_bytes = co_await asio::async_read_until(
-      socket, buf, "\r\n\r\n", asio::redirect_error(asio::use_awaitable, ec));
+      stream, buf, "\r\n\r\n", asio::redirect_error(asio::use_awaitable, ec));
   if (ec || header_bytes == 0) {
     co_return;
   }
@@ -165,6 +219,7 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::s
   std::getline(iss, line);  // consume CRLF
 
   size_t content_length = 0;
+  std::string auth_header;
   std::string reviewer_header;
   std::string actor_header;
   while (std::getline(iss, line) && !line.empty() && line != "\r") {
@@ -180,9 +235,11 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::s
       } catch (...) {
         content_length = 0;
       }
+    } else if (key == "authorization") {
+      auth_header = val;
     } else if (key == "x-teleneko-reviewer") {
       reviewer_header = val;
-    } else if (key == "x-teleneko-actor") {
+    } else if (key == "x-teleneko-actor" || key == "x-teleneko-mcp-actor") {
       actor_header = val;
     }
   }
@@ -197,7 +254,7 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::s
   if (content_length > 0) {
     const size_t already = buf.size();
     if (already < content_length) {
-      co_await asio::async_read(socket, buf, asio::transfer_exactly(content_length - already),
+      co_await asio::async_read(stream, buf, asio::transfer_exactly(content_length - already),
                                 asio::redirect_error(asio::use_awaitable, ec));
       if (ec) co_return;
     }
@@ -206,17 +263,39 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::s
   }
 
   // 5. Dispatch request and write a single HTTP/1.1 JSON response with Connection: close.
-  const auto resp = route_request(method, target, reviewer_header, actor_header, body);
+  const auto resp =
+      route_request(method, target, auth_header, reviewer_header, actor_header, body);
   const std::string json_str = resp.body.dump();
+  std::string extra_headers;
+  if (resp.status_code == 401) {
+    extra_headers = "WWW-Authenticate: Bearer\r\n";
+  }
   const std::string http_resp =
       "HTTP/1.1 " + std::to_string(resp.status_code) + " " + status_reason(resp.status_code) +
-      "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(json_str.size()) +
+      "\r\nContent-Type: application/json\r\n" + extra_headers +
+      "Content-Length: " + std::to_string(json_str.size()) +
       "\r\nConnection: close\r\n\r\n" + json_str;
 
-  co_await asio::async_write(socket, asio::buffer(http_resp),
+  co_await asio::async_write(stream, asio::buffer(http_resp),
                              asio::redirect_error(asio::use_awaitable, ec));
-  socket.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
-  socket.close(ec);
+}
+
+asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::socket socket) {
+  asio::error_code ec;
+  if (ssl_ctx_) {
+    asio::ssl::stream<asio::ip::tcp::socket> tls_stream(std::move(socket), *ssl_ctx_);
+    co_await tls_stream.async_handshake(asio::ssl::stream_base::server,
+                                        asio::redirect_error(asio::use_awaitable, ec));
+    if (!ec) {
+      co_await handle_http_stream(tls_stream);
+      co_await tls_stream.async_shutdown(asio::redirect_error(asio::use_awaitable, ec));
+    }
+    tls_stream.lowest_layer().close(ec);
+  } else {
+    co_await handle_http_stream(socket);
+    socket.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
+    socket.close(ec);
+  }
 }
 
 void run_mcp_stdio_loop(McpServerAdapter& mcp_adapter,

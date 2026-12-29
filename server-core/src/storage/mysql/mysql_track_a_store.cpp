@@ -982,7 +982,7 @@ StorageResult<std::vector<AuditLogRecord>> MysqlTrackAStore::list_audit_logs(uin
   if (conn_ == nullptr) return StorageResult<std::vector<AuditLogRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT audit_id, actor_id, actor_kind, action_type, target_chat_id, target_entity_id, "
-      "metadata_json, prev_log_hash, entry_hash, created_at_ms FROM audit_logs ORDER BY created_at_ms DESC LIMIT " +
+      "metadata_json, prev_log_hash, entry_hash, created_at_ms FROM audit_logs ORDER BY created_at_ms DESC, audit_id DESC LIMIT " +
       std::to_string(limit);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<std::vector<AuditLogRecord>>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));

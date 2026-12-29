@@ -15,7 +15,9 @@
 #include <array>
 #include <chrono>
 #include <deque>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 #include "control_frames.pb.h"
@@ -55,25 +57,83 @@ std::vector<uint8_t> pack_wire_frame(FrameTrack track,
   return frame;
 }
 
+class TlsClientSession;
+
+struct OnlineSessionEntry {
+  std::string principal_id;
+  std::string device_id;
+  std::weak_ptr<TlsClientSession> session;
+};
+
+struct OnlineSessionRegistry {
+  std::mutex mu;
+  std::vector<OnlineSessionEntry> sessions;
+
+  void add(std::string principal_id, std::string device_id,
+           std::weak_ptr<TlsClientSession> session) {
+    std::lock_guard<std::mutex> lock(mu);
+    sessions.push_back(
+        OnlineSessionEntry{std::move(principal_id), std::move(device_id), std::move(session)});
+  }
+
+  void remove(const TlsClientSession* raw_ptr) {
+    std::lock_guard<std::mutex> lock(mu);
+    sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
+                                  [raw_ptr](const OnlineSessionEntry& e) {
+                                    auto sp = e.session.lock();
+                                    return !sp || sp.get() == raw_ptr;
+                                  }),
+                   sessions.end());
+  }
+
+  std::vector<std::shared_ptr<TlsClientSession>> collect_for_principals(
+      const std::unordered_set<std::string>& allowed_principals,
+      std::string_view exclude_principal_id,
+      std::string_view exclude_device_id) {
+    std::vector<std::shared_ptr<TlsClientSession>> targets;
+    std::lock_guard<std::mutex> lock(mu);
+    sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
+                                  [](const OnlineSessionEntry& e) { return e.session.expired(); }),
+                   sessions.end());
+    for (const auto& entry : sessions) {
+      if (allowed_principals.find(entry.principal_id) == allowed_principals.end()) {
+        continue;
+      }
+      if (entry.principal_id == exclude_principal_id && entry.device_id == exclude_device_id) {
+        continue;
+      }
+      if (auto sp = entry.session.lock()) {
+        targets.push_back(std::move(sp));
+      }
+    }
+    return targets;
+  }
+};
+
 // Per-connection strand-serialized TLS 1.3 binary frame session.
-// Serializing writes on a strand ensures async Track B push frames never interleave
+// Serializing writes on a strand ensures async Track A/B push frames never interleave
 // with synchronous request-response frames on the same TLS stream.
 class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
  public:
+  static constexpr size_t kMaxWriteQueueFrames = 256;
+  static constexpr size_t kMaxWriteQueueBytes = 8U * 1024U * 1024U;  // 8 MiB per-client backpressure cap
+
   TlsClientSession(asio::ip::tcp::socket socket,
                    asio::ssl::context& ssl_ctx,
                    storage::ITrackAStore& store,
                    auth::AuthenticationService& auth_svc,
                    track_a::TrackAChatService& track_a,
                    track_b::RamOnlyFrameForwarder& track_b,
-                   TrackIsolationRouter& router)
+                   TrackIsolationRouter& router,
+                   std::shared_ptr<OnlineSessionRegistry> registry)
       : strand_(asio::make_strand(socket.get_executor())),
         stream_(std::move(socket), ssl_ctx),
         store_(store),
         auth_svc_(auth_svc),
         track_a_(track_a),
         track_b_(track_b),
-        router_(router) {}
+        router_(router),
+        registry_(std::move(registry)) {}
 
   void start() {
     auto self = shared_from_this();
@@ -95,9 +155,20 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
 
  private:
   // Appends a framed wire buffer onto the strand-owned write queue and starts write_loop() if idle.
+  // Enforces bounded frame-count and byte caps so slow readers cannot exhaust server RAM.
   // Must only be called on strand_.
   void queue_write_on_strand(std::vector<uint8_t> wire_frame) {
     if (closed_) return;
+    if (write_queue_.size() >= kMaxWriteQueueFrames ||
+        queued_bytes_ + wire_frame.size() > kMaxWriteQueueBytes) {
+      closed_ = true;
+      write_queue_.clear();
+      queued_bytes_ = 0;
+      asio::error_code ec;
+      stream_.lowest_layer().close(ec);
+      return;
+    }
+    queued_bytes_ += wire_frame.size();
     write_queue_.push_back(std::move(wire_frame));
     if (!writing_) {
       writing_ = true;
@@ -114,6 +185,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
     while (!write_queue_.empty() && !closed_) {
       auto frame = std::move(write_queue_.front());
       write_queue_.pop_front();
+      queued_bytes_ = (queued_bytes_ >= frame.size()) ? (queued_bytes_ - frame.size()) : 0;
       asio::error_code ec;
       co_await asio::async_write(stream_, asio::buffer(frame),
                                  asio::redirect_error(asio::use_awaitable, ec));
@@ -229,6 +301,11 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
               locked->enqueue_push(FrameTrack::TrackB, mt, flags, std::move(data));
             }
           });
+      // Register online session for Track A live push fan-out.
+      if (registry_) {
+        registry_->add(principal_.principal_id, principal_.device_id, weak_self);
+        registered_in_online_registry_ = true;
+      }
       co_return true;
     }
 
@@ -263,6 +340,10 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       queue_write_on_strand(
           pack_wire_frame(FrameTrack::Control, FrameMsgType::ControlGuestLeaseResponse, 0,
                           std::vector<uint8_t>(wire.begin(), wire.end())));
+      if (registry_) {
+        registry_->add(principal_.principal_id, principal_.device_id, shared_from_this());
+        registered_in_online_registry_ = true;
+      }
       co_return true;
     }
 
@@ -298,7 +379,11 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       }
     }
 
-    // Cleanup: immediately unregister from RAM-only Track B relay on disconnect.
+    // Cleanup: immediately unregister from Track A online registry and RAM-only Track B relay.
+    if (registered_in_online_registry_ && registry_) {
+      registry_->remove(this);
+      registered_in_online_registry_ = false;
+    }
     if (registered_track_b_endpoint_.has_value()) {
       track_b_.unregister_online_device(*registered_track_b_endpoint_);
       registered_track_b_endpoint_.reset();
@@ -314,10 +399,13 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
   track_a::TrackAChatService& track_a_;
   track_b::RamOnlyFrameForwarder& track_b_;
   TrackIsolationRouter& router_;
+  std::shared_ptr<OnlineSessionRegistry> registry_;
 
   auth::AuthenticatedPrincipal principal_;
   std::optional<track_b::DeviceEndpointKey> registered_track_b_endpoint_;
+  bool registered_in_online_registry_ = false;
   std::deque<std::vector<uint8_t>> write_queue_;
+  size_t queued_bytes_ = 0;
   bool writing_ = false;
   bool closed_ = false;
 };
@@ -360,7 +448,31 @@ TlsFrameGateway::TlsFrameGateway(asio::io_context& io_ctx,
       auth_svc_(auth_svc),
       track_a_(track_a),
       track_b_(track_b),
-      router_(router) {}
+      router_(router),
+      session_registry_(std::make_shared<OnlineSessionRegistry>()) {
+  auto reg = std::static_pointer_cast<OnlineSessionRegistry>(session_registry_);
+  router_.set_track_a_push_fanout(
+      [&store = store_, reg](std::string_view chat_id,
+                             std::string_view exclude_principal_id,
+                             std::string_view exclude_device_id,
+                             FrameMsgType msg_type,
+                             std::vector<uint8_t> payload) {
+        const auto members_res = store.list_active_chat_members(chat_id);
+        if (!members_res.ok()) {
+          return;
+        }
+        std::unordered_set<std::string> allowed;
+        allowed.reserve(members_res.value->size());
+        for (const auto& m : *members_res.value) {
+          allowed.insert(m.principal_id);
+        }
+        const auto targets = reg->collect_for_principals(
+            allowed, exclude_principal_id, exclude_device_id);
+        for (const auto& target : targets) {
+          target->enqueue_push(FrameTrack::TrackA, msg_type, 0, payload);
+        }
+      });
+}
 
 void TlsFrameGateway::start() {
   if (running_) return;
@@ -387,8 +499,9 @@ asio::awaitable<void> TlsFrameGateway::accept_loop() {
     if (ec) {
       break;
     }
+    auto reg = std::static_pointer_cast<OnlineSessionRegistry>(session_registry_);
     auto session = std::make_shared<TlsClientSession>(
-        std::move(sock), ssl_ctx_, store_, auth_svc_, track_a_, track_b_, router_);
+        std::move(sock), ssl_ctx_, store_, auth_svc_, track_a_, track_b_, router_, std::move(reg));
     session->start();
   }
   co_return;

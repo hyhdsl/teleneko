@@ -108,6 +108,8 @@ target_compile_definitions(teleneko_server_api PUBLIC
 target_link_libraries(teleneko_server_api
   PUBLIC
     teleneko_server_track_a
+    OpenSSL::SSL
+    OpenSSL::Crypto
   PRIVATE
     teleneko_project_options
 )
