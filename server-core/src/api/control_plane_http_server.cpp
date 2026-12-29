@@ -94,7 +94,8 @@ ControlPlaneHttpServer::ControlPlaneHttpServer(asio::io_context& io_ctx,
       review_api_(review_api),
       mcp_adapter_(mcp_adapter),
       bearer_token_(cfg.bearer_token),
-      ssl_ctx_(maybe_create_control_tls_context(cfg)) {}
+      ssl_ctx_(maybe_create_control_tls_context(cfg)),
+      request_timeout_sec_(cfg.request_timeout_sec) {}
 
 bool ControlPlaneHttpServer::verify_bearer_auth(std::string_view authorization_header) const noexcept {
   if (bearer_token_.empty()) {
@@ -282,17 +283,31 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& st
 
 asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::socket socket) {
   asio::error_code ec;
+  asio::steady_timer req_timer(socket.get_executor());
+  auto arm_timer = [&](auto& raw_sock) {
+    if (request_timeout_sec_ == 0) return;
+    req_timer.expires_after(std::chrono::seconds(request_timeout_sec_));
+    req_timer.async_wait([&raw_sock](const asio::error_code& tec) {
+      if (tec == asio::error::operation_aborted) return;
+      asio::error_code close_ec;
+      raw_sock.close(close_ec);
+    });
+  };
   if (ssl_ctx_) {
     asio::ssl::stream<asio::ip::tcp::socket> tls_stream(std::move(socket), *ssl_ctx_);
+    arm_timer(tls_stream.lowest_layer());
     co_await tls_stream.async_handshake(asio::ssl::stream_base::server,
                                         asio::redirect_error(asio::use_awaitable, ec));
     if (!ec) {
       co_await handle_http_stream(tls_stream);
       co_await tls_stream.async_shutdown(asio::redirect_error(asio::use_awaitable, ec));
     }
+    req_timer.cancel();
     tls_stream.lowest_layer().close(ec);
   } else {
+    arm_timer(socket);
     co_await handle_http_stream(socket);
+    req_timer.cancel();
     socket.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
     socket.close(ec);
   }

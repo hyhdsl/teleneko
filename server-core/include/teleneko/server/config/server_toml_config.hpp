@@ -36,6 +36,12 @@ struct ServerRuntimeConfig {
   uint16_t tls_port = 9443;          ///< Listening TCP port for the TLS 1.3 frame gateway.
   std::string tls_cert_pem;          ///< Path to PEM-encoded TLS server certificate chain.
   std::string tls_key_pem;           ///< Path to PEM-encoded TLS server private key.
+  uint32_t tls_auth_timeout_sec = 15;   ///< Max seconds for TLS handshake + initial Control auth.
+  uint32_t tls_idle_timeout_sec = 300;  ///< Max idle read seconds on an authenticated TLS stream.
+
+  // [maintenance]
+  bool maintenance_enabled = true;        ///< Enables periodic retention pruning, CAS GC, and Merkle checkpointing.
+  uint32_t maintenance_interval_sec = 300;///< Interval in seconds between Track A maintenance cycles.
 
   // [control_plane]
   std::string control_bind = "127.0.0.1";  ///< Bind IP address for the HTTP/1.1 control-plane & MCP server.

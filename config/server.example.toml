@@ -16,6 +16,13 @@ bind = "0.0.0.0"
 port = 9443
 cert_pem = "/etc/teleneko/server.crt"
 key_pem = "/etc/teleneko/server.key"
+auth_timeout_sec = 15
+idle_timeout_sec = 300
+
+[maintenance]
+# Periodic background Track A retention prune, CAS blob GC, and Merkle checkpoint sealing
+enabled = true
+interval_sec = 300
 
 [control_plane]
 bind = "127.0.0.1"

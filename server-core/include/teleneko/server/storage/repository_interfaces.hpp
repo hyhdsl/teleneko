@@ -144,6 +144,16 @@ struct ChatMemberRecord {
   std::string join_state = "active";    ///< Membership state: `"pending"`, `"active"`, `"kicked"`, or `"left"`.
   std::vector<uint8_t> wrapped_epoch_key_for_devices; ///< Epoch key wrapped for this member's active devices.
   int64_t updated_at_ms = 0;            ///< Last membership update timestamp (UTC epoch ms).
+  uint64_t last_read_seq = 0;           ///< Monotonic per-member read cursor (`chat_seq`).
+};
+
+/**
+ * @brief Summary of a Track A chat joined by a principal, including unread sequence cursor.
+ */
+struct ChatSummaryRecord {
+  ChatRecord chat;              ///< Chat metadata, current epoch, and announcement.
+  ChatMemberRecord membership;  ///< Caller's role, permissions, wrapped epoch key, and read cursor.
+  uint64_t latest_chat_seq = 0; ///< Highest `chat_seq` currently persisted in this chat.
 };
 
 /**
@@ -344,6 +354,20 @@ class ITrackAStore {
   /// @brief Lists all members in @p chat_id with `join_state == "active"`.
   virtual StorageResult<std::vector<ChatMemberRecord>> list_active_chat_members(
       std::string_view chat_id) = 0;
+  /// @brief Lists all active Track A chats joined by @p principal_id with latest sequence & read cursor.
+  virtual StorageResult<std::vector<ChatSummaryRecord>> list_chats_for_principal(
+      std::string_view principal_id) = 0;
+  /// @brief Lists up to @p limit Track A chats (for background retention pruning & Merkle checkpoints).
+  virtual StorageResult<std::vector<ChatRecord>> list_all_chats(uint32_t limit) = 0;
+  /// @brief Monotonically advances a member's `last_read_seq` read cursor in @p chat_id.
+  virtual StorageStatus update_member_read_cursor(std::string_view chat_id,
+                                                  std::string_view principal_id,
+                                                  uint64_t last_read_seq,
+                                                  int64_t updated_at_ms) = 0;
+  /// @brief Returns `(sender_id, created_at_ms)` for a Track A message (used for self-recall auth).
+  virtual StorageResult<std::pair<std::string, int64_t>> find_message_sender(
+      std::string_view chat_id,
+      std::string_view message_id) = 0;
   /// @brief Atomically increments `chats.current_epoch` and returns the new epoch number.
   virtual StorageResult<uint64_t> increment_chat_epoch(std::string_view chat_id) = 0;
   /// @brief Sets or clears the per-chat retention override in days.

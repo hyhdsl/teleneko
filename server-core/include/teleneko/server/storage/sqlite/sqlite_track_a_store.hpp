@@ -80,6 +80,16 @@ class SqliteTrackAStore final : public ITrackAStore {
                                                    std::string_view principal_id) override;
   StorageResult<std::vector<ChatMemberRecord>> list_active_chat_members(
       std::string_view chat_id) override;
+  StorageResult<std::vector<ChatSummaryRecord>> list_chats_for_principal(
+      std::string_view principal_id) override;
+  StorageResult<std::vector<ChatRecord>> list_all_chats(uint32_t limit) override;
+  StorageStatus update_member_read_cursor(std::string_view chat_id,
+                                          std::string_view principal_id,
+                                          uint64_t last_read_seq,
+                                          int64_t updated_at_ms) override;
+  StorageResult<std::pair<std::string, int64_t>> find_message_sender(
+      std::string_view chat_id,
+      std::string_view message_id) override;
   StorageResult<uint64_t> increment_chat_epoch(std::string_view chat_id) override;
   StorageStatus update_chat_retention_override(
       std::string_view chat_id,

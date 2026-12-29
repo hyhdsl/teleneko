@@ -16,6 +16,7 @@
 #include <string>
 
 #include "teleneko/server/auth/authentication_service.hpp"
+#include "teleneko/server/network/auth_rate_limiter.hpp"
 #include "teleneko/server/network/track_isolation_router.hpp"
 #include "teleneko/server/storage/repository_interfaces.hpp"
 #include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
@@ -30,6 +31,9 @@ struct TlsGatewayConfig {
   uint16_t port = 0;                       ///< Listening TCP port; `0` requests an OS-assigned ephemeral port (ideal for tests).
   std::string cert_chain_pem_path;         ///< Filesystem path to the PEM-encoded server certificate chain.
   std::string private_key_pem_path;        ///< Filesystem path to the PEM-encoded server private key.
+  uint32_t auth_timeout_sec = 15;          ///< Max seconds for TLS handshake + initial Control auth (anti-Slowloris).
+  uint32_t idle_timeout_sec = 300;         ///< Max idle read seconds on an authenticated stream (0 disables).
+  AuthRateLimitConfig auth_rate_limit{};   ///< Sliding-window login/TOTP failure rate-limit thresholds.
 };
 
 /**
@@ -110,6 +114,9 @@ class TlsFrameGateway {
   track_b::RamOnlyFrameForwarder& track_b_;///< RAM-only Track B forwarder.
   TrackIsolationRouter& router_;           ///< Central dual-track isolation gate.
   std::shared_ptr<void> session_registry_; ///< Thread-safe registry of online sessions for Track A live push.
+  std::shared_ptr<AuthRateLimiter> auth_rate_limiter_; ///< Shared sliding-window auth rate limiter.
+  uint32_t auth_timeout_sec_ = 15;         ///< Handshake + initial authentication timeout in seconds.
+  uint32_t idle_timeout_sec_ = 300;        ///< Authenticated stream idle read timeout in seconds.
   bool running_ = false;                   ///< True while `accept_loop()` is active.
 };
 

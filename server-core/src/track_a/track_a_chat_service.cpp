@@ -245,10 +245,24 @@ storage::StorageResult<storage::RecallEventRecord> TrackAChatService::recall_mes
   }
 
   const auto member = store_.find_chat_member(chat_id, actor_user_id);
-  if (!member.ok() || member.value->join_state != "active" ||
-      !has_permission(member.value->permission_mask, PermissionBit::RecallAnyMessage)) {
+  if (!member.ok() || member.value->join_state != "active") {
     return storage::StorageResult<storage::RecallEventRecord>::failure(
-        ProtocolErrorCode::Forbidden, "actor lacks RecallAnyMessage permission");
+        ProtocolErrorCode::Forbidden, "actor is not an active chat member");
+  }
+
+  // Authorize either administrative RecallAnyMessage OR normal member self-recall of own message.
+  const bool is_mod_recall =
+      has_permission(member.value->permission_mask, PermissionBit::RecallAnyMessage);
+  if (!is_mod_recall) {
+    const auto msg_owner = store_.find_message_sender(chat_id, target_message_id);
+    if (!msg_owner.ok()) {
+      return storage::StorageResult<storage::RecallEventRecord>::failure(
+          msg_owner.status.code, msg_owner.status.message);
+    }
+    if (msg_owner.value->first != actor_user_id) {
+      return storage::StorageResult<storage::RecallEventRecord>::failure(
+          ProtocolErrorCode::Forbidden, "actor lacks RecallAnyMessage permission");
+    }
   }
 
   storage::RecallEventRecord rec;
@@ -286,11 +300,258 @@ storage::StorageResult<storage::RecallEventRecord> TrackAChatService::recall_mes
     return storage::StorageResult<storage::RecallEventRecord>::failure(st.code, st.message);
   }
 
-  // Record immutable audit trail entry for administrative recall.
-  (void)record_audit_event(actor_user_id, "admin", "TRACK_A_MESSAGE_RECALL",
+  // Record immutable audit trail entry for administrative or self-initiated recall.
+  (void)record_audit_event(actor_user_id, is_mod_recall ? "admin" : "user", "TRACK_A_MESSAGE_RECALL",
                            std::string(chat_id), std::string(target_message_id),
                            "{\"recall_event_id\":\"" + rec.recall_event_id + "\"}", now_ms);
   return storage::StorageResult<storage::RecallEventRecord>::success(std::move(rec));
+}
+
+storage::StorageResult<std::vector<storage::ChatSummaryRecord>>
+TrackAChatService::list_chats_for_principal(std::string_view principal_id) {
+  return store_.list_chats_for_principal(principal_id);
+}
+
+storage::StorageResult<std::vector<storage::ChatMemberRecord>>
+TrackAChatService::list_chat_members(std::string_view chat_id,
+                                     std::string_view requester_principal_id) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageResult<std::vector<storage::ChatMemberRecord>>::failure(
+        ProtocolErrorCode::TrackViolation, "Track A member list requires c_<uuidv7>");
+  }
+  const auto member = store_.find_chat_member(chat_id, requester_principal_id);
+  if (!member.ok() || member.value->join_state != "active") {
+    return storage::StorageResult<std::vector<storage::ChatMemberRecord>>::failure(
+        ProtocolErrorCode::Forbidden, "requester is not an active chat member");
+  }
+  return store_.list_active_chat_members(chat_id);
+}
+
+storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_chat_online(
+    std::string_view creator_user_id,
+    std::string_view chat_type,
+    std::string_view title,
+    const std::vector<std::string>& initial_member_ids,
+    int64_t now_ms) {
+  const auto parsed_creator = PrefixedUuidV7::parse(creator_user_id);
+  if (!parsed_creator.has_value() || !parsed_creator->is_registered_user()) {
+    return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+        ProtocolErrorCode::Forbidden, "only registered users can create Track A chats");
+  }
+  if (title.empty() ||
+      (chat_type != "direct" && chat_type != "group" &&
+       chat_type != "public_channel" && chat_type != "private_room")) {
+    return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "invalid chat_type or empty title");
+  }
+
+  storage::ChatRecord chat;
+  chat.chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  chat.chat_type = std::string(chat_type);
+  chat.title = std::string(title);
+  chat.current_epoch = 1;
+  chat.created_at_ms = now_ms;
+  if (auto st = store_.create_chat(chat); !st.ok()) {
+    return storage::StorageResult<storage::ChatSummaryRecord>::failure(st.code, st.message);
+  }
+
+  // Generate epoch 1 symmetric group key and seal it to each active member's devices.
+  const auto epoch_key =
+      shared::crypto::SecureByteBuffer::random(shared::crypto::EpochKeyDistributor::kEpochKeyBytes);
+
+  auto seal_for_user = [&](std::string_view uid) -> std::vector<uint8_t> {
+    const auto devs = store_.list_active_devices(uid);
+    if (!devs.ok() || devs.value->empty()) return {};
+    std::vector<shared::crypto::DeviceWrappedEpochKey> wrapped;
+    wrapped.reserve(devs.value->size());
+    for (const auto& d : *devs.value) {
+      const auto sealed = shared::crypto::EpochKeyDistributor::seal_for_device(
+          chat.chat_id, 1, d.device_id, epoch_key.span(), d.dh_x25519_pub);
+      if (sealed.has_value()) {
+        wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{d.device_id, *sealed});
+      }
+    }
+    return shared::crypto::EpochKeyDistributor::encode_device_key_bundle(wrapped);
+  };
+
+  storage::ChatMemberRecord owner;
+  owner.chat_id = chat.chat_id;
+  owner.principal_id = std::string(creator_user_id);
+  owner.role = shared::identity::ChatRole::Owner;
+  owner.permission_mask = shared::identity::default_permission_mask(owner.role);
+  owner.joined_epoch = 1;
+  owner.join_state = "active";
+  owner.wrapped_epoch_key_for_devices = seal_for_user(creator_user_id);
+  owner.updated_at_ms = now_ms;
+  if (auto st = store_.upsert_chat_member(owner); !st.ok()) {
+    return storage::StorageResult<storage::ChatSummaryRecord>::failure(st.code, st.message);
+  }
+
+  for (const auto& mid : initial_member_ids) {
+    if (mid == creator_user_id) continue;
+    const auto pm = PrefixedUuidV7::parse(mid);
+    if (!pm.has_value() || (!pm->is_registered_user() && !pm->is_guest())) continue;
+    storage::ChatMemberRecord m;
+    m.chat_id = chat.chat_id;
+    m.principal_id = mid;
+    m.role = pm->is_guest() ? shared::identity::ChatRole::Guest : shared::identity::ChatRole::Member;
+    m.permission_mask = shared::identity::sanitize_permissions_for_principal(
+        pm->prefix(), shared::identity::default_permission_mask(m.role));
+    m.joined_epoch = 1;
+    m.join_state = "active";
+    if (pm->is_registered_user()) {
+      m.wrapped_epoch_key_for_devices = seal_for_user(mid);
+    }
+    m.updated_at_ms = now_ms;
+    (void)store_.upsert_chat_member(m);
+  }
+
+  (void)record_audit_event(creator_user_id, "user", "TRACK_A_CHAT_CREATED",
+                           chat.chat_id, chat.chat_id,
+                           "{\"chat_type\":\"" + chat.chat_type + "\"}", now_ms);
+
+  storage::ChatSummaryRecord summary;
+  summary.chat = std::move(chat);
+  summary.membership = std::move(owner);
+  summary.latest_chat_seq = 0;
+  return storage::StorageResult<storage::ChatSummaryRecord>::success(std::move(summary));
+}
+
+storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_member(
+    std::string_view chat_id,
+    std::string_view actor_user_id,
+    std::string_view target_principal_id,
+    shared::identity::ChatRole role,
+    int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::TrackViolation, "Track A invite requires c_<uuidv7>");
+  }
+  const auto actor = store_.find_chat_member(chat_id, actor_user_id);
+  if (!actor.ok() || actor.value->join_state != "active" ||
+      !has_permission(actor.value->permission_mask, PermissionBit::InviteMembers)) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::Forbidden, "actor lacks InviteMembers permission");
+  }
+  const auto parsed_target = PrefixedUuidV7::parse(target_principal_id);
+  if (!parsed_target.has_value() ||
+      !shared::identity::is_role_allowed_for_principal(parsed_target->prefix(), role)) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::Forbidden, "invalid target principal or disallowed role for principal");
+  }
+  const auto chat = store_.find_chat(chat_id);
+  if (!chat.ok()) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::NotFound, "chat not found");
+  }
+
+  storage::ChatMemberRecord rec;
+  rec.chat_id = std::string(chat_id);
+  rec.principal_id = std::string(target_principal_id);
+  rec.role = role;
+  rec.permission_mask = shared::identity::sanitize_permissions_for_principal(
+      parsed_target->prefix(), shared::identity::default_permission_mask(role));
+  rec.joined_epoch = chat.value->current_epoch;
+  rec.join_state = "active";
+  rec.updated_at_ms = now_ms;
+  if (auto st = store_.upsert_chat_member(rec); !st.ok()) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(st.code, st.message);
+  }
+  (void)record_audit_event(actor_user_id, "admin", "TRACK_A_MEMBER_INVITED",
+                           std::string(chat_id), std::string(target_principal_id),
+                           "{\"role\":\"" + std::string(role_to_string(role)) + "\"}", now_ms);
+  return storage::StorageResult<storage::ChatMemberRecord>::success(std::move(rec));
+}
+
+storage::StorageStatus TrackAChatService::set_announcement(
+    std::string_view chat_id,
+    std::string_view actor_user_id,
+    std::string_view announcement_id,
+    const std::vector<uint8_t>& blob,
+    const std::vector<uint8_t>& sig,
+    int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
+                                         "announcement requires c_<uuidv7>");
+  }
+  const auto actor = store_.find_chat_member(chat_id, actor_user_id);
+  if (!actor.ok() || actor.value->join_state != "active" ||
+      !has_permission(actor.value->permission_mask, PermissionBit::UpdateAnnouncement)) {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "actor lacks UpdateAnnouncement permission");
+  }
+  const std::string ann_id = announcement_id.empty()
+                                 ? PrefixedUuidV7::generate(EntityPrefix::Message).str()
+                                 : std::string(announcement_id);
+  const auto st = store_.set_chat_announcement(chat_id, ann_id, blob, sig);
+  if (st.ok()) {
+    (void)record_audit_event(actor_user_id, "admin", "TRACK_A_ANNOUNCEMENT_SET",
+                             std::string(chat_id), ann_id, "{}", now_ms);
+  }
+  return st;
+}
+
+storage::StorageStatus TrackAChatService::toggle_pin(
+    std::string_view chat_id,
+    std::string_view actor_user_id,
+    std::string_view message_id,
+    bool pinned,
+    int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
+                                         "pin toggle requires c_<uuidv7>");
+  }
+  const auto actor = store_.find_chat_member(chat_id, actor_user_id);
+  if (!actor.ok() || actor.value->join_state != "active" ||
+      !has_permission(actor.value->permission_mask, PermissionBit::PinMessage)) {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "actor lacks PinMessage permission");
+  }
+  const auto st = store_.set_pinned_flag(chat_id, message_id, actor_user_id, pinned, now_ms);
+  if (st.ok()) {
+    (void)record_audit_event(actor_user_id, "admin", "TRACK_A_PIN_TOGGLED",
+                             std::string(chat_id), std::string(message_id),
+                             pinned ? "{\"pinned\":true}" : "{\"pinned\":false}", now_ms);
+  }
+  return st;
+}
+
+storage::StorageStatus TrackAChatService::update_read_cursor(
+    std::string_view chat_id,
+    std::string_view principal_id,
+    uint64_t last_read_seq,
+    int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
+                                         "read cursor requires c_<uuidv7>");
+  }
+  return store_.update_member_read_cursor(chat_id, principal_id, last_read_seq, now_ms);
+}
+
+storage::StorageResult<TrackAChatService::UserDeviceLookupResult>
+TrackAChatService::lookup_user_devices(std::string_view user_id, std::string_view username) {
+  storage::StorageResult<storage::UserRecord> user_res =
+      !user_id.empty() ? store_.find_user_by_id(user_id)
+                       : store_.find_user_by_username(username);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageResult<UserDeviceLookupResult>::failure(
+        ProtocolErrorCode::NotFound, "active user not found");
+  }
+  const auto devs = store_.list_active_devices(user_res.value->user_id);
+  if (!devs.ok()) {
+    return storage::StorageResult<UserDeviceLookupResult>::failure(
+        devs.status.code, devs.status.message);
+  }
+  UserDeviceLookupResult out;
+  out.user_id = user_res.value->user_id;
+  out.username = user_res.value->username;
+  out.devices = std::move(*devs.value);
+  return storage::StorageResult<UserDeviceLookupResult>::success(std::move(out));
 }
 
 storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch(

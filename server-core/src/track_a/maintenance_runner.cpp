@@ -1,0 +1,79 @@
+/**
+ * @file maintenance_runner.cpp
+ * @brief Implementation of periodic Track A retention pruning, CAS GC, and auto Merkle checkpointing.
+ */
+#include "teleneko/server/track_a/maintenance_runner.hpp"
+
+#include <array>
+#include <vector>
+
+#include "teleneko/server/policy/retention_policy_engine.hpp"
+
+namespace teleneko::server::track_a {
+
+TrackAMaintenanceRunner::TrackAMaintenanceRunner(storage::ITrackAStore& store,
+                                                 TrackAChatService& track_a,
+                                                 CasMediaStorage& cas_media)
+    : store_(store), track_a_(track_a), cas_media_(cas_media) {}
+
+MaintenanceRunReport TrackAMaintenanceRunner::run_once(int64_t now_ms) {
+  MaintenanceRunReport report;
+  const auto pol = store_.get_policy();
+  if (!pol.ok()) {
+    return report;
+  }
+  const policy::RetentionPolicyConfig ret_cfg{
+      pol.value->default_retention_days, pol.value->max_retention_days};
+
+  const auto chats_res = store_.list_all_chats(10000);
+  if (!chats_res.ok()) {
+    return report;
+  }
+
+  for (const auto& chat : *chats_res.value) {
+    ++report.chats_scanned;
+
+    // 1. Prune expired messages strictly older than effective_cutoff_ms.
+    const int64_t cutoff_ms = policy::RetentionPolicyEngine::compute_effective_cutoff_ms(
+        now_ms, ret_cfg, chat.retention_days_override);
+    const auto pruned = store_.prune_expired_messages(chat.chat_id, cutoff_ms);
+    if (pruned.ok()) {
+      report.pruned_messages += *pruned.value;
+    }
+
+    // 2. Seal a signed Merkle checkpoint for any new uncheckpointed messages in this chat.
+    uint64_t last_ckpt_end = 0;
+    const auto latest_ckpt = store_.latest_checkpoint(chat.chat_id);
+    if (latest_ckpt.ok() && latest_ckpt.value->has_value()) {
+      last_ckpt_end = (*latest_ckpt.value)->range_end_seq;
+    }
+    const auto page = store_.fetch_sync_page(chat.chat_id, last_ckpt_end, 0, 500);
+    if (page.ok() && !page.value->items.empty()) {
+      std::vector<std::array<uint8_t, 32>> leaves;
+      leaves.reserve(page.value->items.size());
+      const uint64_t start_seq = page.value->items.front().message.chat_seq;
+      const uint64_t end_seq = page.value->items.back().message.chat_seq;
+      for (const auto& item : page.value->items) {
+        if (item.message.is_recalled && item.recall_tombstone.has_value()) {
+          leaves.push_back(item.recall_tombstone->tombstone_leaf_hash);
+        } else {
+          leaves.push_back(item.message.merkle_leaf_hash);
+        }
+      }
+      const auto ckpt = track_a_.create_signed_checkpoint(
+          chat.chat_id, start_seq, end_seq, leaves, now_ms);
+      if (ckpt.ok()) {
+        ++report.checkpoints_created;
+      }
+    }
+  }
+
+  // 3. Physically unlink any CAS media blobs with zero active or retained references.
+  const auto gc = cas_media_.prune_unreferenced_blobs(256);
+  if (gc.ok()) {
+    report.pruned_media_blobs = *gc.value;
+  }
+  return report;
+}
+
+}  // namespace teleneko::server::track_a
