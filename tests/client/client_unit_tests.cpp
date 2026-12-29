@@ -1,14 +1,19 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 #include "inline_media_fallback_renderer.hpp"
 #include "markdown_terminal_renderer.hpp"
+#include "teleneko/client/config/client_runtime_config.hpp"
 #include "teleneko/client/crypto/track_a_epoch_state.hpp"
 #include "teleneko/client/crypto/track_b_double_ratchet.hpp"
 #include "teleneko/client/media/in_memory_media_decoder.hpp"
 #include "teleneko/client/state/merkle_checkpoint_verifier.hpp"
+#include "teleneko/client/storage/encrypted_local_vault.hpp"
+#include "teleneko/client/storage/local_message_search_index.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
 #include "teleneko/shared/crypto/merkle_hash_tree.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
@@ -198,6 +203,172 @@ TEST(InMemoryMediaAndTuiRendererTest, DecodesPpmInRamAndRendersAcrossAllGraphics
 
   frame->wipe();
   EXPECT_TRUE(frame->rgba_pixels.empty());
+}
+
+TEST(ClientRuntimeConfigTest, ParsesValidatesAndAtomicallySavesToml) {
+  using namespace teleneko::client::config;
+
+  const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / ("teleneko_cfg_test_" + std::to_string(ts));
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "client.toml";
+
+  ClientRuntimeConfig cfg;
+  cfg.server_host = "chat.internal.example";
+  cfg.server_port = 9443;
+  cfg.ca_bundle_pem_path = "/etc/teleneko/ca.pem";
+  cfg.verify_peer = true;
+  cfg.heartbeat_interval_sec = 45;
+  cfg.auto_reconnect = true;
+  cfg.reconnect_base_delay_ms = 250;
+  cfg.reconnect_max_delay_ms = 8000;
+  cfg.auto_sync_window_days = 14;
+  cfg.page_size = 75;
+  cfg.theme = "nord";
+  cfg.media_render_mode = "kitty";
+  cfg.show_timestamps = false;
+  cfg.enable_notifications = true;
+  cfg.vault_path = "/tmp/vault.tkv1";
+  cfg.gpg_key_fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567";
+  cfg.gpg_auto_sign_messages = true;
+
+  std::string err;
+  ASSERT_TRUE(ClientRuntimeConfigLoader::save_to_file(cfg_path, cfg, &err)) << err;
+
+  ClientRuntimeConfig loaded;
+  ASSERT_TRUE(ClientRuntimeConfigLoader::load_from_file(cfg_path, loaded, &err)) << err;
+  EXPECT_EQ(loaded.server_host, cfg.server_host);
+  EXPECT_EQ(loaded.server_port, 9443U);
+  EXPECT_EQ(loaded.ca_bundle_pem_path, cfg.ca_bundle_pem_path);
+  EXPECT_EQ(loaded.auto_sync_window_days, 14U);
+  EXPECT_EQ(loaded.page_size, 75U);
+  EXPECT_EQ(loaded.theme, "nord");
+  EXPECT_EQ(loaded.media_render_mode, "kitty");
+  EXPECT_FALSE(loaded.show_timestamps);
+  EXPECT_TRUE(loaded.gpg_auto_sign_messages);
+  EXPECT_EQ(loaded.gpg_key_fingerprint, cfg.gpg_key_fingerprint);
+
+  // Invalid configurations must be rejected deterministically.
+  ClientRuntimeConfig bad = cfg;
+  bad.media_render_mode = "invalid_mode";
+  EXPECT_FALSE(ClientRuntimeConfigLoader::validate(bad, &err));
+  bad = cfg;
+  bad.auto_sync_window_days = 0;
+  EXPECT_FALSE(ClientRuntimeConfigLoader::validate(bad, &err));
+  bad = cfg;
+  bad.gpg_key_fingerprint = "not-hex";
+  EXPECT_FALSE(ClientRuntimeConfigLoader::validate(bad, &err));
+
+  EXPECT_FALSE(ClientRuntimeConfigLoader::default_config_path().empty());
+  EXPECT_FALSE(ClientRuntimeConfigLoader::default_vault_path().empty());
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST(LocalMessageSearchIndexAndVaultExtTest, IndexesSearchesDraftsAndPersistsHistoricalEpochs) {
+  using namespace teleneko::client::storage;
+
+  const std::string cid_a = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  const std::string sid_b = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
+  const std::string mid1 = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const std::string mid2 = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const std::string uid = PrefixedUuidV7::generate(EntityPrefix::User).str();
+
+  LocalMessageSearchIndex idx;
+
+  // Track B identifiers must be structurally rejected for messages and drafts.
+  CachedTrackAMessage bad_b;
+  bad_b.chat_id = sid_b;
+  bad_b.message_id = mid1;
+  bad_b.chat_seq = 1;
+  EXPECT_FALSE(idx.upsert_message(bad_b));
+  EXPECT_FALSE(idx.set_draft(sid_b, "secret draft"));
+
+  // Track A message indexing, reaction updates, and case-insensitive search.
+  CachedTrackAMessage m1;
+  m1.chat_id = cid_a;
+  m1.message_id = mid1;
+  m1.chat_seq = 1;
+  m1.sender_id = uid;
+  m1.created_at_ms = 1'700'000'001'000LL;
+  m1.decrypted_ok = true;
+  m1.content.kind = MessageContentKind::Text;
+  m1.content.body = "Deploy Production Release v2";
+  ASSERT_TRUE(idx.upsert_message(m1));
+
+  CachedTrackAMessage m2;
+  m2.chat_id = cid_a;
+  m2.message_id = mid2;
+  m2.chat_seq = 2;
+  m2.sender_id = uid;
+  m2.created_at_ms = 1'700'000'002'000LL;
+  m2.decrypted_ok = true;
+  m2.reply_to_message_id = mid1;
+  m2.content.kind = MessageContentKind::Text;
+  m2.content.body = "Confirmed release notes attached";
+  m2.content.reply_quote = ReplyQuoteInfo{mid1, uid, "Deploy Production"};
+  ASSERT_TRUE(idx.upsert_message(m2));
+
+  ASSERT_TRUE(idx.apply_reaction_update(cid_a, mid2, "👍", uid, true));
+  const auto found_m2 = idx.find_message(cid_a, mid2);
+  ASSERT_TRUE(found_m2.has_value());
+  ASSERT_EQ(found_m2->reactions.size(), 1U);
+  EXPECT_EQ(found_m2->reactions[0].emoji, "👍");
+
+  const auto hits = idx.search("RELEASE");
+  ASSERT_EQ(hits.size(), 2U);
+  EXPECT_EQ(hits[0].message_id, mid2);  // Newest first
+  EXPECT_EQ(hits[1].message_id, mid1);
+
+  // Recalling m1 wipes its body from search AND masks m2's reply quote preview.
+  ASSERT_TRUE(idx.mark_recalled(cid_a, mid1));
+  const auto hits_after = idx.search("production");
+  EXPECT_TRUE(hits_after.empty());
+  const auto updated_m2 = idx.find_message(cid_a, mid2);
+  ASSERT_TRUE(updated_m2.has_value());
+  EXPECT_TRUE(updated_m2->reply_target_recalled);
+  EXPECT_FALSE(updated_m2->content.reply_quote.has_value());
+
+  // Drafts + historical epoch keys round-trip cleanly through EncryptedLocalVault EXT1.
+  ASSERT_TRUE(idx.set_draft(cid_a, "work in progress..."));
+  EXPECT_EQ(idx.get_draft(cid_a), "work in progress...");
+
+  LocalVaultData vault;
+  vault.server_host = "127.0.0.1";
+  vault.server_port = 7443;
+  vault.user_id = uid;
+  vault.username = "alice";
+  vault.device_id = PrefixedUuidV7::generate(EntityPrefix::Device).str();
+  vault.device_name = "tui-dev";
+  VaultTrackAChatKeyState cur_ep{cid_a, 2, {}, 10};
+  cur_ep.epoch_key.fill(0x22);
+  vault.track_a_chats.push_back(cur_ep);
+  VaultHistoricalEpochKey old_ep{cid_a, 1, {}};
+  old_ep.epoch_key.fill(0x11);
+  vault.historical_epoch_keys.push_back(old_ep);
+  vault.chat_drafts.push_back(VaultChatDraft{cid_a, idx.get_draft(cid_a)});
+
+  std::string err;
+  const auto sealed = EncryptedLocalVault::seal_bytes("vault-pass-123", vault, &err);
+  ASSERT_TRUE(sealed.has_value()) << err;
+  const auto opened = EncryptedLocalVault::open_bytes("vault-pass-123", *sealed, &err);
+  ASSERT_TRUE(opened.has_value()) << err;
+  ASSERT_EQ(opened->chat_drafts.size(), 1U);
+  EXPECT_EQ(opened->chat_drafts[0].draft_text, "work in progress...");
+  ASSERT_EQ(opened->historical_epoch_keys.size(), 1U);
+  EXPECT_EQ(opened->historical_epoch_keys[0].epoch, 1U);
+  EXPECT_EQ(opened->historical_epoch_keys[0].epoch_key, old_ep.epoch_key);
+
+  // Structural Track B isolation in vault EXT1 fields.
+  LocalVaultData bad_vault = vault;
+  bad_vault.chat_drafts.push_back(VaultChatDraft{sid_b, "forbidden"});
+  EXPECT_FALSE(EncryptedLocalVault::validate(bad_vault, &err));
+}
+
+TEST(TerminalUtf8InitTest, InitializesWithoutError) {
+  EXPECT_TRUE(initialize_terminal_utf8_and_ansi());
 }
 
 }  // namespace

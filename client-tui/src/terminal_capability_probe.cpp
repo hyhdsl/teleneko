@@ -6,7 +6,15 @@
 
 #include "terminal_capability_probe.hpp"
 
+#include <clocale>
 #include <cstdlib>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace teleneko::tui {
 
@@ -70,6 +78,25 @@ std::string_view capability_name(TerminalGraphicsCapability cap) noexcept {
     case TerminalGraphicsCapability::AsciiArt: return "ascii-art";
   }
   return "unknown";
+}
+
+bool initialize_terminal_utf8_and_ansi() noexcept {
+#if defined(_WIN32)
+  (void)SetConsoleOutputCP(CP_UTF8);
+  (void)SetConsoleCP(CP_UTF8);
+  HANDLE stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+  if (stdout_handle != INVALID_HANDLE_VALUE && stdout_handle != nullptr) {
+    DWORD mode = 0;
+    if (GetConsoleMode(stdout_handle, &mode) != 0) {
+      mode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+      (void)SetConsoleMode(stdout_handle, mode);
+    }
+  }
+  return true;
+#else
+  (void)std::setlocale(LC_ALL, "");
+  return true;
+#endif
 }
 
 }  // namespace teleneko::tui

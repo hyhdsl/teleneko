@@ -1007,6 +1007,18 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
         return make_error(res.status.code, res.status.message,
                           res.status.code == ProtocolErrorCode::TrackViolation);
       }
+      if (track_a_push_fanout_) {
+        teleneko::proto::track_a::EpochRotateEvent ev;
+        ev.set_chat_id(res.value->chat.chat_id);
+        ev.set_new_epoch(res.value->chat.current_epoch);
+        ev.set_rotated_at_ms(now_ms);
+        std::string push_wire;
+        if (ev.SerializeToString(&push_wire)) {
+          track_a_push_fanout_(res.value->chat.chat_id, principal.principal_id, principal.device_id,
+                               FrameMsgType::TrackAEpochRotate,
+                               std::vector<uint8_t>(push_wire.begin(), push_wire.end()));
+        }
+      }
       teleneko::proto::track_a::JoinPublicChatResponse resp;
       resp.set_chat_id(res.value->chat.chat_id);
       resp.set_current_epoch(res.value->chat.current_epoch);

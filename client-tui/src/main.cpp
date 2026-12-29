@@ -16,6 +16,8 @@
 #include "terminal_capability_probe.hpp"
 
 int main(int argc, char** argv) {
+  (void)teleneko::tui::initialize_terminal_utf8_and_ansi();
+
   // Probe terminal environment once at startup to choose graphics & color behavior.
   const auto env = teleneko::tui::read_terminal_environment();
   const auto cap = teleneko::tui::probe_graphics_capability(env);
@@ -24,6 +26,11 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string_view(argv[1]) == "--probe-capabilities") {
     std::cout << "teleneko-tui graphics capability: " << teleneko::tui::capability_name(cap)
               << "\n";
+#if defined(TELENEKO_HAS_FTXUI)
+    std::cout << "teleneko-tui ftxui: enabled\n";
+#else
+    std::cout << "teleneko-tui ftxui: disabled\n";
+#endif
     return 0;
   }
 

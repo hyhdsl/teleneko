@@ -74,6 +74,11 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
     if (chat_meta.ok()) {
       cached_chat_meta = *chat_meta.value;
     }
+    if (cached_chat_meta.has_value() && msg.epoch != cached_chat_meta->current_epoch) {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::Forbidden,
+          "stale or mismatched chat epoch; refresh chat epoch key before sending");
+    }
     if (cached_chat_meta.has_value() && !cached_chat_meta->allow_media_upload &&
         !msg.media_sha256_refs.empty()) {
       return storage::StorageResult<uint64_t>::failure(

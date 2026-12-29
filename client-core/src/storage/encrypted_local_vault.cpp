@@ -141,6 +141,22 @@ std::vector<uint8_t> serialize_plaintext(const LocalVaultData& data) {
     buf.insert(buf.end(), chat.epoch_key.begin(), chat.epoch_key.end());
     write_u64_be(buf, chat.last_synced_seq);
   }
+  // Optional backward-compatible EXT1 trailer for drafts and historical epoch keys.
+  if (!data.chat_drafts.empty() || !data.historical_epoch_keys.empty()) {
+    static constexpr std::array<uint8_t, 4> kExt1Magic = {'E', 'X', 'T', '1'};
+    buf.insert(buf.end(), kExt1Magic.begin(), kExt1Magic.end());
+    write_u32_be(buf, static_cast<uint32_t>(data.chat_drafts.size()));
+    for (const auto& draft : data.chat_drafts) {
+      write_str(buf, draft.chat_id);
+      write_str(buf, draft.draft_text);
+    }
+    write_u32_be(buf, static_cast<uint32_t>(data.historical_epoch_keys.size()));
+    for (const auto& hk : data.historical_epoch_keys) {
+      write_str(buf, hk.chat_id);
+      write_u64_be(buf, hk.epoch);
+      buf.insert(buf.end(), hk.epoch_key.begin(), hk.epoch_key.end());
+    }
+  }
   return buf;
 }
 
@@ -168,6 +184,38 @@ std::optional<LocalVaultData> deserialize_plaintext(std::span<const uint8_t> in)
     }
     data.track_a_chats.push_back(std::move(item));
   }
+  if (pos < in.size()) {
+    static constexpr std::array<uint8_t, 4> kExt1Magic = {'E', 'X', 'T', '1'};
+    if (pos + 4U > in.size() || !std::equal(kExt1Magic.begin(), kExt1Magic.end(), in.begin() + static_cast<std::ptrdiff_t>(pos))) {
+      return std::nullopt;
+    }
+    pos += 4U;
+    uint32_t draft_count = 0;
+    if (!read_u32_be(in, pos, draft_count) || draft_count > 100000U) {
+      return std::nullopt;
+    }
+    data.chat_drafts.reserve(draft_count);
+    for (uint32_t i = 0; i < draft_count; ++i) {
+      VaultChatDraft d;
+      if (!read_str(in, pos, d.chat_id) || !read_str(in, pos, d.draft_text, 65536U)) {
+        return std::nullopt;
+      }
+      data.chat_drafts.push_back(std::move(d));
+    }
+    uint32_t hist_count = 0;
+    if (!read_u32_be(in, pos, hist_count) || hist_count > 500000U) {
+      return std::nullopt;
+    }
+    data.historical_epoch_keys.reserve(hist_count);
+    for (uint32_t i = 0; i < hist_count; ++i) {
+      VaultHistoricalEpochKey hk;
+      if (!read_str(in, pos, hk.chat_id) || !read_u64_be(in, pos, hk.epoch) ||
+          !read_fixed32(in, pos, hk.epoch_key)) {
+        return std::nullopt;
+      }
+      data.historical_epoch_keys.push_back(std::move(hk));
+    }
+  }
   if (pos != in.size()) {
     return std::nullopt;
   }
@@ -189,6 +237,16 @@ bool EncryptedLocalVault::validate(const LocalVaultData& data, std::string* erro
     // Structural Track B isolation: reject any non-Track-A chat identifier (especially s_*).
     if (!PrefixedUuidV7::parse_expecting(chat.chat_id, EntityPrefix::ChatA).has_value()) {
       return set_err(error_out, "vault track_a_chats must contain only valid c_<uuidv7> IDs");
+    }
+  }
+  for (const auto& draft : data.chat_drafts) {
+    if (!PrefixedUuidV7::parse_expecting(draft.chat_id, EntityPrefix::ChatA).has_value()) {
+      return set_err(error_out, "vault chat_drafts must contain only valid c_<uuidv7> IDs");
+    }
+  }
+  for (const auto& hk : data.historical_epoch_keys) {
+    if (!PrefixedUuidV7::parse_expecting(hk.chat_id, EntityPrefix::ChatA).has_value()) {
+      return set_err(error_out, "vault historical_epoch_keys must contain only valid c_<uuidv7> IDs");
     }
   }
   return true;
