@@ -360,6 +360,8 @@ int main(int argc, char** argv) {
   gcfg.private_key_pem_path = cfg.tls_key_pem;
   gcfg.auth_timeout_sec = cfg.tls_auth_timeout_sec;
   gcfg.idle_timeout_sec = cfg.tls_idle_timeout_sec;
+  gcfg.max_connections = cfg.tls_max_connections;
+  gcfg.max_messages_per_minute = cfg.tls_max_messages_per_minute;
   teleneko::server::network::TlsFrameGateway gateway(
       io_ctx, gcfg, *store, auth_svc, track_a, track_b, router);
 

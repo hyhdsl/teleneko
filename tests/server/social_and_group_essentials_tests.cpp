@@ -757,4 +757,153 @@ TEST(GpgMessageSigningAndHostingTest, ValidatesCodecHostingAuditAndStatusParser)
   }
 }
 
+// ----------------------------------------------------------------------------
+// 5. Gateway Hardening E2E: max_connections cap & per-principal message burst rate limit
+// ----------------------------------------------------------------------------
+TEST(GatewayLimitsAndMessageRateLimitE2E, EnforcesConnectionCapAndReactionBurstLimit) {
+  TempDirGuard tmp("teleneko_gw_limits");
+  EphemeralTestPki pki;
+  ASSERT_TRUE(generate_ephemeral_pki(tmp.dir, pki));
+
+  SqliteTrackAStore store((tmp.dir / "gw.db").string());
+  ASSERT_TRUE(store.apply_migrations(load_sqlite_schema()).ok());
+  ServerPolicyRecord pol;
+  pol.active_tak_pub.fill(0x44);
+  pol.updated_at_ms = now_utc_ms();
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+
+  const auto alice_kp = Ed25519KeyPair::generate();
+  const auto alice_dh = X25519KeyPair::generate();
+  const std::string alice_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string alice_dev = PrefixedUuidV7::generate(EntityPrefix::Device).str();
+  UserRecord alice_u;
+  alice_u.user_id = alice_id;
+  alice_u.username = "gw_alice";
+  alice_u.password_hash = *TotpAuthenticator::hash_secret_argon2id("Pass#2026");
+  alice_u.identity_ed25519_pub = alice_kp.public_key;
+  alice_u.created_at_ms = now_utc_ms();
+  ASSERT_TRUE(store.create_user(alice_u).ok());
+
+  AuthenticationService auth_svc(store);
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+  RamOnlyFrameForwarder track_b;
+  TrackIsolationRouter router(track_a, track_b);
+
+  const auto grp = track_a.create_chat_online(alice_id, "group", "RateRoom", {}, now_utc_ms());
+  ASSERT_TRUE(grp.ok());
+  const std::string chat_id = grp.value->chat.chat_id;
+  TrackAMessageRecord seed_msg;
+  seed_msg.message_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  seed_msg.chat_id = chat_id;
+  seed_msg.sender_id = alice_id;
+  seed_msg.epoch = 1;
+  seed_msg.created_at_ms = now_utc_ms();
+  seed_msg.ciphertext = {1, 2, 3, 4};
+  seed_msg.content_nonce.assign(24, 0x11);
+  seed_msg.wrapped_dek_group.assign(48, 0x22);
+  seed_msg.group_wrap_nonce.assign(24, 0x33);
+  seed_msg.wrapped_dek_audit.assign(80, 0x44);
+  seed_msg.audit_key_version = 1;
+  {
+    const auto pre = canonical_track_a_message_payload(
+        seed_msg.chat_id, seed_msg.message_id, seed_msg.sender_id, seed_msg.sender_device_id,
+        seed_msg.epoch, seed_msg.created_at_ms, seed_msg.ciphertext, seed_msg.content_nonce,
+        seed_msg.wrapped_dek_group, seed_msg.group_wrap_nonce, seed_msg.wrapped_dek_audit,
+        seed_msg.audit_key_version, seed_msg.media_sha256_refs);
+    seed_msg.sig_sender = *ed25519_sign(pre, alice_kp.secret_key);
+  }
+  ASSERT_TRUE(track_a.send_message(seed_msg, now_utc_ms()).ok());
+
+  asio::io_context io_ctx;
+  TlsGatewayConfig gcfg;
+  gcfg.bind_address = "127.0.0.1";
+  gcfg.port = 0;
+  gcfg.cert_chain_pem_path = pki.server_cert_pem.string();
+  gcfg.private_key_pem_path = pki.server_key_pem.string();
+  gcfg.max_connections = 1;
+  gcfg.max_messages_per_minute = 2;
+
+  TlsFrameGateway gw(io_ctx, gcfg, store, auth_svc, track_a, track_b, router);
+  const uint16_t port = gw.bound_port();
+  gw.start();
+  std::thread srv_thread([&io_ctx]() { io_ctx.run(); });
+
+  struct StopGuard {
+    TlsFrameGateway& g;
+    asio::io_context& io;
+    std::thread& th;
+    ~StopGuard() {
+      g.stop();
+      io.stop();
+      if (th.joinable()) th.join();
+    }
+  } stop_guard{gw, io_ctx, srv_thread};
+
+  // 1. First client connects & logs in cleanly.
+  ClientSessionConfig ccfg;
+  ccfg.host = "127.0.0.1";
+  ccfg.port = port;
+  ccfg.tls.ca_bundle_pem_path = pki.ca_cert_pem.string();
+  ccfg.tls.verify_peer = true;
+  ccfg.heartbeat_interval_sec = 0;
+  AsyncClientSession c1(ccfg);
+  c1.start();
+  auto ev_conn = c1.wait_for_event(std::chrono::seconds(5));
+  ASSERT_TRUE(ev_conn.has_value() && std::holds_alternative<EvtConnected>(*ev_conn));
+
+  CmdAuthenticateLogin login;
+  login.username = "gw_alice";
+  login.password = "Pass#2026";
+  login.device_name = "dev1";
+  login.device_sign_pub = alice_kp.public_key;
+  login.device_dh_pub = alice_dh.public_key;
+  const uint16_t login_rid = c1.submit(login);
+  ASSERT_TRUE(wait_for_response(c1, login_rid).has_value());
+  EXPECT_EQ(gw.active_connection_count(), 1U);
+
+  // 2. Second concurrent connection MUST be rejected because max_connections == 1.
+  {
+    teleneko::client::network::TlsBinaryClient c2(ccfg.tls);
+    std::string err;
+    EXPECT_FALSE(c2.connect("127.0.0.1", port, &err));
+  }
+
+  // 3. Per-principal message/reaction burst limit (max_messages_per_minute == 2):
+  //    First 2 TrackAToggleReaction frames succeed; 3rd emits EvtProtocolError(RateLimited).
+  for (int i = 1; i <= 3; ++i) {
+    teleneko::proto::track_a::ToggleReactionRequest rreq;
+    rreq.set_chat_id(chat_id);
+    rreq.set_message_id(seed_msg.message_id);
+    rreq.set_emoji("🔥");
+    rreq.set_add((i % 2) == 1);
+    std::string w;
+    rreq.SerializeToString(&w);
+    const uint16_t rid = c1.submit(CmdSendWireFrame{
+        FrameTrack::TrackA, FrameMsgType::TrackAToggleReaction,
+        std::vector<uint8_t>(w.begin(), w.end())});
+    if (i <= 2) {
+      auto resp = wait_for_response(c1, rid);
+      ASSERT_TRUE(resp.has_value());
+      EXPECT_EQ(resp->msg_type, FrameMsgType::TrackAToggleReaction);
+    } else {
+      bool got_rate_limited = false;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (std::chrono::steady_clock::now() < deadline) {
+        auto ev = c1.wait_for_event(std::chrono::milliseconds(200));
+        if (!ev.has_value()) continue;
+        if (auto* pe = std::get_if<EvtProtocolError>(&*ev)) {
+          EXPECT_EQ(pe->request_id, rid);
+          EXPECT_EQ(pe->code, ProtocolErrorCode::RateLimited);
+          EXPECT_EQ(pe->correlation_id, std::to_string(rid));
+          got_rate_limited = true;
+          break;
+        }
+      }
+      EXPECT_TRUE(got_rate_limited);
+    }
+  }
+
+  c1.stop();
+}
+
 }  // namespace

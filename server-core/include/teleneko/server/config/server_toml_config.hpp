@@ -38,6 +38,8 @@ struct ServerRuntimeConfig {
   std::string tls_key_pem;           ///< Path to PEM-encoded TLS server private key.
   uint32_t tls_auth_timeout_sec = 15;   ///< Max seconds for TLS handshake + initial Control auth.
   uint32_t tls_idle_timeout_sec = 300;  ///< Max idle read seconds on an authenticated TLS stream.
+  uint32_t tls_max_connections = 4096;  ///< Max simultaneous active TCP/TLS sessions (`0` = unlimited).
+  uint32_t tls_max_messages_per_minute = 120; ///< Sliding 60s per-principal cap on sends/reactions (`0` = unlimited).
 
   // [maintenance]
   bool maintenance_enabled = true;        ///< Enables periodic retention pruning, CAS GC, and Merkle checkpointing.
