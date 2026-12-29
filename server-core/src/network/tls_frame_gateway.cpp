@@ -108,6 +108,24 @@ struct OnlineSessionRegistry {
     }
     return targets;
   }
+
+  std::vector<std::shared_ptr<TlsClientSession>> collect_for_device(
+      std::string_view user_id,
+      std::string_view device_id) {
+    std::vector<std::shared_ptr<TlsClientSession>> targets;
+    std::lock_guard<std::mutex> lock(mu);
+    sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
+                                  [](const OnlineSessionEntry& e) { return e.session.expired(); }),
+                   sessions.end());
+    for (const auto& entry : sessions) {
+      if (entry.principal_id == user_id && entry.device_id == device_id) {
+        if (auto sp = entry.session.lock()) {
+          targets.push_back(std::move(sp));
+        }
+      }
+    }
+    return targets;
+  }
 };
 
 // Per-connection strand-serialized TLS 1.3 binary frame session.
@@ -150,6 +168,18 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
     auto wire = pack_wire_frame(track, msg_type, flags, payload);
     asio::post(strand_, [self, frame = std::move(wire)]() mutable {
       self->queue_write_on_strand(std::move(frame));
+    });
+  }
+
+  // Thread-safe immediate termination (e.g. when this device is revoked online).
+  void force_disconnect() {
+    auto self = shared_from_this();
+    asio::post(strand_, [self]() {
+      self->closed_ = true;
+      self->write_queue_.clear();
+      self->queued_bytes_ = 0;
+      asio::error_code ec;
+      self->stream_.lowest_layer().close(ec);
     });
   }
 
@@ -470,6 +500,14 @@ TlsFrameGateway::TlsFrameGateway(asio::io_context& io_ctx,
             allowed, exclude_principal_id, exclude_device_id);
         for (const auto& target : targets) {
           target->enqueue_push(FrameTrack::TrackA, msg_type, 0, payload);
+        }
+      });
+  router_.set_auth_service(&auth_svc_);
+  router_.set_device_disconnect_callback(
+      [reg](std::string_view user_id, std::string_view device_id) {
+        const auto targets = reg->collect_for_device(user_id, device_id);
+        for (const auto& target : targets) {
+          target->force_disconnect();
         }
       });
 }

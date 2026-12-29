@@ -466,7 +466,7 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
 
   UserRecord mysql_admin;
   mysql_admin.user_id = admin_id;
-  mysql_admin.username = "mysql_admin_" + admin_id.substr(2, 8);
+  mysql_admin.username = "mysql_admin_" + admin_id.substr(admin_id.size() - 12);
   mysql_admin.password_hash = "unused";
   mysql_admin.identity_ed25519_pub = admin_sign_kp.public_key;
   mysql_admin.created_at_ms = now;

@@ -152,6 +152,30 @@ class TrackAChatService {
       int64_t now_ms);
 
   /**
+   * @brief Verifies active membership in a Track A chat and returns its effective retention cutoff.
+   *
+   * @param chat_id                 Target Track A chat (`c_<uuidv7>`).
+   * @param requester_principal_id  Authenticated caller (`u_*` or `g_*`).
+   * @param now_ms                  Current wall-clock timestamp (UTC epoch ms).
+   * @return Effective retention cutoff timestamp (UTC epoch ms), or `TrackViolation`/`Forbidden`/`NotFound`.
+   */
+  storage::StorageResult<int64_t> authorize_active_member_and_cutoff(
+      std::string_view chat_id,
+      std::string_view requester_principal_id,
+      int64_t now_ms);
+
+  /**
+   * @brief Fetches the latest signed Merkle checkpoint for an active member of a Track A chat.
+   *
+   * @param chat_id                 Target Track A chat (`c_<uuidv7>`).
+   * @param requester_principal_id  Authenticated caller (`u_*` or `g_*`).
+   * @return Latest `MerkleCheckpointRecord`, or `TrackViolation`/`Forbidden`/`NotFound`.
+   */
+  storage::StorageResult<storage::MerkleCheckpointRecord> fetch_latest_checkpoint(
+      std::string_view chat_id,
+      std::string_view requester_principal_id);
+
+  /**
    * @brief Appends a hash-chained tamper-evident entry to `audit_logs`.
    *
    * Rejects any `target_chat_id` referencing Track B (`s_*`) to preserve zero-trace isolation.

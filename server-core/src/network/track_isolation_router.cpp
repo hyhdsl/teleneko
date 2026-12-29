@@ -33,6 +33,14 @@ void TrackIsolationRouter::set_track_a_push_fanout(TrackAPushFanoutFn fn) {
   track_a_push_fanout_ = std::move(fn);
 }
 
+void TrackIsolationRouter::set_auth_service(auth::AuthenticationService* auth_svc) noexcept {
+  auth_svc_ = auth_svc;
+}
+
+void TrackIsolationRouter::set_device_disconnect_callback(DeviceDisconnectFn fn) {
+  device_disconnect_fn_ = std::move(fn);
+}
+
 RoutedFrameResponse TrackIsolationRouter::make_error(ProtocolErrorCode code,
                                                      std::string_view message,
                                                      bool disconnect) {
@@ -168,6 +176,20 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       }
       const auto rc = track_b_.forward_frame(
           chunk.session_id(), sender, header.msg_type,
+          std::vector<uint8_t>(payload.begin(), payload.end()));
+      if (rc != ProtocolErrorCode::Ok) {
+        return make_error(rc, shared::protocol::error_code_name(rc));
+      }
+      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
+    }
+
+    if (header.msg_type == FrameMsgType::TrackBBurnAck) {
+      teleneko::proto::track_b::BurnAckFrame ack;
+      if (!ack.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed Track B burn ack");
+      }
+      const auto rc = track_b_.forward_frame(
+          ack.session_id(), sender, FrameMsgType::TrackBBurnAck,
           std::vector<uint8_t>(payload.begin(), payload.end()));
       if (rc != ProtocolErrorCode::Ok) {
         return make_error(rc, shared::protocol::error_code_name(rc));
@@ -391,7 +413,114 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       };
     }
 
+    if (header.msg_type == FrameMsgType::TrackAMediaDownloadRequest && cas_media_ != nullptr) {
+      teleneko::proto::media::MediaDownloadRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed MediaDownloadRequest");
+      }
+      const auto cutoff_res = track_a_.authorize_active_member_and_cutoff(
+          req.chat_id(), principal.principal_id, now_ms);
+      if (!cutoff_res.ok()) {
+        return make_error(cutoff_res.status.code, cutoff_res.status.message,
+                          cutoff_res.status.code == ProtocolErrorCode::TrackViolation);
+      }
+      const auto blob_res =
+          cas_media_->load_authorized_blob(req.chat_id(), req.sha256_hex(), *cutoff_res.value);
+      if (!blob_res.ok()) {
+        return make_error(blob_res.status.code, blob_res.status.message);
+      }
+      const auto& bytes = *blob_res.value;
+      const uint64_t total_size = static_cast<uint64_t>(bytes.size());
+      const uint64_t offset = std::min<uint64_t>(req.offset(), total_size);
+      constexpr uint32_t kDefaultChunkBytes = 4U * 1024U * 1024U;
+      constexpr uint32_t kMaxChunkBytes = 7U * 1024U * 1024U;
+      const uint32_t requested =
+          (req.max_bytes() == 0) ? kDefaultChunkBytes : std::min(req.max_bytes(), kMaxChunkBytes);
+      const size_t slice_len = static_cast<size_t>(
+          std::min<uint64_t>(requested, total_size - offset));
+
+      teleneko::proto::media::MediaDownloadChunkResponse resp;
+      resp.set_sha256_hex(req.sha256_hex());
+      resp.set_offset(offset);
+      resp.set_total_size_bytes(total_size);
+      if (slice_len > 0) {
+        resp.set_chunk_data(bytes.data() + offset, slice_len);
+      }
+      resp.set_is_final_chunk((offset + slice_len) >= total_size);
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackAMediaDownloadChunk,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackACheckpointFetch) {
+      teleneko::proto::track_a::CheckpointFetchRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed CheckpointFetchRequest");
+      }
+      const auto ckpt_res =
+          track_a_.fetch_latest_checkpoint(req.chat_id(), principal.principal_id);
+      if (!ckpt_res.ok()) {
+        return make_error(ckpt_res.status.code, ckpt_res.status.message,
+                          ckpt_res.status.code == ProtocolErrorCode::TrackViolation);
+      }
+      const auto& c = *ckpt_res.value;
+      teleneko::proto::track_a::MerkleCheckpointPayload resp;
+      resp.set_checkpoint_id(c.checkpoint_id);
+      resp.set_chat_id(c.chat_id);
+      resp.set_checkpoint_seq(c.checkpoint_seq);
+      resp.set_epoch(c.epoch);
+      resp.set_range_start_seq(c.range_start_seq);
+      resp.set_range_end_seq(c.range_end_seq);
+      resp.set_prev_checkpoint_hash(c.prev_checkpoint_hash.data(), c.prev_checkpoint_hash.size());
+      resp.set_merkle_root(c.merkle_root.data(), c.merkle_root.size());
+      resp.set_created_at_ms(c.created_at_ms);
+      resp.set_server_sig(c.server_sig.data(), c.server_sig.size());
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackACheckpointFetch,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
     return make_error(ProtocolErrorCode::BadFrameHeader, "unhandled Track A frame type");
+  }
+
+  // Control: online device revocation (registered users only; kicks live sessions of revoked device).
+  if (header.msg_type == FrameMsgType::ControlDeviceRevoke) {
+    if (principal.is_guest || auth_svc_ == nullptr) {
+      return make_error(ProtocolErrorCode::Forbidden, "device revocation requires registered user");
+    }
+    teleneko::proto::control::DeviceRevokeRequest req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size())) ||
+        req.target_device_id().empty()) {
+      return make_error(ProtocolErrorCode::BadFrameHeader, "malformed DeviceRevokeRequest");
+    }
+    const auto st =
+        auth_svc_->revoke_user_device(principal.principal_id, req.target_device_id(), now_ms);
+    if (!st.ok()) {
+      return make_error(st.code, st.message);
+    }
+    const bool revoking_self = (req.target_device_id() == principal.device_id);
+    if (!revoking_self && device_disconnect_fn_) {
+      device_disconnect_fn_(principal.principal_id, req.target_device_id());
+    }
+    return RoutedFrameResponse{
+        FrameTrack::Control,
+        FrameMsgType::ControlHeartbeat,
+        {},
+        revoking_self,
+        true,
+    };
   }
 
   // Control heartbeat echo
