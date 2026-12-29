@@ -201,6 +201,19 @@ struct TrackAMessageRecord {
   std::vector<std::string> mentioned_principal_ids;   ///< Optional `@` mentioned principals (group chats only).
   bool mention_all = false;                           ///< True for `@all` / `@全体成员` (group chats only).
   bool reply_target_recalled = false;                 ///< Derived on sync: true when `reply_to_message_id` was recalled or expired.
+  uint64_t reply_to_chat_seq = 0;                     ///< Per-chat seq of active `reply_to_message_id` (0 when none, recalled, or pruned).
+};
+
+/**
+ * @brief Lightweight metadata for an active (non-recalled) Track A message.
+ *
+ * Used for self-recall authorization (sender + timestamp) and reply target
+ * verification / O(1) quote-jump sequence resolution (`chat_seq`).
+ */
+struct ActiveMessageMetadata {
+  std::string sender_id;    ///< Sender principal identifier (`u_*` or `g_*`).
+  int64_t created_at_ms = 0;///< Message creation timestamp (UTC epoch ms).
+  uint64_t chat_seq = 0;    ///< Monotonic per-chat sequence number for anchored window jumps.
 };
 
 /**
@@ -391,9 +404,9 @@ class ITrackAStore {
                                                   std::string_view principal_id,
                                                   uint64_t last_read_seq,
                                                   int64_t updated_at_ms) = 0;
-  /// @brief Returns `(sender_id, created_at_ms)` for an active (non-recalled) Track A message
-  ///        in @p chat_id (used for self-recall authorization and reply target validation).
-  virtual StorageResult<std::pair<std::string, int64_t>> find_message_sender(
+  /// @brief Returns `(sender_id, created_at_ms, chat_seq)` for an active (non-recalled) Track A
+  ///        message in @p chat_id (used for self-recall authorization and reply target resolution).
+  virtual StorageResult<ActiveMessageMetadata> find_message_sender(
       std::string_view chat_id,
       std::string_view message_id) = 0;
   /// @brief Atomically increments `chats.current_epoch` and returns the new epoch number.

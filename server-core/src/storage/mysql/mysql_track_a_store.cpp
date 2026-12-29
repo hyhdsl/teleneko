@@ -652,30 +652,34 @@ StorageStatus MysqlTrackAStore::update_member_read_cursor(std::string_view chat_
   return StorageStatus::success();
 }
 
-StorageResult<std::pair<std::string, int64_t>> MysqlTrackAStore::find_message_sender(
+StorageResult<ActiveMessageMetadata> MysqlTrackAStore::find_message_sender(
     std::string_view chat_id,
     std::string_view message_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (conn_ == nullptr) {
-    return StorageResult<std::pair<std::string, int64_t>>::failure(
+    return StorageResult<ActiveMessageMetadata>::failure(
         ProtocolErrorCode::InternalError, "not connected");
   }
   const std::string sql =
-      "SELECT sender_id, created_at_ms FROM messages WHERE chat_id=" + quote_str_unlocked(chat_id) +
+      "SELECT sender_id, created_at_ms, chat_seq FROM messages WHERE chat_id=" +
+      quote_str_unlocked(chat_id) +
       " AND message_id=" + quote_str_unlocked(message_id) + " AND is_recalled=0";
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::pair<std::string, int64_t>>::failure(
+    return StorageResult<ActiveMessageMetadata>::failure(
         ProtocolErrorCode::InternalError, mysql_error(conn_));
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
   if (!row) {
-    return StorageResult<std::pair<std::string, int64_t>>::failure(
+    return StorageResult<ActiveMessageMetadata>::failure(
         ProtocolErrorCode::NotFound, "message not found");
   }
   auto* lens = mysql_fetch_lengths(g.res);
-  return StorageResult<std::pair<std::string, int64_t>>::success(
-      std::make_pair(field_str(row, lens, 0), field_i64(row, 1)));
+  ActiveMessageMetadata meta;
+  meta.sender_id = field_str(row, lens, 0);
+  meta.created_at_ms = field_i64(row, 1);
+  meta.chat_seq = field_u64(row, 2);
+  return StorageResult<ActiveMessageMetadata>::success(std::move(meta));
 }
 
 StorageResult<uint64_t> MysqlTrackAStore::increment_chat_epoch(std::string_view chat_id) {
@@ -854,7 +858,8 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
       "m.group_wrap_nonce, m.wrapped_dek_audit, m.audit_key_version, m.sig_sender, m.merkle_leaf_hash, "
       "r.recall_event_id, r.actor_id, r.actor_role, r.reason_code, r.recalled_at_ms, r.tombstone_sig, r.tombstone_leaf_hash, "
       "m.reply_to_message_id, m.mentioned_principal_ids_json, m.mention_all, "
-      "CASE WHEN m.reply_to_message_id IS NOT NULL AND (p.message_id IS NULL OR p.is_recalled=1) THEN 1 ELSE 0 END "
+      "CASE WHEN m.reply_to_message_id IS NOT NULL AND (p.message_id IS NULL OR p.is_recalled=1) THEN 1 ELSE 0 END, "
+      "CASE WHEN m.reply_to_message_id IS NOT NULL AND p.message_id IS NOT NULL AND p.is_recalled=0 THEN p.chat_seq ELSE 0 END "
       "FROM messages m LEFT JOIN recall_events r ON r.target_message_id=m.message_id "
       "LEFT JOIN messages p ON p.message_id=m.reply_to_message_id "
       "WHERE m.chat_id=" + quote_str_unlocked(chat_id) + " AND m.chat_seq > " +
@@ -904,6 +909,7 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
     }
     m.mention_all = field_i64(row, 25) != 0;
     m.reply_target_recalled = field_i64(row, 26) != 0;
+    m.reply_to_chat_seq = field_u64(row, 27);
     if (!m.is_recalled) {
       m.ciphertext = field_blob(row, lens, 8);
       m.content_nonce = field_blob(row, lens, 9);

@@ -246,7 +246,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       }
       rec.mention_all = req.mention_all();
 
-      const auto seq_res = track_a_.send_message(rec, now_ms, &rec.merkle_leaf_hash);
+      const auto seq_res =
+          track_a_.send_message(rec, now_ms, &rec.merkle_leaf_hash, &rec.reply_to_chat_seq);
       if (!seq_res.ok()) {
         return make_error(seq_res.status.code, seq_res.status.message,
                           seq_res.status.code == ProtocolErrorCode::TrackViolation,
@@ -278,6 +279,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         push_item.set_merkle_leaf_hash(rec.merkle_leaf_hash.data(), rec.merkle_leaf_hash.size());
         if (rec.reply_to_message_id.has_value()) {
           push_item.set_reply_to_message_id(*rec.reply_to_message_id);
+          push_item.set_reply_to_chat_seq(rec.reply_to_chat_seq);
         }
         for (const auto& pid : rec.mentioned_principal_ids) {
           push_item.add_mentioned_principal_ids(pid);
@@ -344,6 +346,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         }
         out->set_mention_all(item.message.mention_all);
         out->set_reply_target_recalled(item.message.reply_target_recalled);
+        out->set_reply_to_chat_seq(item.message.reply_to_chat_seq);
         if (!item.message.is_recalled) {
           auto* env = out->mutable_envelope();
           env->set_ciphertext(item.message.ciphertext.data(), item.message.ciphertext.size());

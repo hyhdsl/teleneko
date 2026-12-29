@@ -917,7 +917,10 @@ TEST(MentionsAllQuotaAndRepliesE2E, EnforcesGroupOnlyMentionsDailyAllQuotaAndRep
         bob_msg.epoch, bob_msg.created_at_ms, bob_msg.ciphertext, bob_msg.content_nonce,
         bob_msg.wrapped_dek_group, bob_msg.group_wrap_nonce, bob_msg.wrapped_dek_audit, 1, {});
     bob_msg.sig_sender = *ed25519_sign(pre, bob_sign.secret_key);
-    ASSERT_TRUE(track_a.send_message(bob_msg, day2_ms + 1000).ok());
+    const auto bob_send = track_a.send_message(bob_msg, day2_ms + 1000);
+    ASSERT_TRUE(bob_send.ok());
+    const uint64_t bob_seq = *bob_send.value;
+    ASSERT_GT(bob_seq, 0U);
 
     // Alice quotes Bob's active message.
     StructuredMessageContent q_c;
@@ -925,9 +928,12 @@ TEST(MentionsAllQuotaAndRepliesE2E, EnforcesGroupOnlyMentionsDailyAllQuotaAndRep
     q_c.reply_to_message_id = bob_msg.message_id;
     const auto alice_quote = make_signed_msg(
         grp.value->chat.chat_id, day2_ms + 2000, q_c, bob_msg.message_id, {}, false);
-    ASSERT_TRUE(track_a.send_message(alice_quote, day2_ms + 2000).ok());
+    uint64_t resolved_reply_seq = 0;
+    ASSERT_TRUE(track_a.send_message(alice_quote, day2_ms + 2000, nullptr, &resolved_reply_seq).ok());
+    EXPECT_EQ(resolved_reply_seq, bob_seq);
 
-    // Before recall: reply_target_recalled must be false.
+    // Before recall: reply_target_recalled must be false and reply_to_chat_seq == bob_seq,
+    // enabling O(1) anchored window jump without syncing intermediate history.
     {
       const auto sync_before = track_a.sync_messages(grp.value->chat.chat_id, alice_id, 0, 50, day2_ms + 3000);
       ASSERT_TRUE(sync_before.ok());
@@ -936,9 +942,18 @@ TEST(MentionsAllQuotaAndRepliesE2E, EnforcesGroupOnlyMentionsDailyAllQuotaAndRep
         if (it.message.message_id == alice_quote.message_id) {
           found_quote = true;
           EXPECT_FALSE(it.message.reply_target_recalled);
+          EXPECT_EQ(it.message.reply_to_chat_seq, bob_seq);
         }
       }
       EXPECT_TRUE(found_quote);
+
+      // Anchored O(1) window fetch around reply_to_chat_seq returns the quoted target directly.
+      const auto jump_win = track_a.sync_messages(
+          grp.value->chat.chat_id, alice_id, bob_seq > 1 ? bob_seq - 1 : 0, 1, day2_ms + 3000);
+      ASSERT_TRUE(jump_win.ok());
+      ASSERT_EQ(jump_win.value->items.size(), 1U);
+      EXPECT_EQ(jump_win.value->items[0].message.message_id, bob_msg.message_id);
+      EXPECT_EQ(jump_win.value->items[0].message.chat_seq, bob_seq);
     }
 
     // Bob trying to self-recall AFTER 120s window (+121s) must be rejected with Forbidden!
@@ -961,6 +976,7 @@ TEST(MentionsAllQuotaAndRepliesE2E, EnforcesGroupOnlyMentionsDailyAllQuotaAndRep
         if (it.message.message_id == alice_quote.message_id) {
           found_quote = true;
           EXPECT_TRUE(it.message.reply_target_recalled);
+          EXPECT_EQ(it.message.reply_to_chat_seq, 0U);
         }
       }
       EXPECT_TRUE(found_quote);

@@ -103,7 +103,7 @@ class MysqlTrackAStore final : public ITrackAStore {
                                           std::string_view principal_id,
                                           uint64_t last_read_seq,
                                           int64_t updated_at_ms) override;
-  StorageResult<std::pair<std::string, int64_t>> find_message_sender(
+  StorageResult<ActiveMessageMetadata> find_message_sender(
       std::string_view chat_id,
       std::string_view message_id) override;
   StorageResult<uint64_t> increment_chat_epoch(std::string_view chat_id) override;

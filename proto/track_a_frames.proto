@@ -63,6 +63,7 @@ message SyncMessageItem {
   repeated string mentioned_principal_ids = 15;
   bool mention_all = 16;
   bool reply_target_recalled = 17; // True when reply_to_message_id was recalled or pruned; clients MUST mask quote preview
+  uint64 reply_to_chat_seq = 18;   // Per-chat seq of reply_to_message_id (0 when none, recalled, or pruned); enables O(1) window jump
 }
 
 message SyncPageRequest {
