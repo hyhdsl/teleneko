@@ -129,7 +129,8 @@ StorageResult<ServerPolicyRecord> SqliteTrackAStore::get_policy() {
   StmtGuard g;
   const char* sql =
       "SELECT guest_enabled, guest_ttl_sec, default_retention_days, max_retention_days, "
-      "active_audit_key_version, active_tak_pub, updated_at_ms FROM server_policies WHERE policy_id = 1";
+      "active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit "
+      "FROM server_policies WHERE policy_id = 1";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<ServerPolicyRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -144,6 +145,7 @@ StorageResult<ServerPolicyRecord> SqliteTrackAStore::get_policy() {
   rec.active_audit_key_version = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 4));
   rec.active_tak_pub = col_fixed_blob<32>(g.stmt, 5);
   rec.updated_at_ms = sqlite3_column_int64(g.stmt, 6);
+  rec.mention_all_daily_limit = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 7));
   return StorageResult<ServerPolicyRecord>::success(std::move(rec));
 }
 
@@ -152,13 +154,13 @@ StorageStatus SqliteTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   StmtGuard g;
   const char* sql =
       "INSERT INTO server_policies (policy_id, guest_enabled, guest_ttl_sec, default_retention_days, "
-      "max_retention_days, active_audit_key_version, active_tak_pub, updated_at_ms) "
-      "VALUES (1, ?, ?, ?, ?, ?, ?, ?) "
+      "max_retention_days, active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit) "
+      "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?) "
       "ON CONFLICT(policy_id) DO UPDATE SET "
       "guest_enabled=excluded.guest_enabled, guest_ttl_sec=excluded.guest_ttl_sec, "
       "default_retention_days=excluded.default_retention_days, max_retention_days=excluded.max_retention_days, "
       "active_audit_key_version=excluded.active_audit_key_version, active_tak_pub=excluded.active_tak_pub, "
-      "updated_at_ms=excluded.updated_at_ms";
+      "updated_at_ms=excluded.updated_at_ms, mention_all_daily_limit=excluded.mention_all_daily_limit";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -169,6 +171,7 @@ StorageStatus SqliteTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   sqlite3_bind_int64(g.stmt, 5, p.active_audit_key_version);
   bind_blob(g.stmt, 6, p.active_tak_pub.data(), p.active_tak_pub.size());
   sqlite3_bind_int64(g.stmt, 7, p.updated_at_ms);
+  sqlite3_bind_int64(g.stmt, 8, p.mention_all_daily_limit);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -841,12 +844,24 @@ StorageResult<uint64_t> SqliteTrackAStore::append_message(const TrackAMessageRec
   }
 
   {
+    auto encode_mentions_json = [](const std::vector<std::string>& ids) -> std::string {
+      std::string out = "[";
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out.push_back('"');
+        out.append(ids[i]);
+        out.push_back('"');
+      }
+      out.push_back(']');
+      return out;
+    };
     StmtGuard ins;
     const char* sql =
         "INSERT INTO messages (message_id, chat_id, chat_seq, sender_id, sender_device_id, epoch, "
         "created_at_ms, is_recalled, ciphertext, content_nonce, wrapped_dek_group, group_wrap_nonce, "
-        "wrapped_dek_audit, audit_key_version, sig_sender, merkle_leaf_hash) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)";
+        "wrapped_dek_audit, audit_key_version, sig_sender, merkle_leaf_hash, "
+        "reply_to_message_id, mentioned_principal_ids_json, mention_all) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     if (sqlite3_prepare_v2(db_, sql, -1, &ins.stmt, nullptr) != SQLITE_OK) {
       (void)exec_sql_unlocked("ROLLBACK;");
       return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -870,6 +885,14 @@ StorageResult<uint64_t> SqliteTrackAStore::append_message(const TrackAMessageRec
     sqlite3_bind_int64(ins.stmt, 13, msg.audit_key_version);
     bind_blob(ins.stmt, 14, msg.sig_sender.data(), msg.sig_sender.size());
     bind_blob(ins.stmt, 15, msg.merkle_leaf_hash.data(), msg.merkle_leaf_hash.size());
+    if (msg.reply_to_message_id.has_value() && !msg.reply_to_message_id->empty()) {
+      bind_text(ins.stmt, 16, *msg.reply_to_message_id);
+    } else {
+      sqlite3_bind_null(ins.stmt, 16);
+    }
+    const std::string mentions_json = encode_mentions_json(msg.mentioned_principal_ids);
+    bind_text(ins.stmt, 17, mentions_json);
+    sqlite3_bind_int(ins.stmt, 18, msg.mention_all ? 1 : 0);
 
     if (sqlite3_step(ins.stmt) != SQLITE_DONE) {
       std::string err = sqlite3_errmsg(db_);
@@ -880,6 +903,74 @@ StorageResult<uint64_t> SqliteTrackAStore::append_message(const TrackAMessageRec
 
   (void)exec_sql_unlocked("COMMIT;");
   return StorageResult<uint64_t>::success(next_seq);
+}
+
+StorageStatus SqliteTrackAStore::consume_mention_all_quota_atomic(
+    std::string_view chat_id,
+    std::string_view sender_id,
+    int64_t utc_day_index,
+    uint32_t daily_limit,
+    int64_t now_ms) {
+  if (daily_limit == 0) {
+    return StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                "@all mentions are disabled by server policy");
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
+    return st;
+  }
+  bool committed = false;
+  struct RollbackGuard {
+    sqlite3* db;
+    bool& committed;
+    ~RollbackGuard() {
+      if (!committed) (void)sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    }
+  } rb{db_, committed};
+
+  // Ensure row exists with used_count = 0, then atomically increment iff used_count < daily_limit.
+  {
+    StmtGuard ins;
+    const char* ins_sql =
+        "INSERT INTO mention_all_daily_usage (chat_id, sender_id, utc_day_index, used_count, updated_at_ms) "
+        "VALUES (?, ?, ?, 0, ?) ON CONFLICT(chat_id, sender_id, utc_day_index) DO NOTHING";
+    if (sqlite3_prepare_v2(db_, ins_sql, -1, &ins.stmt, nullptr) != SQLITE_OK) {
+      return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+    }
+    bind_text(ins.stmt, 1, chat_id);
+    bind_text(ins.stmt, 2, sender_id);
+    sqlite3_bind_int64(ins.stmt, 3, utc_day_index);
+    sqlite3_bind_int64(ins.stmt, 4, now_ms);
+    if (sqlite3_step(ins.stmt) != SQLITE_DONE) {
+      return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+    }
+  }
+  {
+    StmtGuard upd;
+    const char* upd_sql =
+        "UPDATE mention_all_daily_usage SET used_count = used_count + 1, updated_at_ms = ? "
+        "WHERE chat_id = ? AND sender_id = ? AND utc_day_index = ? AND used_count < ?";
+    if (sqlite3_prepare_v2(db_, upd_sql, -1, &upd.stmt, nullptr) != SQLITE_OK) {
+      return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_int64(upd.stmt, 1, now_ms);
+    bind_text(upd.stmt, 2, chat_id);
+    bind_text(upd.stmt, 3, sender_id);
+    sqlite3_bind_int64(upd.stmt, 4, utc_day_index);
+    sqlite3_bind_int64(upd.stmt, 5, daily_limit);
+    if (sqlite3_step(upd.stmt) != SQLITE_DONE) {
+      return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+    }
+    if (sqlite3_changes(db_) != 1) {
+      return StorageStatus::error(ProtocolErrorCode::RateLimited,
+                                  "daily @all mention limit exceeded for this group");
+    }
+  }
+  if (auto st = exec_sql_unlocked("COMMIT;"); !st.ok()) {
+    return st;
+  }
+  committed = true;
+  return StorageStatus::success();
 }
 
 StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_view chat_id,
@@ -912,7 +1003,8 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_vie
       "SELECT m.message_id, m.chat_id, m.chat_seq, m.sender_id, m.sender_device_id, m.epoch, "
       "m.created_at_ms, m.is_recalled, m.ciphertext, m.content_nonce, m.wrapped_dek_group, "
       "m.group_wrap_nonce, m.wrapped_dek_audit, m.audit_key_version, m.sig_sender, m.merkle_leaf_hash, "
-      "r.recall_event_id, r.actor_id, r.actor_role, r.reason_code, r.recalled_at_ms, r.tombstone_sig, r.tombstone_leaf_hash "
+      "r.recall_event_id, r.actor_id, r.actor_role, r.reason_code, r.recalled_at_ms, r.tombstone_sig, r.tombstone_leaf_hash, "
+      "m.reply_to_message_id, m.mentioned_principal_ids_json, m.mention_all "
       "FROM messages m "
       "LEFT JOIN recall_events r ON r.target_message_id = m.message_id "
       "WHERE m.chat_id = ? AND m.chat_seq > ? AND m.created_at_ms >= ? "
@@ -948,6 +1040,22 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_vie
     m.audit_key_version = static_cast<uint32_t>(sqlite3_column_int64(q.stmt, 13));
     m.sig_sender = col_fixed_blob<64>(q.stmt, 14);
     m.merkle_leaf_hash = col_fixed_blob<32>(q.stmt, 15);
+    if (sqlite3_column_type(q.stmt, 23) != SQLITE_NULL) {
+      m.reply_to_message_id = col_text(q.stmt, 23);
+    }
+    {
+      const std::string mj = col_text(q.stmt, 24);
+      size_t pos = 0;
+      while ((pos = mj.find('"', pos)) != std::string::npos) {
+        const size_t end = mj.find('"', pos + 1U);
+        if (end == std::string::npos) break;
+        if (end > pos + 1U) {
+          m.mentioned_principal_ids.push_back(mj.substr(pos + 1U, end - pos - 1U));
+        }
+        pos = end + 1U;
+      }
+    }
+    m.mention_all = sqlite3_column_int(q.stmt, 25) != 0;
 
     if (!m.is_recalled) {
       m.ciphertext = col_blob(q.stmt, 8);

@@ -32,6 +32,14 @@ message MessageMention {
   string display_label = 2;  // Human-readable mention label
 }
 
+// Lightweight E2EE preview of a quoted/replied-to message so clients can
+// render quote snippets even when the original message is scrolled out of view.
+message ReplyQuotePreview {
+  string target_message_id = 1;  // m_<uuidv7> (matches reply_to_message_id)
+  string target_sender_id = 2;   // u_<uuidv7> or g_<uuidv7>
+  string snippet = 3;            // Truncated UTF-8 quote preview (<= 256 bytes)
+}
+
 // Versioned canonical plaintext payload encrypted inside Track A and Track B
 // message ciphertexts. Provides a unified content I/O standard across all
 // frontends (TUI, GUI, bots, and future clients).
@@ -42,6 +50,8 @@ message MessageContentPayload {
   string reply_to_message_id = 4;              // Optional m_<uuidv7>
   string client_msg_id = 5;                    // Optional client-generated idempotency ID
   repeated MediaAttachmentRef attachments = 6; // Up to 16 E2EE attachments
-  repeated MessageMention mentions = 7;        // Up to 64 principal mentions
+  repeated MessageMention mentions = 7;        // Up to 64 principal mentions (group chats only)
   int64 client_sent_at_ms = 8;                 // Client-observed UTC epoch milliseconds
+  bool mention_all = 9;                        // True for @all / @全体成员 (group chats only; daily quota)
+  ReplyQuotePreview reply_quote = 10;          // Optional quoted message preview
 }

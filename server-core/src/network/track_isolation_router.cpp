@@ -238,11 +238,19 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       for (const auto& sha : req.media_sha256_refs()) {
         rec.media_sha256_refs.push_back(sha);
       }
+      if (!req.reply_to_message_id().empty()) {
+        rec.reply_to_message_id = req.reply_to_message_id();
+      }
+      for (const auto& pid : req.mentioned_principal_ids()) {
+        rec.mentioned_principal_ids.push_back(pid);
+      }
+      rec.mention_all = req.mention_all();
 
       const auto seq_res = track_a_.send_message(rec, now_ms, &rec.merkle_leaf_hash);
       if (!seq_res.ok()) {
         return make_error(seq_res.status.code, seq_res.status.message,
-                          seq_res.status.code == ProtocolErrorCode::TrackViolation);
+                          seq_res.status.code == ProtocolErrorCode::TrackViolation,
+                          header.request_id);
       }
 
       // Live Track A online push fan-out to other active members/devices in the chat.
@@ -268,6 +276,13 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         }
         push_item.set_sig_sender(rec.sig_sender.data(), rec.sig_sender.size());
         push_item.set_merkle_leaf_hash(rec.merkle_leaf_hash.data(), rec.merkle_leaf_hash.size());
+        if (rec.reply_to_message_id.has_value()) {
+          push_item.set_reply_to_message_id(*rec.reply_to_message_id);
+        }
+        for (const auto& pid : rec.mentioned_principal_ids) {
+          push_item.add_mentioned_principal_ids(pid);
+        }
+        push_item.set_mention_all(rec.mention_all);
         std::string push_wire;
         if (push_item.SerializeToString(&push_wire)) {
           track_a_push_fanout_(rec.chat_id, principal.principal_id, principal.device_id,
@@ -321,6 +336,13 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         out->set_sig_sender(item.message.sig_sender.data(), item.message.sig_sender.size());
         out->set_merkle_leaf_hash(item.message.merkle_leaf_hash.data(),
                                   item.message.merkle_leaf_hash.size());
+        if (item.message.reply_to_message_id.has_value()) {
+          out->set_reply_to_message_id(*item.message.reply_to_message_id);
+        }
+        for (const auto& pid : item.message.mentioned_principal_ids) {
+          out->add_mentioned_principal_ids(pid);
+        }
+        out->set_mention_all(item.message.mention_all);
         if (!item.message.is_recalled) {
           auto* env = out->mutable_envelope();
           env->set_ciphertext(item.message.ciphertext.data(), item.message.ciphertext.size());

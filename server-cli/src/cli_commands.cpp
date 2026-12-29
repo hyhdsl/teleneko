@@ -515,6 +515,10 @@ int run_cli_argv(int argc,
   auto* opt_pol_ttl = cmd_policy_set->add_option("--guest-ttl", pol_guest_ttl, "Guest lease TTL in seconds");
   auto* opt_pol_def = cmd_policy_set->add_option("--default-retention-days", pol_def_ret, "Default retention days");
   auto* opt_pol_max = cmd_policy_set->add_option("--max-retention-days", pol_max_ret, "Max retention days");
+  uint32_t pol_mention_all_limit = 3;
+  auto* opt_pol_mention_all = cmd_policy_set->add_option(
+      "--mention-all-daily-limit", pol_mention_all_limit,
+      "Max @all mentions per user per group per UTC day (0 disables)");
 
   // --- audit command tree ---
   auto* grp_audit = app.add_subcommand("audit", "Inspect tamper-evident audit logs and run offline audit decryption");
@@ -689,6 +693,9 @@ int run_cli_argv(int argc,
     if (opt_pol_ttl->count() > 0) policy_set_opts.guest_ttl_sec = pol_guest_ttl;
     if (opt_pol_def->count() > 0) policy_set_opts.default_retention_days = pol_def_ret;
     if (opt_pol_max->count() > 0) policy_set_opts.max_retention_days = pol_max_ret;
+    if (opt_pol_mention_all->count() > 0) {
+      policy_set_opts.mention_all_daily_limit = pol_mention_all_limit;
+    }
     return static_cast<int>(run_cmd_policy_set(policy_set_opts, style, out, err));
   }
   if (cmd_audit_list->parsed()) {

@@ -21,6 +21,9 @@ message SendMessageRequest {
   DualKeyEnvelopePayload envelope = 5;
   repeated string media_sha256_refs = 6;
   bytes sig_sender = 7;          // Ed25519 over Canonical("teleneko.v1.track_a.msg", ...)
+  string reply_to_message_id = 8;// Optional quoted/replied-to m_<uuidv7> in the same chat
+  repeated string mentioned_principal_ids = 9; // Optional @mentions (group chats only, max 64)
+  bool mention_all = 10;         // Optional @all / @全体成员 (group chats only; daily quota)
 }
 
 message SendMessageAck {
@@ -56,6 +59,9 @@ message SyncMessageItem {
   repeated string media_sha256_refs = 11;
   bytes sig_sender = 12;
   bytes merkle_leaf_hash = 13;
+  string reply_to_message_id = 14;
+  repeated string mentioned_principal_ids = 15;
+  bool mention_all = 16;
 }
 
 message SyncPageRequest {

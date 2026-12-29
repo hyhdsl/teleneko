@@ -732,4 +732,165 @@ TEST(InviteTokenRegistrationE2E, RegistersViaInvitePreventsReuseAndEnforcesRevoc
   }
 }
 
+TEST(MentionsAllQuotaAndRepliesE2E, EnforcesGroupOnlyMentionsDailyAllQuotaAndReplyIntegrity) {
+  TempDirGuard tmp("teleneko_mentions_test");
+  SqliteTrackAStore store((tmp.dir / "track_a.sqlite").string());
+  const std::filesystem::path mig =
+      std::filesystem::path(TELENEKO_SOURCE_DIR) / "migrations/sqlite/0001_initial_track_a_schema.sql";
+  ASSERT_TRUE(store.apply_migrations(load_text_file(mig)).ok());
+
+  const int64_t day1_ms = 1760000000000LL;
+  const int64_t day2_ms = day1_ms + 86400000LL;
+  const auto tak = X25519KeyPair::generate();
+  ServerPolicyRecord pol;
+  pol.active_audit_key_version = 1;
+  pol.active_tak_pub = tak.public_key;
+  pol.updated_at_ms = day1_ms;
+  pol.mention_all_daily_limit = 2;
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+  const auto loaded_pol = store.get_policy();
+  ASSERT_TRUE(loaded_pol.ok());
+  EXPECT_EQ(loaded_pol.value->mention_all_daily_limit, 2U);
+
+  const auto alice_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const auto bob_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const auto alice_sign = Ed25519KeyPair::generate();
+  const auto bob_sign = Ed25519KeyPair::generate();
+
+  auto seed_user = [&](const std::string& uid, const std::string& uname,
+                       const std::array<uint8_t, 32>& pk) {
+    UserRecord u;
+    u.user_id = uid;
+    u.username = uname;
+    u.password_hash = *TotpAuthenticator::hash_secret_argon2id("secret-pass-1");
+    u.identity_ed25519_pub = pk;
+    u.status = "active";
+    u.created_at_ms = day1_ms;
+    ASSERT_TRUE(store.create_user(u).ok());
+  };
+  seed_user(alice_id, "alice", alice_sign.public_key);
+  seed_user(bob_id, "bob", bob_sign.public_key);
+
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+  const auto dm = track_a.create_chat_online(alice_id, "direct", "DM", {bob_id}, day1_ms);
+  ASSERT_TRUE(dm.ok());
+  const auto grp = track_a.create_chat_online(alice_id, "group", "Eng Group", {bob_id}, day1_ms);
+  ASSERT_TRUE(grp.ok());
+
+  auto make_signed_msg = [&](const std::string& chat_id, int64_t ts_ms,
+                             const StructuredMessageContent& content,
+                             std::optional<std::string> reply_to,
+                             std::vector<std::string> mentions,
+                             bool mention_all) {
+    const auto pt = MessageContentCodec::encode(content);
+    EXPECT_TRUE(pt.has_value());
+    TrackAMessageRecord rec;
+    rec.message_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+    rec.chat_id = chat_id;
+    rec.sender_id = alice_id;
+    rec.epoch = 1;
+    rec.created_at_ms = ts_ms;
+    rec.ciphertext = *pt;
+    rec.content_nonce.assign(24, 0x01);
+    rec.wrapped_dek_group.assign(48, 0x02);
+    rec.group_wrap_nonce.assign(24, 0x03);
+    rec.wrapped_dek_audit.assign(92, 0x04);
+    rec.audit_key_version = 1;
+    rec.reply_to_message_id = std::move(reply_to);
+    rec.mentioned_principal_ids = std::move(mentions);
+    rec.mention_all = mention_all;
+    const auto pre = canonical_track_a_message_payload(
+        rec.chat_id, rec.message_id, rec.sender_id, rec.sender_device_id, rec.epoch,
+        rec.created_at_ms, rec.ciphertext, rec.content_nonce, rec.wrapped_dek_group,
+        rec.group_wrap_nonce, rec.wrapped_dek_audit, rec.audit_key_version, {});
+    const auto sig = ed25519_sign(pre, alice_sign.secret_key);
+    EXPECT_TRUE(sig.has_value());
+    rec.sig_sender = *sig;
+    return rec;
+  };
+
+  // 1. Direct chat MUST reject both @user mentions and @all.
+  {
+    StructuredMessageContent c;
+    c.body = "Hey @bob";
+    const auto dm_mention = make_signed_msg(dm.value->chat.chat_id, day1_ms, c, std::nullopt, {bob_id}, false);
+    const auto res1 = track_a.send_message(dm_mention, day1_ms);
+    EXPECT_FALSE(res1.ok());
+    EXPECT_EQ(res1.status.code, ProtocolErrorCode::Forbidden);
+
+    const auto dm_all = make_signed_msg(dm.value->chat.chat_id, day1_ms, c, std::nullopt, {}, true);
+    const auto res2 = track_a.send_message(dm_all, day1_ms);
+    EXPECT_FALSE(res2.ok());
+    EXPECT_EQ(res2.status.code, ProtocolErrorCode::Forbidden);
+  }
+
+  // 2. Group chat: send base message, then reply with quote preview + @bob mention.
+  StructuredMessageContent base_c;
+  base_c.body = "Original group announcement";
+  const auto base_msg = make_signed_msg(grp.value->chat.chat_id, day1_ms, base_c, std::nullopt, {}, false);
+  ASSERT_TRUE(track_a.send_message(base_msg, day1_ms).ok());
+
+  // Replying to a non-existent message_id must fail with NotFound.
+  {
+    StructuredMessageContent bad_c;
+    bad_c.body = "Dangling reply";
+    const auto bad_reply = make_signed_msg(
+        grp.value->chat.chat_id, day1_ms + 1, bad_c,
+        PrefixedUuidV7::generate(EntityPrefix::Message).str(), {}, false);
+    const auto res = track_a.send_message(bad_reply, day1_ms + 1);
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status.code, ProtocolErrorCode::NotFound);
+  }
+
+  // Valid reply + @bob mention persists and round-trips through Sync & MessageContentCodec.
+  {
+    StructuredMessageContent rep_c;
+    rep_c.body = "@bob please review this";
+    rep_c.reply_to_message_id = base_msg.message_id;
+    rep_c.mentions.push_back(MessageMentionInfo{bob_id, "bob"});
+    rep_c.reply_quote = ReplyQuoteInfo{base_msg.message_id, alice_id, "Original group announcement"};
+    const auto rep_msg = make_signed_msg(
+        grp.value->chat.chat_id, day1_ms + 2, rep_c, base_msg.message_id, {bob_id}, false);
+    ASSERT_TRUE(track_a.send_message(rep_msg, day1_ms + 2).ok());
+
+    const auto synced = track_a.sync_messages(grp.value->chat.chat_id, bob_id, 0, 10, day1_ms + 3);
+    ASSERT_TRUE(synced.ok());
+    ASSERT_EQ(synced.value->items.size(), 2U);
+    const auto& item2 = synced.value->items[1].message;
+    ASSERT_TRUE(item2.reply_to_message_id.has_value());
+    EXPECT_EQ(*item2.reply_to_message_id, base_msg.message_id);
+    ASSERT_EQ(item2.mentioned_principal_ids.size(), 1U);
+    EXPECT_EQ(item2.mentioned_principal_ids[0], bob_id);
+    EXPECT_FALSE(item2.mention_all);
+
+    const auto decoded = MessageContentCodec::decode(item2.ciphertext);
+    ASSERT_TRUE(decoded.has_value());
+    ASSERT_TRUE(decoded->reply_quote.has_value());
+    EXPECT_EQ(decoded->reply_quote->snippet, "Original group announcement");
+  }
+
+  // 3. @all daily quota (= 2): 1st and 2nd succeed on day 1; 3rd fails with RateLimited (429);
+  //    next UTC day resets quota and succeeds!
+  {
+    StructuredMessageContent all_c;
+    all_c.body = "@all standup now";
+    all_c.mention_all = true;
+
+    const auto m1 = make_signed_msg(grp.value->chat.chat_id, day1_ms + 10, all_c, std::nullopt, {}, true);
+    ASSERT_TRUE(track_a.send_message(m1, day1_ms + 10).ok());
+
+    const auto m2 = make_signed_msg(grp.value->chat.chat_id, day1_ms + 20, all_c, std::nullopt, {}, true);
+    ASSERT_TRUE(track_a.send_message(m2, day1_ms + 20).ok());
+
+    const auto m3 = make_signed_msg(grp.value->chat.chat_id, day1_ms + 30, all_c, std::nullopt, {}, true);
+    const auto r3 = track_a.send_message(m3, day1_ms + 30);
+    EXPECT_FALSE(r3.ok());
+    EXPECT_EQ(r3.status.code, ProtocolErrorCode::RateLimited);
+
+    // Next UTC day: quota resets!
+    const auto m4 = make_signed_msg(grp.value->chat.chat_id, day2_ms + 10, all_c, std::nullopt, {}, true);
+    ASSERT_TRUE(track_a.send_message(m4, day2_ms + 10).ok());
+  }
+}
+
 }  // namespace

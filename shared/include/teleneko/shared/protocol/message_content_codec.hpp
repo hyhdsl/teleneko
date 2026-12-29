@@ -55,6 +55,15 @@ struct MessageMentionInfo {
 };
 
 /**
+ * @brief Lightweight E2EE preview of a quoted/replied-to message.
+ */
+struct ReplyQuoteInfo {
+  std::string target_message_id;  ///< Canonical `m_<uuidv7>` of the quoted message.
+  std::string target_sender_id;   ///< Canonical `u_<uuidv7>` or `g_<uuidv7>` author of the quoted message.
+  std::string snippet;            ///< Truncated UTF-8 preview snippet (<= 256 bytes).
+};
+
+/**
  * @brief Canonical structured plaintext payload encrypted inside Track A & Track B messages.
  */
 struct StructuredMessageContent {
@@ -64,8 +73,10 @@ struct StructuredMessageContent {
   std::string reply_to_message_id;           ///< Optional canonical `m_<uuidv7>` reply target.
   std::string client_msg_id;                 ///< Optional client idempotency identifier (<= 64 bytes).
   std::vector<MediaAttachment> attachments;  ///< Up to 16 E2EE media attachment descriptors.
-  std::vector<MessageMentionInfo> mentions;  ///< Up to 64 principal mentions.
+  std::vector<MessageMentionInfo> mentions;  ///< Up to 64 principal mentions (group chats only).
   int64_t client_sent_at_ms = 0;             ///< Optional client UTC timestamp in milliseconds.
+  bool mention_all = false;                  ///< True for `@all` / `@全体成员` (group chats only).
+  std::optional<ReplyQuoteInfo> reply_quote; ///< Optional E2EE quote preview matching `reply_to_message_id`.
 };
 
 /**
@@ -87,6 +98,8 @@ class MessageContentCodec {
   static constexpr size_t kMaxFilenameBytes = 255U;
   /// Maximum MIME type string length in bytes.
   static constexpr size_t kMaxMimeTypeBytes = 128U;
+  /// Maximum UTF-8 reply quote snippet length in bytes.
+  static constexpr size_t kMaxQuoteSnippetBytes = 256U;
 
   /**
    * @brief Validates all schema invariants on @p content.

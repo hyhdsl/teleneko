@@ -102,6 +102,11 @@ class SqliteTrackAStore final : public ITrackAStore {
                                       const std::vector<uint8_t>& sig) override;
 
   StorageResult<uint64_t> append_message(const TrackAMessageRecord& msg) override;
+  StorageStatus consume_mention_all_quota_atomic(std::string_view chat_id,
+                                                 std::string_view sender_id,
+                                                 int64_t utc_day_index,
+                                                 uint32_t daily_limit,
+                                                 int64_t now_ms) override;
   StorageResult<SyncPageResult> fetch_sync_page(std::string_view chat_id,
                                                 uint64_t after_chat_seq,
                                                 int64_t effective_cutoff_ms,

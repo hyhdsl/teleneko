@@ -113,6 +113,71 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
         ProtocolErrorCode::InvalidSignature, "Track A message Ed25519 sig_sender verification failed");
   }
 
+  // Validate optional quoted/replied-to message exists in the exact same Track A chat.
+  if (msg.reply_to_message_id.has_value() && !msg.reply_to_message_id->empty()) {
+    const auto parsed_reply = PrefixedUuidV7::parse(*msg.reply_to_message_id);
+    if (!parsed_reply.has_value() || parsed_reply->prefix() != EntityPrefix::Message) {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::InvalidIdentifier, "reply_to_message_id must be a valid m_<uuidv7>");
+    }
+    const auto target_msg = store_.find_message_sender(msg.chat_id, *msg.reply_to_message_id);
+    if (!target_msg.ok()) {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::NotFound, "quoted reply_to_message_id not found in this chat");
+    }
+  }
+
+  // Validate @mentions and @all: strictly group/channel/room only (forbidden in direct chats),
+  // plus atomic per-user per-group daily quota enforcement for @all.
+  if (!msg.mentioned_principal_ids.empty() || msg.mention_all) {
+    const auto chat_res = store_.find_chat(msg.chat_id);
+    if (!chat_res.ok()) {
+      return storage::StorageResult<uint64_t>::failure(chat_res.status.code, chat_res.status.message);
+    }
+    if (chat_res.value->chat_type == "direct") {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::Forbidden, "mentions and @all are only allowed in group chats");
+    }
+    if (msg.mentioned_principal_ids.size() > 64U) {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::InvalidIdentifier, "mentioned_principal_ids exceeds maximum of 64");
+    }
+    for (const auto& pid : msg.mentioned_principal_ids) {
+      const auto parsed_pid = PrefixedUuidV7::parse(pid);
+      if (!parsed_pid.has_value()) {
+        return storage::StorageResult<uint64_t>::failure(
+            ProtocolErrorCode::InvalidIdentifier, "invalid mentioned principal_id");
+      }
+      if (parsed_pid->is_track_b_session()) {
+        return storage::StorageResult<uint64_t>::failure(
+            ProtocolErrorCode::TrackViolation, "Track B session IDs cannot be mentioned in Track A");
+      }
+      if (!parsed_pid->is_registered_user() && !parsed_pid->is_guest()) {
+        return storage::StorageResult<uint64_t>::failure(
+            ProtocolErrorCode::InvalidIdentifier, "mentioned principal_id must be u_* or g_*");
+      }
+    }
+    if (msg.mention_all) {
+      if (!parsed_sender->is_registered_user()) {
+        return storage::StorageResult<uint64_t>::failure(
+            ProtocolErrorCode::Forbidden, "guests cannot use @all mentions");
+      }
+      const auto pol = store_.get_policy();
+      const uint32_t daily_limit = pol.ok() ? pol.value->mention_all_daily_limit : 0U;
+      if (daily_limit == 0U) {
+        return storage::StorageResult<uint64_t>::failure(
+            ProtocolErrorCode::Forbidden, "@all mentions are disabled by server policy");
+      }
+      constexpr int64_t kMsPerDay = 86400000LL;
+      const int64_t utc_day_index = now_ms / kMsPerDay;
+      const auto q_st = store_.consume_mention_all_quota_atomic(
+          msg.chat_id, msg.sender_id, utc_day_index, daily_limit, now_ms);
+      if (!q_st.ok()) {
+        return storage::StorageResult<uint64_t>::failure(q_st.code, q_st.message);
+      }
+    }
+  }
+
   // Auto-populate Merkle leaf hash deterministically when caller leaves it all-zero.
   storage::TrackAMessageRecord persisted_msg = msg;
   const bool leaf_is_zero = std::all_of(
