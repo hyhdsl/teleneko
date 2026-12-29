@@ -569,4 +569,132 @@ TEST(ClientCoreComprehensiveE2E, ConcurrentMultiThreadedEngineStressAndDisconnec
   EXPECT_EQ(alice.search_local_messages("worker-", chat_id, 50).size(), 12U);
 }
 
+TEST(ClientCoreComprehensiveE2E, RealTimeGovernancePushesAndTrackBEphemeralMedia) {
+  LiveTestServer srv("teleneko_client_push_tbmedia_e2e");
+  const std::string alice_id = srv.seed_user("push_alice", "alice-pw-99");
+  const std::string bob_id = srv.seed_user("push_bob", "bob-pw-99");
+
+  const auto cfg = srv.make_client_cfg();
+  ClientAppEngine alice(cfg);
+  ClientAppEngine bob(cfg);
+  ASSERT_TRUE(alice.connect().ok);
+  ASSERT_TRUE(bob.connect().ok);
+  const auto a_auth = alice.login("push_alice", "alice-pw-99", "", "alice-1");
+  const auto b_auth = bob.login("push_bob", "bob-pw-99", "", "bob-1");
+  ASSERT_TRUE(a_auth.ok) << a_auth.error;
+  ASSERT_TRUE(b_auth.ok) << b_auth.error;
+
+  const auto grp = alice.create_chat("group", "Initial Title", {bob_id});
+  ASSERT_TRUE(grp.ok) << grp.error;
+  const std::string cid = *grp.value;
+  ASSERT_TRUE(bob.refresh_chats().ok);
+
+  // 1. Live TrackARenameChat push (WITHOUT Bob calling refresh_chats!).
+  ASSERT_TRUE(alice.rename_chat(cid, "Live Renamed Group").ok);
+  ASSERT_TRUE(wait_until([&]() {
+    for (const auto& c : bob.snapshot().chats) {
+      if (c.chat_id == cid && c.title == "Live Renamed Group") return true;
+    }
+    return false;
+  }));
+
+  // 2. Live TrackAAnnouncementSet push (WITHOUT Bob calling refresh_chats!).
+  const std::vector<uint8_t> ann_blob = {'W', 'e', 'l', 'c', 'o', 'm', 'e', '!'};
+  ASSERT_TRUE(alice.set_announcement(cid, ann_blob).ok);
+  ASSERT_TRUE(wait_until([&]() {
+    for (const auto& c : bob.snapshot().chats) {
+      if (c.chat_id == cid && c.latest_announcement_blob == ann_blob &&
+          !c.latest_announcement_id.empty()) {
+        return true;
+      }
+    }
+    return false;
+  }));
+
+  // 3. Live TrackAPinToggle push (pin + unpin WITHOUT Bob calling refresh_chats!).
+  StructuredMessageContent msg;
+  msg.body = "Pin me live";
+  const auto sent = alice.send_track_a_message(cid, msg);
+  ASSERT_TRUE(sent.ok) << sent.error;
+  ASSERT_TRUE(alice.toggle_pin(cid, sent.value->message_id, true).ok);
+  ASSERT_TRUE(wait_until([&]() {
+    for (const auto& c : bob.snapshot().chats) {
+      if (c.chat_id == cid && !c.pinned_message_ids.empty() &&
+          c.pinned_message_ids[0] == sent.value->message_id) {
+        return true;
+      }
+    }
+    return false;
+  }));
+  ASSERT_TRUE(alice.toggle_pin(cid, sent.value->message_id, false).ok);
+  ASSERT_TRUE(wait_until([&]() {
+    for (const auto& c : bob.snapshot().chats) {
+      if (c.chat_id == cid && c.pinned_message_ids.empty()) return true;
+    }
+    return false;
+  }));
+
+  // 4. Live TrackATransferOwnership push (Bob's my_role becomes "owner" live!).
+  ASSERT_TRUE(alice.transfer_ownership(cid, bob_id).ok);
+  ASSERT_TRUE(wait_until([&]() {
+    for (const auto& c : bob.snapshot().chats) {
+      if (c.chat_id == cid && c.my_role == "owner") return true;
+    }
+    return false;
+  }));
+
+  // 5. Track B handshake + TrackBEphemeralMediaChunk (multi-chunk 600 KiB RAM-only) + TrackBBurnAck push!
+  const auto tb_sid = alice.initiate_track_b_session(bob_id, b_auth.value->device_id);
+  ASSERT_TRUE(tb_sid.ok) << tb_sid.error;
+  ASSERT_TRUE(wait_until([&]() {
+    for (const auto& s : bob.snapshot().track_b_sessions) {
+      if (s.session_id == *tb_sid.value && s.pending_accept) return true;
+    }
+    return false;
+  }));
+  ASSERT_TRUE(bob.accept_track_b_session(*tb_sid.value).ok);
+  ASSERT_TRUE(wait_until([&]() {
+    for (const auto& s : alice.snapshot().track_b_sessions) {
+      if (s.session_id == *tb_sid.value && s.active) return true;
+    }
+    return false;
+  }));
+
+  // Reject empty or >8 MiB ephemeral media upfront.
+  EXPECT_FALSE(alice.send_track_b_ephemeral_media(*tb_sid.value, {}).ok);
+
+  // Stream 600 KiB (3 chunks of 256 KiB + 256 KiB + 88 KiB) purely in RAM.
+  std::vector<uint8_t> secret_media(600U * 1024U);
+  for (size_t i = 0; i < secret_media.size(); ++i) {
+    secret_media[i] = static_cast<uint8_t>((i * 73U + 19U) & 0xFFU);
+  }
+  const auto stream_res = alice.send_track_b_ephemeral_media(*tb_sid.value, secret_media, 30);
+  ASSERT_TRUE(stream_res.ok) << stream_res.error;
+
+  ASSERT_TRUE(wait_until([&]() {
+    for (const auto& m : bob.snapshot().track_b_unread_media) {
+      if (m.session_id == *tb_sid.value && m.stream_id == *stream_res.value &&
+          m.total_bytes == secret_media.size()) {
+        return true;
+      }
+    }
+    return false;
+  }));
+
+  // Bob reads and burns the ephemeral media once; second read MUST fail.
+  const auto burned = bob.read_and_burn_track_b_media(*tb_sid.value, *stream_res.value);
+  ASSERT_TRUE(burned.ok) << burned.error;
+  ASSERT_EQ(burned.value->size(), secret_media.size());
+  EXPECT_EQ(std::memcmp(burned.value->data(), secret_media.data(), secret_media.size()), 0);
+  EXPECT_FALSE(bob.read_and_burn_track_b_media(*tb_sid.value, *stream_res.value).ok);
+
+  // Alice MUST receive live TrackBBurnAck push in snapshot().track_b_burn_acks!
+  ASSERT_TRUE(wait_until([&]() {
+    for (const auto& ack : alice.snapshot().track_b_burn_acks) {
+      if (ack.session_id == *tb_sid.value && ack.burned_at_ms > 0) return true;
+    }
+    return false;
+  }));
+}
+
 }  // namespace
