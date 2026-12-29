@@ -6,7 +6,10 @@ find_package(CLI11 REQUIRED)
 
 add_library(teleneko_server_cli_lib STATIC
   src/cli_context.cpp
-  src/cli_admin_commands.cpp
+  src/cli_user_device_commands.cpp
+  src/cli_chat_commands.cpp
+  src/cli_policy_audit_commands.cpp
+  src/cli_invite_commands.cpp
   src/cli_commands.cpp
   src/interactive_shell_repl.cpp
 )

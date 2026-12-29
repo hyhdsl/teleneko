@@ -78,7 +78,9 @@ target_link_libraries(teleneko_server_storage
 
 # 4. Track A domain services, authentication, and offline audit decryption
 add_library(teleneko_server_track_a STATIC
-  src/track_a/track_a_chat_service.cpp
+  src/track_a/track_a_messaging_service.cpp
+  src/track_a/track_a_membership_policy_service.cpp
+  src/track_a/track_a_audit_checkpoint_service.cpp
   src/track_a/maintenance_runner.cpp
   src/auth/authentication_service.cpp
   src/audit/offline_audit_decryptor.cpp
@@ -119,6 +121,7 @@ target_link_libraries(teleneko_server_api
 add_library(teleneko_server_network STATIC
   src/network/auth_rate_limiter.cpp
   src/network/track_isolation_router.cpp
+  src/network/track_a_frame_dispatch.cpp
   src/network/tls_frame_gateway.cpp
 )
 target_include_directories(teleneko_server_network PUBLIC

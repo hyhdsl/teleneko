@@ -155,6 +155,17 @@ class TrackIsolationRouter {
   void set_presence_callbacks(PresenceUpdateFn update_fn, PresenceQueryFn query_fn);
 
  private:
+  /**
+   * @brief Dispatches validated Track A (`FrameTrack::TrackA`) chat and CAS media frames.
+   *
+   * Implemented in `track_a_frame_dispatch.cpp` to keep Track A message/membership/policy
+   * protobuf routing cleanly separated from Control and Track B RAM-only isolation logic.
+   */
+  RoutedFrameResponse dispatch_track_a(const auth::AuthenticatedPrincipal& principal,
+                                       const shared::protocol::BinaryFrameHeader& header,
+                                       std::span<const uint8_t> payload,
+                                       int64_t now_ms);
+
   track_a::TrackAChatService& track_a_;             ///< Track A chat service.
   track_b::RamOnlyFrameForwarder& track_b_;         ///< Track B RAM-only forwarder.
   track_a::CasMediaStorage* cas_media_ = nullptr;   ///< Optional Track A CAS media backend.
