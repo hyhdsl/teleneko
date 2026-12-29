@@ -40,30 +40,35 @@ ReviewHttpApi::ReviewHttpApi(storage::ITrackAStore& store, track_a::TrackAChatSe
 HttpApiResponse ReviewHttpApi::handle_get_retained_message(std::string_view reviewer_user_id,
                                                            std::string_view chat_id,
                                                            std::string_view message_id,
-                                                           int64_t now_ms) {
+                                                           int64_t now_ms,
+                                                           std::string_view request_id) {
   // Router-level hard isolation: any s_<uuidv7> query returns 403 Forbidden immediately.
   if (chat_id.rfind("s_", 0) == 0 ||
       PrefixedUuidV7::parse_expecting(chat_id, EntityPrefix::SecretB).has_value()) {
-    return HttpApiResponse{403, {{"error", "Track B sessions (s_*) are strictly excluded from review API"}}};
+    return make_http_error(403, "TRACK_B_FORBIDDEN",
+                           "Track B sessions (s_*) are strictly excluded from review API",
+                           request_id);
   }
 
   // Validate Track A prefixed UUIDv7 identifiers before hitting storage.
   if (!PrefixedUuidV7::parse_expecting(chat_id, EntityPrefix::ChatA).has_value() ||
       !PrefixedUuidV7::parse_expecting(message_id, EntityPrefix::Message).has_value()) {
-    return HttpApiResponse{400, {{"error", "invalid Track A chat_id or message_id"}}};
+    return make_http_error(400, "INVALID_ARGUMENT", "invalid Track A chat_id or message_id",
+                           request_id);
   }
 
   // Require active chat membership with explicit TriggerAuditReview RBAC permission.
   const auto member = store_.find_chat_member(chat_id, reviewer_user_id);
   if (!member.ok() || member.value->join_state != "active" ||
       !has_permission(member.value->permission_mask, PermissionBit::TriggerAuditReview)) {
-    return HttpApiResponse{403, {{"error", "reviewer lacks TriggerAuditReview permission"}}};
+    return make_http_error(403, "FORBIDDEN", "reviewer lacks TriggerAuditReview permission",
+                           request_id);
   }
 
   // Fetch the sealed retained copy from messages_retained (never exposed to normal sync).
   const auto retained = store_.fetch_retained_message(chat_id, message_id);
   if (!retained.ok()) {
-    return HttpApiResponse{404, {{"error", "retained message not found"}}};
+    return make_http_error(404, "NOT_FOUND", "retained message not found", request_id);
   }
 
   // Mandatory immutable audit_logs record on every controlled review retrieval.
@@ -91,19 +96,30 @@ HttpApiResponse ReviewHttpApi::handle_get_retained_message(std::string_view revi
 
 HttpApiResponse ReviewHttpApi::handle_get_latest_checkpoint(std::string_view reviewer_user_id,
                                                             std::string_view chat_id,
-                                                            int64_t now_ms) {
+                                                            int64_t now_ms,
+                                                            std::string_view request_id) {
   // Router-level hard isolation: reject Track B session IDs immediately without storage access.
   if (chat_id.rfind("s_", 0) == 0 ||
       PrefixedUuidV7::parse_expecting(chat_id, EntityPrefix::SecretB).has_value()) {
-    return HttpApiResponse{403, {{"error", "Track B sessions (s_*) are strictly excluded from review API"}}};
+    return make_http_error(403, "TRACK_B_FORBIDDEN",
+                           "Track B sessions (s_*) are strictly excluded from review API",
+                           request_id);
   }
   if (!PrefixedUuidV7::parse_expecting(chat_id, EntityPrefix::ChatA).has_value()) {
-    return HttpApiResponse{400, {{"error", "invalid Track A chat_id"}}};
+    return make_http_error(400, "INVALID_ARGUMENT", "invalid Track A chat_id", request_id);
+  }
+
+  // Require active chat membership with explicit TriggerAuditReview RBAC permission.
+  const auto member = store_.find_chat_member(chat_id, reviewer_user_id);
+  if (!member.ok() || member.value->join_state != "active" ||
+      !has_permission(member.value->permission_mask, PermissionBit::TriggerAuditReview)) {
+    return make_http_error(403, "FORBIDDEN", "reviewer lacks TriggerAuditReview permission",
+                           request_id);
   }
 
   const auto ckpt = store_.latest_checkpoint(chat_id);
   if (!ckpt.ok() || !ckpt.value->has_value()) {
-    return HttpApiResponse{404, {{"error", "no checkpoint found"}}};
+    return make_http_error(404, "NOT_FOUND", "no checkpoint found", request_id);
   }
 
   // Record checkpoint inspection in the tamper-evident audit chain.

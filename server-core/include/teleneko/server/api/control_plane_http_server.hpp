@@ -124,6 +124,7 @@ class ControlPlaneHttpServer {
                                 std::string_view auth_header,
                                 std::string_view reviewer_header,
                                 std::string_view actor_header,
+                                std::string_view request_id,
                                 std::string_view body);
 
   asio::io_context& io_ctx_;                    ///< Execution context for async accept and socket I/O.

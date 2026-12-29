@@ -45,6 +45,10 @@ bool load_server_config_toml(const std::filesystem::path& path,
   if (auto v = parsed.get_string("tls.key_pem")) out_cfg.tls_key_pem = *v;
   if (auto v = parsed.get_u32("tls.auth_timeout_sec")) out_cfg.tls_auth_timeout_sec = *v;
   if (auto v = parsed.get_u32("tls.idle_timeout_sec")) out_cfg.tls_idle_timeout_sec = *v;
+  if (auto v = parsed.get_u32("tls.max_connections")) out_cfg.tls_max_connections = *v;
+  if (auto v = parsed.get_u32("tls.max_messages_per_minute")) {
+    out_cfg.tls_max_messages_per_minute = *v;
+  }
 
   // [maintenance] section for automated Track A retention pruning & Merkle checkpoints.
   if (auto v = parsed.get_bool("maintenance.enabled")) out_cfg.maintenance_enabled = *v;
@@ -93,6 +97,12 @@ void apply_server_config_env(ServerRuntimeConfig& cfg) {
   if (auto v = env_str("TELENEKO_MYSQL_DB"); !v.empty()) cfg.mysql_db = v;
   if (auto v = env_str("TELENEKO_TLS_CERT"); !v.empty()) cfg.tls_cert_pem = v;
   if (auto v = env_str("TELENEKO_TLS_KEY"); !v.empty()) cfg.tls_key_pem = v;
+  if (auto v = env_str("TELENEKO_MAX_CONNECTIONS"); !v.empty()) {
+    try { cfg.tls_max_connections = static_cast<uint32_t>(std::stoul(v)); } catch (...) {}
+  }
+  if (auto v = env_str("TELENEKO_MAX_MESSAGES_PER_MINUTE"); !v.empty()) {
+    try { cfg.tls_max_messages_per_minute = static_cast<uint32_t>(std::stoul(v)); } catch (...) {}
+  }
   if (auto v = env_str("TELENEKO_CONTROL_TOKEN"); !v.empty()) cfg.control_bearer_token = v;
   if (auto v = env_str("TELENEKO_CONTROL_TLS_CERT"); !v.empty()) cfg.control_tls_cert_pem = v;
   if (auto v = env_str("TELENEKO_CONTROL_TLS_KEY"); !v.empty()) cfg.control_tls_key_pem = v;

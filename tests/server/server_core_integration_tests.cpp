@@ -352,8 +352,17 @@ TEST(ReviewApiAndMcpIsolationTest, HardBlocksAndFiltersTrackBSessions) {
   EXPECT_EQ(review.handle_get_retained_message(admin_id, secret_id, msg_id, now).status_code, 403);
   EXPECT_EQ(review.handle_get_latest_checkpoint(admin_id, secret_id, now).status_code, 403);
 
-  // MCP Adapter: s_<uuidv7> has ZERO metadata visibility; Track A succeeds & records audit_logs.
+  // MCP Adapter: s_<uuidv7> has ZERO metadata visibility (identical error code -32004
+  // to a non-existent Track A chat); Track A succeeds with MCP 2025-03-26 content[] & records audit_logs.
   McpServerAdapter mcp(env.store, env.track_a);
+  const auto mcp_list = mcp.handle_jsonrpc_request(
+      "bot_1", {{"jsonrpc", "2.0"}, {"id", 0}, {"method", "tools/list"}}, now);
+  ASSERT_TRUE(mcp_list["result"]["tools"].is_array());
+  ASSERT_EQ(mcp_list["result"]["tools"].size(), 2U);
+  EXPECT_TRUE(mcp_list["result"]["tools"][0].contains("inputSchema"));
+  EXPECT_EQ(mcp_list["result"]["tools"][0]["inputSchema"]["required"][0], "chat_id");
+
+  const std::string missing_chat_a = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
   const auto mcp_secret = mcp.handle_jsonrpc_request(
       "bot_1",
       {{"jsonrpc", "2.0"},
@@ -361,7 +370,17 @@ TEST(ReviewApiAndMcpIsolationTest, HardBlocksAndFiltersTrackBSessions) {
        {"method", "tools/call"},
        {"params", {{"name", "track_a_get_chat_info"}, {"arguments", {{"chat_id", secret_id}}}}}},
       now);
-  EXPECT_TRUE(mcp_secret.contains("error"));
+  const auto mcp_missing = mcp.handle_jsonrpc_request(
+      "bot_1",
+      {{"jsonrpc", "2.0"},
+       {"id", 1},
+       {"method", "tools/call"},
+       {"params", {{"name", "track_a_get_chat_info"}, {"arguments", {{"chat_id", missing_chat_a}}}}}},
+      now);
+  ASSERT_TRUE(mcp_secret.contains("error"));
+  ASSERT_TRUE(mcp_missing.contains("error"));
+  // Side-channel immunity: s_* and non-existent c_* produce identical error code & message.
+  EXPECT_EQ(mcp_secret["error"], mcp_missing["error"]);
 
   const auto mcp_ok = mcp.handle_jsonrpc_request(
       "bot_1",
@@ -371,7 +390,17 @@ TEST(ReviewApiAndMcpIsolationTest, HardBlocksAndFiltersTrackBSessions) {
        {"params", {{"name", "track_a_get_chat_info"}, {"arguments", {{"chat_id", chat_a_id}}}}}},
       now);
   ASSERT_TRUE(mcp_ok.contains("result"));
-  EXPECT_EQ(mcp_ok["result"]["title"], "News");
+  EXPECT_FALSE(mcp_ok["result"]["isError"].get<bool>());
+  ASSERT_TRUE(mcp_ok["result"]["content"].is_array());
+  EXPECT_EQ(mcp_ok["result"]["structuredContent"]["title"], "News");
+
+  // MCP notifications/initialized returns null (no response), ping returns empty result.
+  EXPECT_TRUE(mcp.handle_jsonrpc_request(
+                     "bot_1", {{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}}, now)
+                  .is_null());
+  const auto mcp_ping =
+      mcp.handle_jsonrpc_request("bot_1", {{"jsonrpc", "2.0"}, {"id", 3}, {"method", "ping"}}, now);
+  EXPECT_TRUE(mcp_ping["result"].is_object());
 
   const auto logs = env.store.list_audit_logs(5);
   ASSERT_TRUE(logs.ok());
