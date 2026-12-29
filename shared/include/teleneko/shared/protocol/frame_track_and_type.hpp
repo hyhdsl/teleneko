@@ -47,6 +47,7 @@ enum class FrameMsgType : uint16_t {
   ControlPresenceUpdate = 0x000E,      ///< Update caller's RAM-only presence status (online/busy/away/invisible).
   ControlPresenceQuery = 0x000F,       ///< Query RAM-only presence status for a batch of registered users.
   ControlBlockUser = 0x0010,           ///< Block/unblock a registered user or list caller's blocked user IDs.
+  ControlAck = 0x0011,                 ///< Generic empty success acknowledgement for operations without a typed response payload.
 
   // Track A (0x0100..0x01FF)
   TrackASendMessage = 0x0100,          ///< Submit an encrypted Track A message.

@@ -603,7 +603,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
         return make_error(st.code, st.message, st.code == ProtocolErrorCode::TrackViolation,
                           header.request_id);
       }
-      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
+      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
     }
 
     if (header.msg_type == FrameMsgType::TrackALeaveChat) {

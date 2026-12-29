@@ -533,7 +533,7 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rev_wire.data()), rev_wire.size())));
     const auto rev_ack = alice_cli.read_frame();
     ASSERT_TRUE(rev_ack.has_value());
-    EXPECT_EQ(rev_ack->header.msg_type, FrameMsgType::ControlHeartbeat);
+    EXPECT_EQ(rev_ack->header.msg_type, FrameMsgType::ControlAck);
 
     // Secondary device's live TLS stream is immediately closed by the gateway.
     EXPECT_FALSE(alice_dev2.read_frame().has_value());
@@ -762,7 +762,7 @@ TEST(ChatLoopAndHardeningTest, OnlineChatLifecycleSelfRecallMaintenanceAndRateLi
     ASSERT_TRUE(alice_cli.send_frame(
         FrameTrack::TrackA, FrameMsgType::TrackAReadCursorUpdate,
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rc_wire.data()), rc_wire.size())));
-    ASSERT_EQ(alice_cli.read_frame()->header.msg_type, FrameMsgType::ControlHeartbeat);
+    ASSERT_EQ(alice_cli.read_frame()->header.msg_type, FrameMsgType::ControlAck);
 
     // Alice sets announcement and pins message; Bob receives live push for both
     teleneko::proto::track_a::AnnouncementSetRequest ann_req;
@@ -867,6 +867,35 @@ TEST(ChatLoopAndHardeningTest, OnlineChatLifecycleSelfRecallMaintenanceAndRateLi
       }
       bad_cli.close();
     }
+  }
+
+  // 8. GuestLease error branch propagates hdr.request_id in both frame header and ErrorResponse.
+  {
+    const auto pol_res = store.get_policy();
+    ASSERT_TRUE(pol_res.ok());
+    auto pol_disabled = *pol_res.value;
+    pol_disabled.guest_enabled = false;
+    ASSERT_TRUE(store.upsert_policy(pol_disabled).ok());
+    TlsBinaryClient guest_cli(ccfg);
+    ASSERT_TRUE(guest_cli.connect("127.0.0.1", port, &err)) << err;
+    teleneko::proto::control::GuestLeaseRequest greq;
+    greq.set_display_name("visitor");
+    std::string gwire;
+    ASSERT_TRUE(greq.SerializeToString(&gwire));
+    constexpr uint32_t kGuestReqId = 4242U;
+    ASSERT_TRUE(guest_cli.send_frame(
+        FrameTrack::Control, FrameMsgType::ControlGuestLeaseRequest,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(gwire.data()), gwire.size()),
+        0, kGuestReqId));
+    const auto gresp = guest_cli.read_frame();
+    ASSERT_TRUE(gresp.has_value());
+    EXPECT_EQ(gresp->header.msg_type, FrameMsgType::ControlError);
+    EXPECT_EQ(gresp->header.request_id, kGuestReqId);
+    teleneko::proto::control::ErrorResponse ger;
+    ASSERT_TRUE(ger.ParseFromArray(gresp->payload.data(), static_cast<int>(gresp->payload.size())));
+    EXPECT_EQ(ger.error_code(), static_cast<uint32_t>(ProtocolErrorCode::GuestDisabled));
+    EXPECT_EQ(ger.correlation_id(), std::to_string(kGuestReqId));
+    guest_cli.close();
   }
 
   alice_cli.close();

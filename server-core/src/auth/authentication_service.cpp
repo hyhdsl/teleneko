@@ -67,7 +67,9 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authentica
     }
     if (accepted_step.has_value()) {
       // Advance last_step monotonically so the same 30s TOTP code cannot be replayed.
-      (void)store_.update_user_totp_step(user.user_id, *accepted_step);
+      if (auto st = store_.update_user_totp_step(user.user_id, *accepted_step); !st.ok()) {
+        return storage::StorageResult<AuthenticatedPrincipal>::failure(st.code, st.message);
+      }
     } else {
       // Fallback: check single-use Argon2id-hashed TOTP recovery codes and atomically consume on hit.
       bool consumed_recovery = false;
@@ -252,7 +254,9 @@ storage::StorageStatus AuthenticationService::change_user_password(
       return storage::StorageStatus::error(
           ProtocolErrorCode::TotpInvalid, "invalid or replayed TOTP code");
     }
-    (void)store_.update_user_totp_step(user.user_id, *accepted_step);
+    if (auto st = store_.update_user_totp_step(user.user_id, *accepted_step); !st.ok()) {
+      return st;
+    }
   }
 
   const auto new_hash = TotpAuthenticator::hash_secret_argon2id(new_password);

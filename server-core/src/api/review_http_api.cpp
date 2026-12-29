@@ -8,6 +8,8 @@
  */
 #include "teleneko/server/api/review_http_api.hpp"
 
+#include <cstdio>
+
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
 #include "teleneko/shared/identity/rbac_permission_mask.hpp"
 
@@ -72,10 +74,15 @@ HttpApiResponse ReviewHttpApi::handle_get_retained_message(std::string_view revi
   }
 
   // Mandatory immutable audit_logs record on every controlled review retrieval.
-  (void)track_a_.record_audit_event(
-      reviewer_user_id, "admin", "REVIEW_API_FETCH_RETAINED",
-      std::string(chat_id), std::string(message_id),
-      "{\"recall_event_id\":\"" + retained.value->recall_event_id + "\"}", now_ms);
+  if (auto audit_st = track_a_.record_audit_event(
+          reviewer_user_id, "admin", "REVIEW_API_FETCH_RETAINED",
+          std::string(chat_id), std::string(message_id),
+          "{\"recall_event_id\":\"" + retained.value->recall_event_id + "\"}", now_ms);
+      !audit_st.ok()) {
+    std::fprintf(stderr,
+                 "[teleneko][warn] failed to record REVIEW_API_FETCH_RETAINED audit event: %s\n",
+                 audit_st.message.c_str());
+  }
 
   // Returns encrypted envelope only; decryption requires offline TAK_priv.
   return HttpApiResponse{
@@ -123,9 +130,14 @@ HttpApiResponse ReviewHttpApi::handle_get_latest_checkpoint(std::string_view rev
   }
 
   // Record checkpoint inspection in the tamper-evident audit chain.
-  (void)track_a_.record_audit_event(
-      reviewer_user_id, "admin", "REVIEW_API_FETCH_CHECKPOINT",
-      std::string(chat_id), (*ckpt.value)->checkpoint_id, "{}", now_ms);
+  if (auto audit_st = track_a_.record_audit_event(
+          reviewer_user_id, "admin", "REVIEW_API_FETCH_CHECKPOINT",
+          std::string(chat_id), (*ckpt.value)->checkpoint_id, "{}", now_ms);
+      !audit_st.ok()) {
+    std::fprintf(stderr,
+                 "[teleneko][warn] failed to record REVIEW_API_FETCH_CHECKPOINT audit event: %s\n",
+                 audit_st.message.c_str());
+  }
 
   return HttpApiResponse{
       200,

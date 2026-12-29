@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <deque>
 #include <mutex>
 #include <stdexcept>
@@ -388,8 +389,10 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
 
     if (hdr.track != FrameTrack::Control) {
       const auto err = TrackIsolationRouter::make_error(
-          ProtocolErrorCode::AuthenticationFailed, "first frame must be Control login/guest", true);
-      queue_write_on_strand(pack_wire_frame(err.track, err.msg_type, 0, err.payload));
+          ProtocolErrorCode::AuthenticationFailed, "first frame must be Control login/guest", true,
+          hdr.request_id);
+      queue_write_on_strand(
+          pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
       co_return false;
     }
 
@@ -502,8 +505,10 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       }
       const auto lease_res = auth_svc_.issue_guest_lease(req.display_name(), eph_pub, now);
       if (!lease_res.ok()) {
-        const auto err = TrackIsolationRouter::make_error(lease_res.status.code, lease_res.status.message, true);
-        queue_write_on_strand(pack_wire_frame(err.track, err.msg_type, 0, err.payload));
+        const auto err = TrackIsolationRouter::make_error(
+            lease_res.status.code, lease_res.status.message, true, hdr.request_id);
+        queue_write_on_strand(
+            pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
         co_return false;
       }
       principal_ = auth::AuthenticatedPrincipal{lease_res.value->guest_id, {}, true};
@@ -590,10 +595,15 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       }
 
       principal_ = *reg_res.value;
-      (void)track_a_.record_audit_event(
-          principal_.principal_id, "user", "USER_REGISTERED_WITH_INVITE",
-          std::nullopt, consumed_invite_id,
-          "{\"username\":\"" + req.username() + "\"}", now);
+      if (auto audit_st = track_a_.record_audit_event(
+              principal_.principal_id, "user", "USER_REGISTERED_WITH_INVITE",
+              std::nullopt, consumed_invite_id,
+              "{\"username\":\"" + req.username() + "\"}", now);
+          !audit_st.ok()) {
+        std::fprintf(stderr,
+                     "[teleneko][warn] failed to record USER_REGISTERED_WITH_INVITE audit event: %s\n",
+                     audit_st.message.c_str());
+      }
 
       const auto pol = store_.get_policy();
       teleneko::proto::control::RegisterWithInviteResponse resp;
