@@ -353,6 +353,53 @@ TEST(ServerCliOpsTreeTest, FullUserDeviceChatPolicyAuditTreeAndSessionRepl) {
                            "--chat-id", secret_b},
                           out, err),
               static_cast<int>(CliExitCode::PolicyOrTrackViolation));
+
+    // Re-add Bob and test chat rename, mute-member (mute + unmute), and transfer-owner
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "add-member",
+                           "--chat-id", chat_id, "--principal-id", bob_id, "--role", "member"},
+                          out, err),
+              0)
+        << err.str();
+
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "rename",
+                           "--chat-id", chat_id, "--actor", alice_id, "--title", "SRE-Core"},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_EQ(nlohmann::json::parse(out.str())["title"], "SRE-Core");
+
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "mute-member",
+                           "--chat-id", chat_id, "--actor", alice_id, "--target", bob_id,
+                           "--duration-sec", "600"},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_TRUE(nlohmann::json::parse(out.str())["muted"].get<bool>());
+
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "mute-member",
+                           "--chat-id", chat_id, "--actor", alice_id, "--target", bob_id,
+                           "--unmute"},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_FALSE(nlohmann::json::parse(out.str())["muted"].get<bool>());
+
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "transfer-owner",
+                           "--chat-id", chat_id, "--actor", alice_id, "--new-owner", bob_id},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_EQ(nlohmann::json::parse(out.str())["new_owner"], bob_id);
+
+    EXPECT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "chat", "rename",
+                           "--chat-id", secret_b, "--actor", alice_id, "--title", "Nope"},
+                          out, err),
+              static_cast<int>(CliExitCode::PolicyOrTrackViolation));
   }
 
   // 6. audit list & verify-chain
@@ -431,14 +478,32 @@ TEST(ServerCliOpsTreeTest, FullUserDeviceChatPolicyAuditTreeAndSessionRepl) {
     EXPECT_EQ(nlohmann::json::parse(out2.str())["active_audit_key_version"], 2);
   }
 
-  // 8. Interactive REPL with session-scoped `use-db` & `json on`
+  // 8. Interactive REPL with session-scoped `use-config`, `use-db`, `help`, & `json on`
   {
-    std::istringstream in("use-db \"" + db_path.string() + "\"\njson on\nstatus\npolicy show\nuser info --username alice\nexit\n");
+    // Populate profile + GPG metadata on Alice to verify `user info` outputs them
+    {
+      SqliteTrackAStore store(db_path.string());
+      ASSERT_TRUE(store.update_user_profile(
+                      alice_id, "Alice Ops", std::string(64, 'a'), "SRE lead",
+                      "0123456789ABCDEF0123456789ABCDEF01234567",
+                      "-----BEGIN PGP PUBLIC KEY BLOCK-----\ntest\n-----END PGP PUBLIC KEY BLOCK-----")
+                      .ok());
+    }
+    const auto toml_path = tmp / "server.toml";
+    std::istringstream in("help\nuse-config \"" + toml_path.string() +
+                          "\"\njson on\nstatus\npolicy show\nuser info --username alice\nexit\n");
     std::ostringstream out, err;
     ASSERT_EQ(run_interactive_shell(in, out, err, OutputStyle{false}), 0) << err.str();
-    EXPECT_NE(out.str().find("Session DB set to"), std::string::npos);
+    EXPECT_NE(out.str().find("invite create"), std::string::npos);
+    EXPECT_NE(out.str().find("audit derive-subkey"), std::string::npos);
+    EXPECT_NE(out.str().find("chat rename"), std::string::npos);
+    EXPECT_NE(out.str().find("Session config set to"), std::string::npos);
     EXPECT_NE(out.str().find("\"guest_ttl_sec\": 7200"), std::string::npos);
     EXPECT_NE(out.str().find("\"remaining_recovery_codes\": 6"), std::string::npos);
+    EXPECT_NE(out.str().find("\"display_name\": \"Alice Ops\""), std::string::npos);
+    EXPECT_NE(out.str().find("\"gpg_key_fingerprint\": \"0123456789ABCDEF0123456789ABCDEF01234567\""),
+              std::string::npos);
+    EXPECT_NE(out.str().find("\"has_gpg_public_key\": true"), std::string::npos);
   }
 
   std::error_code ec;

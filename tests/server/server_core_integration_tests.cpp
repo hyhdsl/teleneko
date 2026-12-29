@@ -523,6 +523,94 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
   const auto dec = decrypt_retained_message_offline(*retained.value, tak_kp.secret_key);
   ASSERT_TRUE(dec.has_value());
   EXPECT_EQ(std::string(reinterpret_cast<const char*>(dec->data()), dec->size()), plaintext);
+
+  // Verify newly added MySQL 8.0 schema tables/columns:
+  // 1. User profile + GPG public key hosting
+  const std::string gpg_fp = "0123456789ABCDEF0123456789ABCDEF01234567";
+  const std::string gpg_armored =
+      "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmysql-test-key\n-----END PGP PUBLIC KEY BLOCK-----";
+  ASSERT_TRUE(store.update_user_profile(admin_id, "MySQL Admin", std::string(64, 'b'),
+                                        "Live MySQL 8.0 test", gpg_fp, gpg_armored)
+                  .ok());
+  const auto admin_reloaded = store.find_user_by_id(admin_id);
+  ASSERT_TRUE(admin_reloaded.ok());
+  EXPECT_EQ(admin_reloaded.value->display_name, "MySQL Admin");
+  EXPECT_EQ(admin_reloaded.value->gpg_key_fingerprint, gpg_fp);
+  EXPECT_EQ(admin_reloaded.value->gpg_public_key_armored, gpg_armored);
+
+  // 2. Invite token self-registration (invite_tokens table)
+  AuthenticationService auth(store);
+  const auto issued = auth.issue_invite_token(admin_id, 1, 3600, "mysql-e2e", now);
+  ASSERT_TRUE(issued.ok()) << issued.status.message;
+  const auto peer_sign_kp = Ed25519KeyPair::generate();
+  const auto peer_dh_kp = X25519KeyPair::generate();
+  const std::string peer_username = "mysql_peer_" + admin_id.substr(admin_id.size() - 10);
+  const auto reg = auth.register_user_with_invite(
+      issued.value->plaintext_token, peer_username, "MySQLPass#2026", "mysql-cli",
+      peer_sign_kp.public_key, peer_dh_kp.public_key, now + 100);
+  ASSERT_TRUE(reg.ok()) << reg.status.message;
+  const std::string peer_id = reg.value->principal_id;
+
+  // 3. Group management (rename, mute, transfer ownership) + user_blocks + reactions + reply jump
+  ASSERT_TRUE(store.upsert_chat_member(ChatMemberRecord{
+                  chat_id, admin_id, ChatRole::Owner, default_permission_mask(ChatRole::Owner),
+                  1, "active", {}, now})
+                  .ok());
+  ASSERT_TRUE(store.upsert_chat_member(ChatMemberRecord{
+                  chat_id, peer_id, ChatRole::Member, default_permission_mask(ChatRole::Member),
+                  1, "active", {}, now})
+                  .ok());
+  ASSERT_TRUE(svc.rename_chat(chat_id, admin_id, "MySQL-Renamed", now + 200).ok());
+  ASSERT_TRUE(svc.mute_member(chat_id, admin_id, peer_id, now + 60'000, now + 250).ok());
+  ASSERT_TRUE(svc.mute_member(chat_id, admin_id, peer_id, 0, now + 260).ok());
+
+  // Send parent + reply with @all + reaction, then verify fetch_sync_page returns reply_to_chat_seq & reactions
+  const std::string parent_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const std::string reply_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  TrackAMessageRecord parent_msg = msg;
+  parent_msg.message_id = parent_id;
+  parent_msg.created_at_ms = now + 300;
+  parent_msg.mention_all = true;
+  {
+    const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
+        parent_msg.chat_id, parent_msg.message_id, parent_msg.sender_id,
+        parent_msg.sender_device_id, parent_msg.epoch, parent_msg.created_at_ms,
+        parent_msg.ciphertext, parent_msg.content_nonce, parent_msg.wrapped_dek_group,
+        parent_msg.group_wrap_nonce, parent_msg.wrapped_dek_audit, parent_msg.audit_key_version,
+        parent_msg.media_sha256_refs);
+    parent_msg.sig_sender = *teleneko::shared::crypto::ed25519_sign(pre, admin_sign_kp.secret_key);
+  }
+  const auto parent_send = svc.send_message(parent_msg, now + 300);
+  ASSERT_TRUE(parent_send.ok()) << parent_send.status.message;
+
+  TrackAMessageRecord reply_msg = parent_msg;
+  reply_msg.message_id = reply_id;
+  reply_msg.created_at_ms = now + 400;
+  reply_msg.mention_all = false;
+  reply_msg.reply_to_message_id = parent_id;
+  {
+    const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
+        reply_msg.chat_id, reply_msg.message_id, reply_msg.sender_id,
+        reply_msg.sender_device_id, reply_msg.epoch, reply_msg.created_at_ms,
+        reply_msg.ciphertext, reply_msg.content_nonce, reply_msg.wrapped_dek_group,
+        reply_msg.group_wrap_nonce, reply_msg.wrapped_dek_audit, reply_msg.audit_key_version,
+        reply_msg.media_sha256_refs);
+    reply_msg.sig_sender = *teleneko::shared::crypto::ed25519_sign(pre, admin_sign_kp.secret_key);
+  }
+  ASSERT_TRUE(svc.send_message(reply_msg, now + 400).ok());
+
+  ASSERT_TRUE(svc.toggle_reaction(chat_id, parent_id, peer_id, "👍", true, now + 450).ok());
+  const auto sync2 = svc.sync_messages(chat_id, peer_id, 0, 20, now + 500);
+  ASSERT_TRUE(sync2.ok());
+  ASSERT_EQ(sync2.value->items.size(), 3U);
+  EXPECT_EQ(sync2.value->items[1].message.reactions.size(), 1U);
+  EXPECT_EQ(sync2.value->items[1].message.reactions[0].emoji, "👍");
+  EXPECT_EQ(sync2.value->items[2].message.reply_to_chat_seq, *parent_send.value);
+
+  ASSERT_TRUE(store.set_user_block(admin_id, peer_id, true, now + 550).ok());
+  EXPECT_TRUE(store.is_user_blocked(admin_id, peer_id).value.value_or(false));
+  ASSERT_TRUE(store.set_user_block(admin_id, peer_id, false, now + 560).ok());
+  ASSERT_TRUE(svc.transfer_ownership(chat_id, admin_id, peer_id, now + 600).ok());
 }
 
 }  // namespace

@@ -56,6 +56,20 @@ if(TELENEKO_BUILD_SERVER AND TARGET teleneko_server_core)
   )
   gtest_discover_tests(teleneko_m3_crypto_stress_tests)
 
+  add_executable(teleneko_core_concurrency_tests
+    server/core_concurrency_stress_tests.cpp
+  )
+  target_compile_definitions(teleneko_core_concurrency_tests PRIVATE
+    TELENEKO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+  )
+  target_link_libraries(teleneko_core_concurrency_tests
+    PRIVATE
+      teleneko_server_core
+      GTest::gtest_main
+      teleneko_project_options
+  )
+  gtest_discover_tests(teleneko_core_concurrency_tests)
+
   if(TELENEKO_BUILD_CLIENT AND TARGET teleneko_client_core)
     add_executable(teleneko_tls_e2e_tests
       server/tls_e2e_session_tests.cpp

@@ -259,6 +259,11 @@ CliExitCode run_cmd_user_info(const UserInfoOptions& opts,
     nlohmann::json j = {
         {"user_id", u.user_id},
         {"username", u.username},
+        {"display_name", u.display_name},
+        {"avatar_sha256", u.avatar_sha256},
+        {"bio", u.bio},
+        {"gpg_key_fingerprint", u.gpg_key_fingerprint},
+        {"has_gpg_public_key", !u.gpg_public_key_armored.empty()},
         {"status", u.status},
         {"totp_enabled", u.totp_enabled},
         {"remaining_recovery_codes", remaining_codes},
@@ -269,6 +274,11 @@ CliExitCode run_cmd_user_info(const UserInfoOptions& opts,
   } else {
     out << "user_id: " << u.user_id << "\n"
         << "username: " << u.username << "\n"
+        << "display_name: " << u.display_name << "\n"
+        << "avatar_sha256: " << u.avatar_sha256 << "\n"
+        << "bio: " << u.bio << "\n"
+        << "gpg_key_fingerprint: " << u.gpg_key_fingerprint << "\n"
+        << "has_gpg_public_key: " << (!u.gpg_public_key_armored.empty() ? "true" : "false") << "\n"
         << "status: " << u.status << "\n"
         << "totp_enabled: " << (u.totp_enabled ? "true" : "false") << "\n"
         << "remaining_recovery_codes: " << remaining_codes << "\n"
@@ -714,6 +724,148 @@ CliExitCode run_cmd_chat_set_retention(const ChatSetRetentionOptions& opts,
   } else {
     out << style.ok_tag() << "Updated retention override for " << opts.chat_id << " -> "
         << (val.has_value() ? std::to_string(*val) + " days" : "default") << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_rename(const ChatRenameOptions& opts,
+                                const OutputStyle& style,
+                                std::ostream& out,
+                                std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  if (opts.actor_user_id.empty() || opts.title.empty()) {
+    err << style.err_tag() << "--actor and --title are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  server::track_a::TrackAChatService svc(*store, Ed25519KeyPair::generate());
+  const auto st = svc.rename_chat(opts.chat_id, opts.actor_user_id, opts.title, current_utc_ms());
+  if (!st.ok()) {
+    err << style.err_tag() << "rename chat failed: " << st.message << "\n";
+    return st.code == shared::protocol::ProtocolErrorCode::Forbidden
+               ? CliExitCode::PolicyOrTrackViolation
+               : CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    out << nlohmann::json{{"chat_id", opts.chat_id},
+                          {"title", opts.title},
+                          {"actor", opts.actor_user_id}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Renamed " << opts.chat_id << " -> \"" << opts.title << "\"\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_transfer_owner(const ChatTransferOwnerOptions& opts,
+                                        const OutputStyle& style,
+                                        std::ostream& out,
+                                        std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  if (opts.actor_user_id.empty() || opts.new_owner_user_id.empty()) {
+    err << style.err_tag() << "--actor and --new-owner are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  server::track_a::TrackAChatService svc(*store, Ed25519KeyPair::generate());
+  const auto st = svc.transfer_ownership(
+      opts.chat_id, opts.actor_user_id, opts.new_owner_user_id, current_utc_ms());
+  if (!st.ok()) {
+    err << style.err_tag() << "transfer ownership failed: " << st.message << "\n";
+    return st.code == shared::protocol::ProtocolErrorCode::Forbidden
+               ? CliExitCode::PolicyOrTrackViolation
+               : CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    out << nlohmann::json{{"chat_id", opts.chat_id},
+                          {"previous_owner", opts.actor_user_id},
+                          {"new_owner", opts.new_owner_user_id}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Transferred ownership of " << opts.chat_id << " to "
+        << opts.new_owner_user_id << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_mute_member(const ChatMuteMemberOptions& opts,
+                                     const OutputStyle& style,
+                                     std::ostream& out,
+                                     std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  if (opts.actor_user_id.empty() || opts.target_principal_id.empty()) {
+    err << style.err_tag() << "--actor and --target are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  const int mode_count = (opts.unmute ? 1 : 0) + (opts.duration_sec.has_value() ? 1 : 0) +
+                         (opts.until_ms.has_value() ? 1 : 0);
+  if (mode_count != 1) {
+    err << style.err_tag() << "specify exactly one of --duration-sec, --until-ms, or --unmute\n";
+    return CliExitCode::InvalidArguments;
+  }
+
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const int64_t now_ms = current_utc_ms();
+  int64_t muted_until_ms = 0;
+  if (opts.duration_sec.has_value()) {
+    muted_until_ms = now_ms + static_cast<int64_t>(*opts.duration_sec) * 1000LL;
+  } else if (opts.until_ms.has_value()) {
+    muted_until_ms = *opts.until_ms;
+  }
+
+  server::track_a::TrackAChatService svc(*store, Ed25519KeyPair::generate());
+  const auto st = svc.mute_member(
+      opts.chat_id, opts.actor_user_id, opts.target_principal_id, muted_until_ms, now_ms);
+  if (!st.ok()) {
+    err << style.err_tag() << "mute member failed: " << st.message << "\n";
+    return st.code == shared::protocol::ProtocolErrorCode::Forbidden
+               ? CliExitCode::PolicyOrTrackViolation
+               : CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    out << nlohmann::json{{"chat_id", opts.chat_id},
+                          {"target", opts.target_principal_id},
+                          {"muted_until_ms", muted_until_ms},
+                          {"muted", muted_until_ms > 0}}
+               .dump(2)
+        << "\n";
+  } else {
+    if (muted_until_ms > 0) {
+      out << style.ok_tag() << "Muted " << opts.target_principal_id << " in " << opts.chat_id
+          << " until " << muted_until_ms << "\n";
+    } else {
+      out << style.ok_tag() << "Unmuted " << opts.target_principal_id << " in " << opts.chat_id
+          << "\n";
+    }
   }
   return CliExitCode::Ok;
 }

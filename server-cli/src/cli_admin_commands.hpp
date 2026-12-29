@@ -119,6 +119,33 @@ struct ChatSetRetentionOptions {
   bool clear_override = false;            ///< When `true`, clears override to inherit global policy.
 };
 
+/** @brief Options for `chat rename` (Admin/Owner only; forbids `direct` chats). */
+struct ChatRenameOptions {
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  std::string chat_id;         ///< Track A chat ID (`c_<uuidv7>`).
+  std::string actor_user_id;   ///< Acting Admin/Owner user ID (`u_<uuidv7>`).
+  std::string title;           ///< New non-empty UTF-8 chat title (<= 128 bytes).
+};
+
+/** @brief Options for `chat transfer-owner` (atomic Owner -> Admin, target -> Owner). */
+struct ChatTransferOwnerOptions {
+  StoreConnectionConfig conn;      ///< Track A store connection configuration.
+  std::string chat_id;             ///< Track A chat ID (`c_<uuidv7>`).
+  std::string actor_user_id;       ///< Current Owner user ID (`u_<uuidv7>`).
+  std::string new_owner_user_id;   ///< Active registered member receiving ownership (`u_<uuidv7>`).
+};
+
+/** @brief Options for `chat mute-member` (temporarily mute or unmute a lower-role member). */
+struct ChatMuteMemberOptions {
+  StoreConnectionConfig conn;          ///< Track A store connection configuration.
+  std::string chat_id;                 ///< Track A chat ID (`c_<uuidv7>`).
+  std::string actor_user_id;           ///< Acting Moderator/Admin/Owner user ID (`u_<uuidv7>`).
+  std::string target_principal_id;     ///< Target member (`u_*` or `g_*`) with lower RBAC role.
+  std::optional<uint64_t> duration_sec;///< Relative mute duration in seconds from now.
+  std::optional<int64_t> until_ms;     ///< Absolute mute expiry timestamp (UTC epoch ms).
+  bool unmute = false;                 ///< When `true`, clears the mute (`muted_until_ms = 0`).
+};
+
 // --- policy subcommands ---
 
 /** @brief Options for `policy show`. */
@@ -213,6 +240,12 @@ CliExitCode run_cmd_chat_add_member(const ChatAddMemberOptions& opts, const Outp
 CliExitCode run_cmd_chat_kick(const ChatKickOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Sets or clears a Track A chat's per-chat retention override (rejects `s_*`). */
 CliExitCode run_cmd_chat_set_retention(const ChatSetRetentionOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Renames a Track A group/channel/room via TrackAChatService RBAC (rejects `s_*`). */
+CliExitCode run_cmd_chat_rename(const ChatRenameOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Atomically transfers Track A group ownership via TrackAChatService (rejects `s_*`). */
+CliExitCode run_cmd_chat_transfer_owner(const ChatTransferOwnerOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Temporarily mutes or unmutes a lower-privileged member in a Track A chat (rejects `s_*`). */
+CliExitCode run_cmd_chat_mute_member(const ChatMuteMemberOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
 /** @brief Displays the active global `server_policies` record. */
 CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);

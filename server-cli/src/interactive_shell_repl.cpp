@@ -57,10 +57,13 @@ void print_repl_help(std::ostream& out) {
       << "  Lifecycle:  init | backup | prune\n"
       << "  Users:      user create | user list | user info | user set-status | user reset-recovery-codes\n"
       << "  Devices:    device list | device revoke\n"
-      << "  Chats (A):  chat create | chat info | chat members | chat add-member | chat kick | chat set-retention\n"
+      << "  Chats (A):  chat create | chat info | chat members | chat add-member | chat kick\n"
+      << "              chat set-retention | chat rename | chat transfer-owner | chat mute-member\n"
       << "  Policy:     policy show | policy set\n"
-      << "  Audit:      audit list | audit verify-chain | audit decrypt (alias: audit-decrypt)\n"
-      << "  REPL ctx:   use-db <path> | use-media <dir> | json on|off | status | help | exit\n";
+      << "  Audit:      audit list | audit verify-chain | audit decrypt | audit derive-subkey\n"
+      << "              (legacy alias: audit-decrypt)\n"
+      << "  Invites:    invite create | invite list | invite revoke\n"
+      << "  REPL ctx:   use-config <toml> | use-db <path> | use-media <dir> | json on|off | status | help | exit\n";
 }
 
 }  // namespace
@@ -70,6 +73,7 @@ int run_interactive_shell(std::istream& in,
                           std::ostream& err,
                           const OutputStyle& base_style) {
   // Mutable REPL session context persisted across commands until overwritten.
+  std::string session_config;
   std::string session_db;
   std::string session_media;
   OutputStyle session_style = base_style;
@@ -99,6 +103,11 @@ int run_interactive_shell(std::istream& in,
       print_repl_help(out);
       continue;
     }
+    if (tokens[0] == "use-config" && tokens.size() >= 2) {
+      session_config = tokens[1];
+      out << session_style.ok_tag() << "Session config set to " << session_config << "\n";
+      continue;
+    }
     if (tokens[0] == "use-db" && tokens.size() >= 2) {
       session_db = tokens[1];
       out << session_style.ok_tag() << "Session DB set to " << session_db << "\n";
@@ -115,17 +124,22 @@ int run_interactive_shell(std::istream& in,
       continue;
     }
     if (tokens[0] == "status") {
-      out << "db=" << (session_db.empty() ? "<unset>" : session_db)
+      out << "config=" << (session_config.empty() ? "<unset>" : session_config)
+          << " db=" << (session_db.empty() ? "<unset>" : session_db)
           << " media=" << (session_media.empty() ? "<unset>" : session_media)
           << " json=" << (session_style.json_output ? "on" : "off") << "\n";
       continue;
     }
 
-    // Synthesize an argv vector with session DB/media defaults injected unless
-    // the user explicitly specified --db, --mysql-host, or --media-root.
+    // Synthesize an argv vector with session config/DB/media defaults injected unless
+    // the user explicitly specified them on the command line.
     std::vector<std::string> argv_storage;
-    argv_storage.reserve(tokens.size() + 6);
+    argv_storage.reserve(tokens.size() + 8);
     argv_storage.emplace_back("teleneko");
+    if (!session_config.empty() && !has_flag(tokens, "--config") && !has_flag(tokens, "-c")) {
+      argv_storage.emplace_back("--config");
+      argv_storage.emplace_back(session_config);
+    }
     if (!session_db.empty() && !has_flag(tokens, "--db") && !has_flag(tokens, "--mysql-host")) {
       argv_storage.emplace_back("--db");
       argv_storage.emplace_back(session_db);
