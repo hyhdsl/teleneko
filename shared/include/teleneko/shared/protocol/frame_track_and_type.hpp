@@ -38,6 +38,7 @@ enum class FrameMsgType : uint16_t {
   ControlGuestLeaseResponse = 0x0005,  ///< Issued guest lease token and expiry metadata.
   ControlDeviceRevoke = 0x0006,        ///< Explicit device revocation command/notification.
   ControlHeartbeat = 0x0007,           ///< Keepalive ping/pong frame.
+  ControlLookupUserDevices = 0x0008,   ///< Lookup active device public keys for a registered user.
 
   // Track A (0x0100..0x01FF)
   TrackASendMessage = 0x0100,          ///< Submit an encrypted Track A message.
@@ -55,6 +56,12 @@ enum class FrameMsgType : uint16_t {
   TrackAMediaDownloadChunk = 0x010C,   ///< Streamed encrypted CAS media blob chunk.
   TrackACheckpointFetch = 0x010D,      ///< Fetch signed Merkle checkpoint for audit verification.
   TrackAMessagePush = 0x010E,          ///< Server-pushed live Track A SyncMessageItem to online members.
+  TrackAListChats = 0x010F,            ///< List Track A chats joined by caller with unread/epoch metadata.
+  TrackAListMembers = 0x0110,          ///< List active members and RBAC roles in a Track A chat.
+  TrackACreateChat = 0x0111,           ///< Create a new Track A chat (`c_<uuidv7>`) online.
+  TrackAInviteMember = 0x0112,         ///< Invite/add a principal to a Track A chat.
+  TrackAKickMember = 0x0113,           ///< Kick a member, rotate epoch, and push TrackAEpochRotate.
+  TrackAReadCursorUpdate = 0x0114,     ///< Monotonically advance caller's `last_read_seq` in a chat.
 
   // Track B (0x0200..0x02FF)
   TrackBSessionOffer = 0x0200,         ///< Initiate 1:1 online Track B ephemeral session.

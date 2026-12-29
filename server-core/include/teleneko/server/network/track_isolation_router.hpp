@@ -68,6 +68,13 @@ class TrackIsolationRouter {
       std::string_view device_id)>;
 
   /**
+   * @brief Callback querying whether `(user_id, device_id)` currently has a live TLS session.
+   */
+  using DeviceOnlineCheckFn = std::function<bool(
+      std::string_view user_id,
+      std::string_view device_id)>;
+
+  /**
    * @brief Constructs the isolation router with Track A, Track B, and optional CAS media services.
    *
    * @param track_a    Track A persistent chat service (must outlive router).
@@ -123,6 +130,12 @@ class TrackIsolationRouter {
    */
   void set_device_disconnect_callback(DeviceDisconnectFn fn);
 
+  /**
+   * @brief Registers a callback (wired by `TlsFrameGateway`) to report device online status
+   *        in `ControlLookupUserDevices` responses.
+   */
+  void set_device_online_check_callback(DeviceOnlineCheckFn fn);
+
  private:
   track_a::TrackAChatService& track_a_;             ///< Track A chat service.
   track_b::RamOnlyFrameForwarder& track_b_;         ///< Track B RAM-only forwarder.
@@ -130,6 +143,7 @@ class TrackIsolationRouter {
   auth::AuthenticationService* auth_svc_ = nullptr; ///< Optional auth service for online device revocation.
   TrackAPushFanoutFn track_a_push_fanout_;          ///< Optional live Track A online push callback.
   DeviceDisconnectFn device_disconnect_fn_;         ///< Optional live session kick callback on device revoke.
+  DeviceOnlineCheckFn device_online_check_fn_;      ///< Optional online-device presence query callback.
 };
 
 }  // namespace teleneko::server::network

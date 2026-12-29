@@ -143,15 +143,28 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
                    track_a::TrackAChatService& track_a,
                    track_b::RamOnlyFrameForwarder& track_b,
                    TrackIsolationRouter& router,
-                   std::shared_ptr<OnlineSessionRegistry> registry)
+                   std::shared_ptr<OnlineSessionRegistry> registry,
+                   std::shared_ptr<AuthRateLimiter> rate_limiter,
+                   uint32_t auth_timeout_sec,
+                   uint32_t idle_timeout_sec)
       : strand_(asio::make_strand(socket.get_executor())),
         stream_(std::move(socket), ssl_ctx),
+        io_timer_(strand_),
         store_(store),
         auth_svc_(auth_svc),
         track_a_(track_a),
         track_b_(track_b),
         router_(router),
-        registry_(std::move(registry)) {}
+        registry_(std::move(registry)),
+        rate_limiter_(std::move(rate_limiter)),
+        auth_timeout_sec_(auth_timeout_sec),
+        idle_timeout_sec_(idle_timeout_sec) {
+    asio::error_code ep_ec;
+    const auto ep = stream_.lowest_layer().remote_endpoint(ep_ec);
+    if (!ep_ec) {
+      remote_ip_ = ep.address().to_string();
+    }
+  }
 
   void start() {
     auto self = shared_from_this();
@@ -176,6 +189,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
     auto self = shared_from_this();
     asio::post(strand_, [self]() {
       self->closed_ = true;
+      self->io_timer_.cancel();
       self->write_queue_.clear();
       self->queued_bytes_ = 0;
       asio::error_code ec;
@@ -184,6 +198,25 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
   }
 
  private:
+  // Arms a deadline timer on strand_ that closes the underlying socket if I/O stalls.
+  void arm_read_timeout(uint32_t seconds) {
+    if (seconds == 0) {
+      io_timer_.cancel();
+      return;
+    }
+    io_timer_.expires_after(std::chrono::seconds(seconds));
+    std::weak_ptr<TlsClientSession> weak_self = shared_from_this();
+    io_timer_.async_wait([weak_self](const asio::error_code& ec) {
+      if (ec == asio::error::operation_aborted) return;
+      if (auto locked = weak_self.lock()) {
+        locked->closed_ = true;
+        asio::error_code close_ec;
+        locked->stream_.lowest_layer().close(close_ec);
+      }
+    });
+  }
+
+  void cancel_read_timeout() { io_timer_.cancel(); }
   // Appends a framed wire buffer onto the strand-owned write queue and starts write_loop() if idle.
   // Enforces bounded frame-count and byte caps so slow readers cannot exhaust server RAM.
   // Must only be called on strand_.
@@ -290,13 +323,30 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
                     dh_pub.begin());
       }
 
+      const std::string ip_key = remote_ip_.empty() ? "" : ("ip:" + remote_ip_);
+      const std::string user_key = req.username().empty() ? "" : ("user:" + req.username());
+      if (rate_limiter_ &&
+          (rate_limiter_->is_blocked(ip_key, now) || rate_limiter_->is_blocked(user_key, now))) {
+        const auto err = TrackIsolationRouter::make_error(
+            ProtocolErrorCode::RateLimited, "too many failed authentication attempts", true);
+        queue_write_on_strand(pack_wire_frame(err.track, err.msg_type, 0, err.payload));
+        co_return false;
+      }
+
       const auto auth_res = auth_svc_.authenticate_user(
           req.username(), req.password_proof(), req.totp_code(), req.device_id(),
           req.device_name(), sign_pub, dh_pub, now);
       if (!auth_res.ok()) {
+        if (rate_limiter_) {
+          rate_limiter_->record_failure(ip_key, now);
+          rate_limiter_->record_failure(user_key, now);
+        }
         const auto err = TrackIsolationRouter::make_error(auth_res.status.code, auth_res.status.message, true);
         queue_write_on_strand(pack_wire_frame(err.track, err.msg_type, 0, err.payload));
         co_return false;
+      }
+      if (rate_limiter_) {
+        rate_limiter_->record_success(user_key);
       }
 
       principal_ = *auth_res.value;
@@ -383,19 +433,25 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
   // Main session coroutine: TLS 1.3 handshake -> Control auth -> frame dispatch loop -> Track B cleanup.
   asio::awaitable<void> run() {
     asio::error_code ec;
-    // 1. Complete mandatory TLS 1.3 server handshake before reading any protocol bytes.
+    // 1. Complete mandatory TLS 1.3 server handshake + initial Control auth within auth_timeout_sec_.
+    arm_read_timeout(auth_timeout_sec_);
     co_await stream_.async_handshake(asio::ssl::stream_base::server,
                                      asio::redirect_error(asio::use_awaitable, ec));
     if (ec) {
+      cancel_read_timeout();
       co_return;
     }
 
     // 2. Authenticate principal, then enter main binary frame read/dispatch loop.
     if (co_await perform_authentication()) {
+      cancel_read_timeout();
       while (!closed_) {
         BinaryFrameHeader hdr;
         std::vector<uint8_t> payload;
-        if (!(co_await read_frame(hdr, payload))) {
+        arm_read_timeout(idle_timeout_sec_);
+        const bool ok = co_await read_frame(hdr, payload);
+        cancel_read_timeout();
+        if (!ok) {
           break;
         }
         const auto resp = router_.dispatch(principal_, hdr, payload, now_utc_ms());
@@ -408,6 +464,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         }
       }
     }
+    cancel_read_timeout();
 
     // Cleanup: immediately unregister from Track A online registry and RAM-only Track B relay.
     if (registered_in_online_registry_ && registry_) {
@@ -424,12 +481,17 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
 
   asio::strand<asio::any_io_executor> strand_;
   asio::ssl::stream<asio::ip::tcp::socket> stream_;
+  asio::steady_timer io_timer_;
   storage::ITrackAStore& store_;
   auth::AuthenticationService& auth_svc_;
   track_a::TrackAChatService& track_a_;
   track_b::RamOnlyFrameForwarder& track_b_;
   TrackIsolationRouter& router_;
   std::shared_ptr<OnlineSessionRegistry> registry_;
+  std::shared_ptr<AuthRateLimiter> rate_limiter_;
+  uint32_t auth_timeout_sec_ = 15;
+  uint32_t idle_timeout_sec_ = 300;
+  std::string remote_ip_;
 
   auth::AuthenticatedPrincipal principal_;
   std::optional<track_b::DeviceEndpointKey> registered_track_b_endpoint_;
@@ -479,7 +541,10 @@ TlsFrameGateway::TlsFrameGateway(asio::io_context& io_ctx,
       track_a_(track_a),
       track_b_(track_b),
       router_(router),
-      session_registry_(std::make_shared<OnlineSessionRegistry>()) {
+      session_registry_(std::make_shared<OnlineSessionRegistry>()),
+      auth_rate_limiter_(std::make_shared<AuthRateLimiter>(cfg.auth_rate_limit)),
+      auth_timeout_sec_(cfg.auth_timeout_sec),
+      idle_timeout_sec_(cfg.idle_timeout_sec) {
   auto reg = std::static_pointer_cast<OnlineSessionRegistry>(session_registry_);
   router_.set_track_a_push_fanout(
       [&store = store_, reg](std::string_view chat_id,
@@ -510,6 +575,10 @@ TlsFrameGateway::TlsFrameGateway(asio::io_context& io_ctx,
           target->force_disconnect();
         }
       });
+  router_.set_device_online_check_callback(
+      [reg](std::string_view user_id, std::string_view device_id) -> bool {
+        return !reg->collect_for_device(user_id, device_id).empty();
+      });
 }
 
 void TlsFrameGateway::start() {
@@ -539,7 +608,8 @@ asio::awaitable<void> TlsFrameGateway::accept_loop() {
     }
     auto reg = std::static_pointer_cast<OnlineSessionRegistry>(session_registry_);
     auto session = std::make_shared<TlsClientSession>(
-        std::move(sock), ssl_ctx_, store_, auth_svc_, track_a_, track_b_, router_, std::move(reg));
+        std::move(sock), ssl_ctx_, store_, auth_svc_, track_a_, track_b_, router_, std::move(reg),
+        auth_rate_limiter_, auth_timeout_sec_, idle_timeout_sec_);
     session->start();
   }
   co_return;

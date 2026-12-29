@@ -41,6 +41,10 @@ void TrackIsolationRouter::set_device_disconnect_callback(DeviceDisconnectFn fn)
   device_disconnect_fn_ = std::move(fn);
 }
 
+void TrackIsolationRouter::set_device_online_check_callback(DeviceOnlineCheckFn fn) {
+  device_online_check_fn_ = std::move(fn);
+}
+
 RoutedFrameResponse TrackIsolationRouter::make_error(ProtocolErrorCode code,
                                                      std::string_view message,
                                                      bool disconnect) {
@@ -492,7 +496,277 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       };
     }
 
+    if (header.msg_type == FrameMsgType::TrackAListChats) {
+      const auto chats_res = track_a_.list_chats_for_principal(principal.principal_id);
+      if (!chats_res.ok()) {
+        return make_error(chats_res.status.code, chats_res.status.message);
+      }
+      teleneko::proto::track_a::ListChatsResponse resp;
+      for (const auto& s : *chats_res.value) {
+        auto* item = resp.add_chats();
+        item->set_chat_id(s.chat.chat_id);
+        item->set_chat_type(s.chat.chat_type);
+        item->set_title(s.chat.title);
+        item->set_current_epoch(s.chat.current_epoch);
+        item->set_latest_chat_seq(s.latest_chat_seq);
+        item->set_last_read_seq(s.membership.last_read_seq);
+        item->set_unread_count(s.latest_chat_seq > s.membership.last_read_seq
+                                   ? (s.latest_chat_seq - s.membership.last_read_seq)
+                                   : 0);
+        item->set_my_role(std::string(shared::identity::role_to_string(s.membership.role)));
+        item->set_my_permission_mask(s.membership.permission_mask);
+        if (!s.membership.wrapped_epoch_key_for_devices.empty()) {
+          item->set_wrapped_epoch_key_for_devices(
+              s.membership.wrapped_epoch_key_for_devices.data(),
+              s.membership.wrapped_epoch_key_for_devices.size());
+        }
+        if (s.chat.announcement_id.has_value()) {
+          item->set_announcement_id(*s.chat.announcement_id);
+        }
+        if (!s.chat.announcement_blob.empty()) {
+          item->set_announcement_blob(s.chat.announcement_blob.data(),
+                                      s.chat.announcement_blob.size());
+        }
+      }
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackAListChats,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackAListMembers) {
+      teleneko::proto::track_a::ListMembersRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed ListMembersRequest");
+      }
+      const auto mem_res = track_a_.list_chat_members(req.chat_id(), principal.principal_id);
+      if (!mem_res.ok()) {
+        return make_error(mem_res.status.code, mem_res.status.message,
+                          mem_res.status.code == ProtocolErrorCode::TrackViolation);
+      }
+      teleneko::proto::track_a::ListMembersResponse resp;
+      resp.set_chat_id(req.chat_id());
+      for (const auto& m : *mem_res.value) {
+        auto* out = resp.add_members();
+        out->set_principal_id(m.principal_id);
+        out->set_role(std::string(shared::identity::role_to_string(m.role)));
+        out->set_permission_mask(m.permission_mask);
+        out->set_joined_epoch(m.joined_epoch);
+        out->set_last_read_seq(m.last_read_seq);
+      }
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackAListMembers,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackACreateChat) {
+      teleneko::proto::track_a::CreateChatRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed CreateChatRequest");
+      }
+      std::vector<std::string> init_members(req.initial_member_ids().begin(),
+                                            req.initial_member_ids().end());
+      const auto res = track_a_.create_chat_online(
+          principal.principal_id, req.chat_type(), req.title(), init_members, now_ms);
+      if (!res.ok()) {
+        return make_error(res.status.code, res.status.message);
+      }
+      teleneko::proto::track_a::CreateChatResponse resp;
+      resp.set_chat_id(res.value->chat.chat_id);
+      resp.set_current_epoch(res.value->chat.current_epoch);
+      if (!res.value->membership.wrapped_epoch_key_for_devices.empty()) {
+        resp.set_my_wrapped_epoch_key_for_devices(
+            res.value->membership.wrapped_epoch_key_for_devices.data(),
+            res.value->membership.wrapped_epoch_key_for_devices.size());
+      }
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackACreateChat,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackAInviteMember) {
+      teleneko::proto::track_a::InviteMemberRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed InviteMemberRequest");
+      }
+      shared::identity::ChatRole role = shared::identity::ChatRole::Member;
+      if (req.role() == "guest") role = shared::identity::ChatRole::Guest;
+      else if (req.role() == "moderator") role = shared::identity::ChatRole::Moderator;
+      else if (req.role() == "admin") role = shared::identity::ChatRole::Admin;
+      else if (req.role() == "owner") role = shared::identity::ChatRole::Owner;
+
+      const auto res = track_a_.invite_member(
+          req.chat_id(), principal.principal_id, req.target_principal_id(), role, now_ms);
+      if (!res.ok()) {
+        return make_error(res.status.code, res.status.message,
+                          res.status.code == ProtocolErrorCode::TrackViolation);
+      }
+      teleneko::proto::track_a::InviteMemberResponse resp;
+      resp.set_chat_id(res.value->chat_id);
+      resp.set_target_principal_id(res.value->principal_id);
+      resp.set_assigned_role(std::string(shared::identity::role_to_string(res.value->role)));
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackAInviteMember,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackAKickMember) {
+      teleneko::proto::track_a::KickMemberRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed KickMemberRequest");
+      }
+      const auto epoch_res = track_a_.kick_member_and_rotate_epoch(
+          req.chat_id(), principal.principal_id, req.target_principal_id(), now_ms);
+      if (!epoch_res.ok()) {
+        return make_error(epoch_res.status.code, epoch_res.status.message,
+                          epoch_res.status.code == ProtocolErrorCode::TrackViolation);
+      }
+      teleneko::proto::track_a::EpochRotateEvent ev;
+      ev.set_chat_id(req.chat_id());
+      ev.set_new_epoch(*epoch_res.value);
+      ev.set_kicked_principal_id(req.target_principal_id());
+      ev.set_rotated_at_ms(now_ms);
+      std::string wire;
+      ev.SerializeToString(&wire);
+      if (track_a_push_fanout_) {
+        track_a_push_fanout_(req.chat_id(), principal.principal_id, principal.device_id,
+                             FrameMsgType::TrackAEpochRotate,
+                             std::vector<uint8_t>(wire.begin(), wire.end()));
+      }
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackAEpochRotate,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackAAnnouncementSet) {
+      teleneko::proto::track_a::AnnouncementSetRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed AnnouncementSetRequest");
+      }
+      std::vector<uint8_t> blob(req.announcement_blob().begin(), req.announcement_blob().end());
+      std::vector<uint8_t> sig(req.announcement_sig().begin(), req.announcement_sig().end());
+      const auto st = track_a_.set_announcement(
+          req.chat_id(), principal.principal_id, req.announcement_id(), blob, sig, now_ms);
+      if (!st.ok()) {
+        return make_error(st.code, st.message, st.code == ProtocolErrorCode::TrackViolation);
+      }
+      if (track_a_push_fanout_) {
+        track_a_push_fanout_(req.chat_id(), principal.principal_id, principal.device_id,
+                             FrameMsgType::TrackAAnnouncementSet,
+                             std::vector<uint8_t>(payload.begin(), payload.end()));
+      }
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackAAnnouncementSet,
+          std::vector<uint8_t>(payload.begin(), payload.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackAPinToggle) {
+      teleneko::proto::track_a::PinToggleRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed PinToggleRequest");
+      }
+      const auto st = track_a_.toggle_pin(
+          req.chat_id(), principal.principal_id, req.message_id(), req.pinned(), now_ms);
+      if (!st.ok()) {
+        return make_error(st.code, st.message, st.code == ProtocolErrorCode::TrackViolation);
+      }
+      if (track_a_push_fanout_) {
+        track_a_push_fanout_(req.chat_id(), principal.principal_id, principal.device_id,
+                             FrameMsgType::TrackAPinToggle,
+                             std::vector<uint8_t>(payload.begin(), payload.end()));
+      }
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackAPinToggle,
+          std::vector<uint8_t>(payload.begin(), payload.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackAReadCursorUpdate) {
+      teleneko::proto::track_a::ReadCursorUpdateRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed ReadCursorUpdateRequest");
+      }
+      const auto st = track_a_.update_read_cursor(
+          req.chat_id(), principal.principal_id, req.last_read_seq(), now_ms);
+      if (!st.ok()) {
+        return make_error(st.code, st.message, st.code == ProtocolErrorCode::TrackViolation);
+      }
+      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
+    }
+
     return make_error(ProtocolErrorCode::BadFrameHeader, "unhandled Track A frame type");
+  }
+
+  // Control: lookup active registered user devices & public keys (for Track B bind / group sealing).
+  if (header.msg_type == FrameMsgType::ControlLookupUserDevices) {
+    if (principal.is_guest) {
+      return make_error(ProtocolErrorCode::Forbidden, "guests cannot lookup user devices");
+    }
+    teleneko::proto::control::UserDeviceLookupRequest req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size())) ||
+        (req.user_id().empty() && req.username().empty())) {
+      return make_error(ProtocolErrorCode::BadFrameHeader, "malformed UserDeviceLookupRequest");
+    }
+    const auto res = track_a_.lookup_user_devices(req.user_id(), req.username());
+    if (!res.ok()) {
+      return make_error(res.status.code, res.status.message);
+    }
+    teleneko::proto::control::UserDeviceLookupResponse resp;
+    resp.set_user_id(res.value->user_id);
+    resp.set_username(res.value->username);
+    for (const auto& d : res.value->devices) {
+      auto* out = resp.add_devices();
+      out->set_device_id(d.device_id);
+      out->set_device_name(d.device_name);
+      out->set_sign_ed25519_pub(d.sign_ed25519_pub.data(), d.sign_ed25519_pub.size());
+      out->set_dh_x25519_pub(d.dh_x25519_pub.data(), d.dh_x25519_pub.size());
+      const bool online =
+          device_online_check_fn_ ? device_online_check_fn_(res.value->user_id, d.device_id) : false;
+      out->set_is_online(online);
+    }
+    std::string wire;
+    resp.SerializeToString(&wire);
+    return RoutedFrameResponse{
+        FrameTrack::Control,
+        FrameMsgType::ControlLookupUserDevices,
+        std::vector<uint8_t>(wire.begin(), wire.end()),
+        false,
+        true,
+    };
   }
 
   // Control: online device revocation (registered users only; kicks live sessions of revoked device).

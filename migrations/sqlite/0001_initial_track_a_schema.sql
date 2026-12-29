@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS chat_members (
   joined_epoch INTEGER NOT NULL DEFAULT 1,
   join_state TEXT NOT NULL DEFAULT 'active' CHECK (join_state IN ('pending', 'active', 'kicked', 'left')),
   wrapped_epoch_key_for_devices BLOB,
+  last_read_seq INTEGER NOT NULL DEFAULT 0,
   updated_at_ms INTEGER NOT NULL,
   PRIMARY KEY (chat_id, principal_id),
   CHECK (NOT (principal_id LIKE 'g_%' AND role IN ('owner', 'admin', 'moderator')))
@@ -103,7 +104,7 @@ CREATE TABLE IF NOT EXISTS recall_events (
   chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
   target_message_id TEXT NOT NULL REFERENCES messages(message_id) ON DELETE CASCADE,
   actor_id TEXT NOT NULL CHECK (actor_id LIKE 'u_%'),
-  actor_role TEXT NOT NULL CHECK (actor_role IN ('owner', 'admin', 'moderator')),
+  actor_role TEXT NOT NULL CHECK (actor_role IN ('owner', 'admin', 'moderator', 'member')),
   reason_code INTEGER NOT NULL DEFAULT 0,
   recalled_at_ms INTEGER NOT NULL,
   tombstone_sig BLOB NOT NULL,

@@ -19,10 +19,12 @@
 #include "teleneko/client/crypto/track_b_double_ratchet.hpp"
 #include "teleneko/client/network/tls_binary_client.hpp"
 #include "teleneko/server/auth/authentication_service.hpp"
+#include "teleneko/server/network/auth_rate_limiter.hpp"
 #include "teleneko/server/network/tls_frame_gateway.hpp"
 #include "teleneko/server/network/track_isolation_router.hpp"
 #include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
 #include "teleneko/server/track_a/cas_media_storage.hpp"
+#include "teleneko/server/track_a/maintenance_runner.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 #include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
@@ -557,6 +559,319 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
 
   alice_cli.close();
   bob_cli.close();
+  io_ctx.stop();
+  server_thread.join();
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
+}
+
+TEST(ChatLoopAndHardeningTest, OnlineChatLifecycleSelfRecallMaintenanceAndRateLimiter) {
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   ("teleneko_chat_loop_" + PrefixedUuidV7::generate(EntityPrefix::ChatA).str());
+  std::filesystem::create_directories(tmp);
+
+  EphemeralTestPki pki;
+  ASSERT_TRUE(generate_ephemeral_pki(tmp, pki));
+
+  SqliteTrackAStore store((tmp / "track_a.db").string());
+  ASSERT_TRUE(store.is_open());
+  {
+    std::ifstream ifs(std::filesystem::path(TELENEKO_SOURCE_DIR) /
+                      "migrations/sqlite/0001_initial_track_a_schema.sql");
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    ASSERT_TRUE(store.apply_migrations(oss.str()).ok());
+  }
+
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  const auto tak_kp = X25519KeyPair::generate();
+  ASSERT_TRUE(store.upsert_policy(ServerPolicyRecord{true, 3600, 90, 365, 1, tak_kp.public_key, now}).ok());
+
+  auto make_user = [&](const std::string& uname, const std::string& pw) {
+    UserRecord u;
+    u.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+    u.username = uname;
+    u.password_hash = *TotpAuthenticator::hash_secret_argon2id(pw);
+    u.identity_ed25519_pub = Ed25519KeyPair::generate().public_key;
+    u.created_at_ms = now;
+    EXPECT_TRUE(store.create_user(u).ok());
+    return u.user_id;
+  };
+  const std::string alice_id = make_user("alice_loop", "alice-pw");
+  const std::string bob_id = make_user("bob_loop", "bob-pw");
+  const std::string carol_id = make_user("carol_loop", "carol-pw");
+
+  AuthenticationService auth_svc(store);
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+  CasMediaStorage cas(tmp / "media", store);
+  RamOnlyFrameForwarder track_b;
+  TrackIsolationRouter router(track_a, track_b, &cas);
+
+  asio::io_context io_ctx;
+  TlsGatewayConfig gcfg;
+  gcfg.bind_address = "127.0.0.1";
+  gcfg.port = 0;
+  gcfg.cert_chain_pem_path = pki.server_cert_pem.string();
+  gcfg.private_key_pem_path = pki.server_key_pem.string();
+  gcfg.auth_rate_limit.max_failures = 3;
+  gcfg.auth_rate_limit.window_ms = 60'000;
+  gcfg.auth_rate_limit.lockout_ms = 60'000;
+
+  TlsFrameGateway gateway(io_ctx, gcfg, store, auth_svc, track_a, track_b, router);
+  const uint16_t port = gateway.bound_port();
+  gateway.start();
+  std::thread server_thread([&io_ctx]() { io_ctx.run(); });
+
+  TlsClientConfig ccfg;
+  ccfg.ca_bundle_pem_path = pki.ca_cert_pem.string();
+  ccfg.verify_peer = true;
+
+  TlsBinaryClient alice_cli(ccfg);
+  TlsBinaryClient bob_cli(ccfg);
+  std::string err;
+  ASSERT_TRUE(alice_cli.connect("127.0.0.1", port, &err)) << err;
+  ASSERT_TRUE(bob_cli.connect("127.0.0.1", port, &err)) << err;
+
+  const auto alice_sign = Ed25519KeyPair::generate();
+  const auto bob_sign = Ed25519KeyPair::generate();
+  const auto alice_dh = X25519KeyPair::generate();
+  const auto bob_dh = X25519KeyPair::generate();
+  const auto alice_login = alice_cli.login("alice_loop", "alice-pw", "", "", "alice-pc",
+                                           alice_sign.public_key, alice_dh.public_key);
+  const auto bob_login = bob_cli.login("bob_loop", "bob-pw", "", "", "bob-pc",
+                                       bob_sign.public_key, bob_dh.public_key);
+  ASSERT_TRUE(alice_login.has_value());
+  ASSERT_TRUE(bob_login.has_value());
+
+  // 1. ControlLookupUserDevices: Alice looks up Bob by username and sees Bob's online device pubkeys.
+  {
+    teleneko::proto::control::UserDeviceLookupRequest req;
+    req.set_username("bob_loop");
+    std::string wire;
+    ASSERT_TRUE(req.SerializeToString(&wire));
+    ASSERT_TRUE(alice_cli.send_frame(
+        FrameTrack::Control, FrameMsgType::ControlLookupUserDevices,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size())));
+    const auto f = alice_cli.read_frame();
+    ASSERT_TRUE(f.has_value());
+    ASSERT_EQ(f->header.msg_type, FrameMsgType::ControlLookupUserDevices);
+    teleneko::proto::control::UserDeviceLookupResponse resp;
+    ASSERT_TRUE(resp.ParseFromArray(f->payload.data(), static_cast<int>(f->payload.size())));
+    EXPECT_EQ(resp.user_id(), bob_id);
+    ASSERT_EQ(resp.devices_size(), 1);
+    EXPECT_EQ(resp.devices(0).device_id(), bob_login->device_id());
+    EXPECT_TRUE(resp.devices(0).is_online());
+  }
+
+  // 2. TrackACreateChat: Alice creates a Track A group with Bob online.
+  std::string created_chat_id;
+  {
+    teleneko::proto::track_a::CreateChatRequest req;
+    req.set_chat_type("group");
+    req.set_title("OnlineGroup");
+    req.add_initial_member_ids(bob_id);
+    std::string wire;
+    ASSERT_TRUE(req.SerializeToString(&wire));
+    ASSERT_TRUE(alice_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackACreateChat,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size())));
+    const auto f = alice_cli.read_frame();
+    ASSERT_TRUE(f.has_value());
+    ASSERT_EQ(f->header.msg_type, FrameMsgType::TrackACreateChat);
+    teleneko::proto::track_a::CreateChatResponse resp;
+    ASSERT_TRUE(resp.ParseFromArray(f->payload.data(), static_cast<int>(f->payload.size())));
+    created_chat_id = resp.chat_id();
+    EXPECT_EQ(resp.current_epoch(), 1U);
+    EXPECT_FALSE(resp.my_wrapped_epoch_key_for_devices().empty());
+  }
+
+  // 3. TrackAListChats & TrackAListMembers: Bob discovers the chat + sealed epoch key + members.
+  {
+    ASSERT_TRUE(bob_cli.send_frame(FrameTrack::TrackA, FrameMsgType::TrackAListChats, {}));
+    const auto f = bob_cli.read_frame();
+    ASSERT_TRUE(f.has_value());
+    ASSERT_EQ(f->header.msg_type, FrameMsgType::TrackAListChats);
+    teleneko::proto::track_a::ListChatsResponse resp;
+    ASSERT_TRUE(resp.ParseFromArray(f->payload.data(), static_cast<int>(f->payload.size())));
+    ASSERT_EQ(resp.chats_size(), 1);
+    EXPECT_EQ(resp.chats(0).chat_id(), created_chat_id);
+    EXPECT_EQ(resp.chats(0).my_role(), "member");
+    EXPECT_FALSE(resp.chats(0).wrapped_epoch_key_for_devices().empty());
+
+    teleneko::proto::track_a::ListMembersRequest mreq;
+    mreq.set_chat_id(created_chat_id);
+    std::string mwire;
+    ASSERT_TRUE(mreq.SerializeToString(&mwire));
+    ASSERT_TRUE(bob_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAListMembers,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(mwire.data()), mwire.size())));
+    const auto mf = bob_cli.read_frame();
+    ASSERT_TRUE(mf.has_value());
+    ASSERT_EQ(mf->header.msg_type, FrameMsgType::TrackAListMembers);
+    teleneko::proto::track_a::ListMembersResponse mresp;
+    ASSERT_TRUE(mresp.ParseFromArray(mf->payload.data(), static_cast<int>(mf->payload.size())));
+    EXPECT_EQ(mresp.members_size(), 2);
+  }
+
+  // 4. Bob (normal Member) sends a message -> Alice advances read cursor -> Bob self-recalls!
+  const std::string bob_msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  {
+    TrackAEpochState bob_epoch(created_chat_id, 1, SecureByteBuffer::random(32));
+    const std::string body = "Bob normal member message";
+    const auto env = bob_epoch.seal_message(
+        bob_msg_id, 1,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(body.data()), body.size()),
+        tak_kp.public_key);
+    ASSERT_TRUE(env.has_value());
+    teleneko::proto::track_a::SendMessageRequest sreq;
+    sreq.set_chat_id(created_chat_id);
+    sreq.set_message_id(bob_msg_id);
+    sreq.set_epoch(1);
+    sreq.set_created_at_ms(now);
+    auto* pe = sreq.mutable_envelope();
+    pe->set_ciphertext(env->ciphertext.data(), env->ciphertext.size());
+    pe->set_content_nonce(env->content_nonce.data(), env->content_nonce.size());
+    pe->set_wrapped_dek_group(env->wrapped_dek_group.data(), env->wrapped_dek_group.size());
+    pe->set_group_wrap_nonce(env->group_wrap_nonce.data(), env->group_wrap_nonce.size());
+    pe->set_wrapped_dek_audit(env->wrapped_dek_audit.data(), env->wrapped_dek_audit.size());
+    pe->set_audit_key_version(1);
+    const auto pre = canonical_track_a_message_payload(
+        created_chat_id, bob_msg_id, bob_id, bob_login->device_id(), 1, now, env->ciphertext,
+        env->content_nonce, env->wrapped_dek_group, env->group_wrap_nonce,
+        env->wrapped_dek_audit, 1, {});
+    const auto sig = ed25519_sign(pre, bob_sign.secret_key);
+    ASSERT_TRUE(sig.has_value());
+    sreq.set_sig_sender(sig->data(), sig->size());
+    std::string swire;
+    ASSERT_TRUE(sreq.SerializeToString(&swire));
+    ASSERT_TRUE(bob_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackASendMessage,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(swire.data()), swire.size())));
+    ASSERT_EQ(bob_cli.read_frame()->header.msg_type, FrameMsgType::TrackASendMessageAck);
+    ASSERT_EQ(alice_cli.read_frame()->header.msg_type, FrameMsgType::TrackAMessagePush);
+
+    // Alice updates read cursor to seq 1
+    teleneko::proto::track_a::ReadCursorUpdateRequest rc_req;
+    rc_req.set_chat_id(created_chat_id);
+    rc_req.set_last_read_seq(1);
+    std::string rc_wire;
+    ASSERT_TRUE(rc_req.SerializeToString(&rc_wire));
+    ASSERT_TRUE(alice_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAReadCursorUpdate,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rc_wire.data()), rc_wire.size())));
+    ASSERT_EQ(alice_cli.read_frame()->header.msg_type, FrameMsgType::ControlHeartbeat);
+
+    // Alice sets announcement and pins message; Bob receives live push for both
+    teleneko::proto::track_a::AnnouncementSetRequest ann_req;
+    ann_req.set_chat_id(created_chat_id);
+    ann_req.set_announcement_blob("Welcome!");
+    std::string ann_wire;
+    ASSERT_TRUE(ann_req.SerializeToString(&ann_wire));
+    ASSERT_TRUE(alice_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAAnnouncementSet,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(ann_wire.data()), ann_wire.size())));
+    ASSERT_EQ(alice_cli.read_frame()->header.msg_type, FrameMsgType::TrackAAnnouncementSet);
+    ASSERT_EQ(bob_cli.read_frame()->header.msg_type, FrameMsgType::TrackAAnnouncementSet);
+
+    teleneko::proto::track_a::PinToggleRequest pin_req;
+    pin_req.set_chat_id(created_chat_id);
+    pin_req.set_message_id(bob_msg_id);
+    pin_req.set_pinned(true);
+    std::string pin_wire;
+    ASSERT_TRUE(pin_req.SerializeToString(&pin_wire));
+    ASSERT_TRUE(alice_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAPinToggle,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(pin_wire.data()), pin_wire.size())));
+    ASSERT_EQ(alice_cli.read_frame()->header.msg_type, FrameMsgType::TrackAPinToggle);
+    ASSERT_EQ(bob_cli.read_frame()->header.msg_type, FrameMsgType::TrackAPinToggle);
+
+    // Bob (normal member) self-recalls his own message -> succeeds & pushes tombstone to Alice!
+    teleneko::proto::track_a::RecallMessageRequest rec_req;
+    rec_req.set_chat_id(created_chat_id);
+    rec_req.set_target_message_id(bob_msg_id);
+    rec_req.set_reason_code(0);
+    std::string rec_wire;
+    ASSERT_TRUE(rec_req.SerializeToString(&rec_wire));
+    ASSERT_TRUE(bob_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackARecallRequest,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rec_wire.data()), rec_wire.size())));
+    ASSERT_EQ(bob_cli.read_frame()->header.msg_type, FrameMsgType::TrackARecallTombstone);
+    ASSERT_EQ(alice_cli.read_frame()->header.msg_type, FrameMsgType::TrackARecallTombstone);
+  }
+
+  // 5. Online invite + kick Carol -> rotates epoch to 2 and pushes TrackAEpochRotate to Bob!
+  {
+    teleneko::proto::track_a::InviteMemberRequest inv;
+    inv.set_chat_id(created_chat_id);
+    inv.set_target_principal_id(carol_id);
+    inv.set_role("member");
+    std::string iwire;
+    ASSERT_TRUE(inv.SerializeToString(&iwire));
+    ASSERT_TRUE(alice_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAInviteMember,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(iwire.data()), iwire.size())));
+    ASSERT_EQ(alice_cli.read_frame()->header.msg_type, FrameMsgType::TrackAInviteMember);
+
+    teleneko::proto::track_a::KickMemberRequest kick;
+    kick.set_chat_id(created_chat_id);
+    kick.set_target_principal_id(carol_id);
+    std::string kwire;
+    ASSERT_TRUE(kick.SerializeToString(&kwire));
+    ASSERT_TRUE(alice_cli.send_frame(
+        FrameTrack::TrackA, FrameMsgType::TrackAKickMember,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kwire.data()), kwire.size())));
+    ASSERT_EQ(alice_cli.read_frame()->header.msg_type, FrameMsgType::TrackAEpochRotate);
+    const auto bob_rot = bob_cli.read_frame();
+    ASSERT_TRUE(bob_rot.has_value());
+    ASSERT_EQ(bob_rot->header.msg_type, FrameMsgType::TrackAEpochRotate);
+    teleneko::proto::track_a::EpochRotateEvent ev;
+    ASSERT_TRUE(ev.ParseFromArray(bob_rot->payload.data(), static_cast<int>(bob_rot->payload.size())));
+    EXPECT_EQ(ev.new_epoch(), 2U);
+    EXPECT_EQ(ev.kicked_principal_id(), carol_id);
+  }
+
+  // 6. Batch 2: Background TrackAMaintenanceRunner seals automated Merkle checkpoint.
+  {
+    TrackAMaintenanceRunner maint(store, track_a, cas);
+    const auto rep = maint.run_once(now + 1000);
+    EXPECT_EQ(rep.chats_scanned, 1U);
+    EXPECT_EQ(rep.checkpoints_created, 1U);
+  }
+
+  // 7. Batch 2: AuthRateLimiter blocks after 3 failed login attempts with ProtocolErrorCode::RateLimited.
+  {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      TlsBinaryClient bad_cli(ccfg);
+      ASSERT_TRUE(bad_cli.connect("127.0.0.1", port, &err)) << err;
+      teleneko::proto::control::LoginRequest lreq;
+      lreq.set_username("carol_loop");
+      lreq.set_password_proof("wrong-password");
+      lreq.set_device_name("brute");
+      std::string lwire;
+      ASSERT_TRUE(lreq.SerializeToString(&lwire));
+      ASSERT_TRUE(bad_cli.send_frame(
+          FrameTrack::Control, FrameMsgType::ControlLoginRequest,
+          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(lwire.data()), lwire.size())));
+      const auto resp = bad_cli.read_frame();
+      ASSERT_TRUE(resp.has_value());
+      ASSERT_EQ(resp->header.msg_type, FrameMsgType::ControlError);
+      teleneko::proto::control::ErrorResponse er;
+      ASSERT_TRUE(er.ParseFromArray(resp->payload.data(), static_cast<int>(resp->payload.size())));
+      if (attempt < 3) {
+        EXPECT_EQ(er.error_code(), static_cast<uint32_t>(ProtocolErrorCode::AuthenticationFailed));
+      } else {
+        EXPECT_EQ(er.error_code(), static_cast<uint32_t>(ProtocolErrorCode::RateLimited));
+      }
+      bad_cli.close();
+    }
+  }
+
+  alice_cli.close();
+  bob_cli.close();
+  asio::post(io_ctx, [&gateway]() { gateway.stop(); });
   io_ctx.stop();
   server_thread.join();
 

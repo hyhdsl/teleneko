@@ -43,6 +43,12 @@ bool load_server_config_toml(const std::filesystem::path& path,
   if (auto v = parsed.get_u16("tls.port")) out_cfg.tls_port = *v;
   if (auto v = parsed.get_string("tls.cert_pem")) out_cfg.tls_cert_pem = *v;
   if (auto v = parsed.get_string("tls.key_pem")) out_cfg.tls_key_pem = *v;
+  if (auto v = parsed.get_u32("tls.auth_timeout_sec")) out_cfg.tls_auth_timeout_sec = *v;
+  if (auto v = parsed.get_u32("tls.idle_timeout_sec")) out_cfg.tls_idle_timeout_sec = *v;
+
+  // [maintenance] section for automated Track A retention pruning & Merkle checkpoints.
+  if (auto v = parsed.get_bool("maintenance.enabled")) out_cfg.maintenance_enabled = *v;
+  if (auto v = parsed.get_u32("maintenance.interval_sec")) out_cfg.maintenance_interval_sec = *v;
 
   // [control_plane] section for the HTTP/1.1 review & MCP server.
   if (auto v = parsed.get_string("control_plane.bind")) out_cfg.control_bind = *v;

@@ -51,3 +51,23 @@ message Heartbeat {
   int64 client_time_ms = 1;
   uint64 seq = 2;
 }
+
+// Lookup active registered devices & public keys for a user (used before Track B bind or group key sealing).
+message UserDeviceLookupRequest {
+  string user_id = 1;            // Optional canonical u_<uuidv7>
+  string username = 2;           // Optional unique username fallback when user_id is empty
+}
+
+message UserDevicePublicInfo {
+  string device_id = 1;          // d_<uuidv7>
+  string device_name = 2;
+  bytes sign_ed25519_pub = 3;    // 32 bytes
+  bytes dh_x25519_pub = 4;       // 32 bytes
+  bool is_online = 5;
+}
+
+message UserDeviceLookupResponse {
+  string user_id = 1;            // u_<uuidv7>
+  string username = 2;
+  repeated UserDevicePublicInfo devices = 3;
+}

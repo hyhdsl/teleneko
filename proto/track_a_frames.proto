@@ -95,3 +95,95 @@ message MerkleCheckpointPayload {
   int64 created_at_ms = 9;
   bytes server_sig = 10;
 }
+
+message ListChatsRequest {}
+
+message ChatSummaryItem {
+  string chat_id = 1;            // c_<uuidv7>
+  string chat_type = 2;          // direct | group | public_channel | private_room
+  string title = 3;
+  uint64 current_epoch = 4;
+  uint64 latest_chat_seq = 5;
+  uint64 last_read_seq = 6;
+  uint64 unread_count = 7;
+  string my_role = 8;
+  uint64 my_permission_mask = 9;
+  bytes wrapped_epoch_key_for_devices = 10;
+  string announcement_id = 11;
+  bytes announcement_blob = 12;
+}
+
+message ListChatsResponse {
+  repeated ChatSummaryItem chats = 1;
+}
+
+message ListMembersRequest {
+  string chat_id = 1;            // c_<uuidv7>
+}
+
+message ChatMemberItem {
+  string principal_id = 1;       // u_<uuidv7> or g_<uuidv7>
+  string role = 2;
+  uint64 permission_mask = 3;
+  uint64 joined_epoch = 4;
+  uint64 last_read_seq = 5;
+}
+
+message ListMembersResponse {
+  string chat_id = 1;
+  repeated ChatMemberItem members = 2;
+}
+
+message CreateChatRequest {
+  string chat_type = 1;          // direct | group | public_channel | private_room
+  string title = 2;
+  repeated string initial_member_ids = 3;
+}
+
+message CreateChatResponse {
+  string chat_id = 1;            // c_<uuidv7>
+  uint64 current_epoch = 2;
+  bytes my_wrapped_epoch_key_for_devices = 3;
+}
+
+message InviteMemberRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  string target_principal_id = 2;// u_<uuidv7> or g_<uuidv7>
+  string role = 3;               // member | moderator | admin | guest
+}
+
+message InviteMemberResponse {
+  string chat_id = 1;
+  string target_principal_id = 2;
+  string assigned_role = 3;
+}
+
+message KickMemberRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  string target_principal_id = 2;// u_<uuidv7> or g_<uuidv7>
+}
+
+message EpochRotateEvent {
+  string chat_id = 1;            // c_<uuidv7>
+  uint64 new_epoch = 2;
+  string kicked_principal_id = 3;
+  int64 rotated_at_ms = 4;
+}
+
+message AnnouncementSetRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  string announcement_id = 2;
+  bytes announcement_blob = 3;
+  bytes announcement_sig = 4;
+}
+
+message PinToggleRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  string message_id = 2;         // m_<uuidv7>
+  bool pinned = 3;
+}
+
+message ReadCursorUpdateRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  uint64 last_read_seq = 2;
+}

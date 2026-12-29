@@ -38,6 +38,7 @@
 #include "teleneko/server/storage/mysql/mysql_track_a_store.hpp"
 #include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
 #include "teleneko/server/track_a/cas_media_storage.hpp"
+#include "teleneko/server/track_a/maintenance_runner.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 #include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
@@ -352,24 +353,56 @@ int main(int argc, char** argv) {
   teleneko::server::api::ReviewHttpApi review_api(*store, track_a);
 
   asio::io_context io_ctx;
-  teleneko::server::network::TlsGatewayConfig gcfg{
-      cfg.tls_bind, cfg.tls_port, cfg.tls_cert_pem, cfg.tls_key_pem};
+  teleneko::server::network::TlsGatewayConfig gcfg;
+  gcfg.bind_address = cfg.tls_bind;
+  gcfg.port = cfg.tls_port;
+  gcfg.cert_chain_pem_path = cfg.tls_cert_pem;
+  gcfg.private_key_pem_path = cfg.tls_key_pem;
+  gcfg.auth_timeout_sec = cfg.tls_auth_timeout_sec;
+  gcfg.idle_timeout_sec = cfg.tls_idle_timeout_sec;
   teleneko::server::network::TlsFrameGateway gateway(
       io_ctx, gcfg, *store, auth_svc, track_a, track_b, router);
 
-  teleneko::server::api::ControlPlaneHttpConfig hcfg{
-      cfg.control_bind,
-      cfg.control_port,
-      cfg.control_bearer_token,
-      cfg.control_tls_cert_pem,
-      cfg.control_tls_key_pem,
-  };
+  teleneko::server::api::ControlPlaneHttpConfig hcfg;
+  hcfg.bind_address = cfg.control_bind;
+  hcfg.port = cfg.control_port;
+  hcfg.bearer_token = cfg.control_bearer_token;
+  hcfg.tls_cert_pem_path = cfg.control_tls_cert_pem;
+  hcfg.tls_key_pem_path = cfg.control_tls_key_pem;
   teleneko::server::api::ControlPlaneHttpServer control_http(io_ctx, hcfg, review_api, mcp_adapter);
+
+  // Optional periodic Track A background maintenance (retention prune + CAS GC + Merkle checkpoints).
+  teleneko::server::track_a::TrackAMaintenanceRunner maintenance(*store, track_a, cas);
+  asio::steady_timer maint_timer(io_ctx);
+  bool maint_running = cfg.maintenance_enabled && cfg.maintenance_interval_sec > 0;
+  std::function<void()> schedule_maintenance;
+  schedule_maintenance = [&]() {
+    if (!maint_running) return;
+    maint_timer.expires_after(std::chrono::seconds(cfg.maintenance_interval_sec));
+    maint_timer.async_wait([&](const asio::error_code& ec) {
+      if (ec || !maint_running) return;
+      const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+      const auto rep = maintenance.run_once(now);
+      logger.info("maintenance", "cycle_completed",
+                  {{"chats_scanned", rep.chats_scanned},
+                   {"pruned_messages", rep.pruned_messages},
+                   {"pruned_media_blobs", rep.pruned_media_blobs},
+                   {"checkpoints_created", rep.checkpoints_created}});
+      schedule_maintenance();
+    });
+  };
+  if (maint_running) {
+    schedule_maintenance();
+  }
 
   // Wire SIGINT/SIGTERM handler to trigger graceful Track B shutdown-wipe before stopping io_ctx.
   asio::signal_set signals(io_ctx, SIGINT, SIGTERM);
   signals.async_wait([&](const asio::error_code&, int signo) {
     logger.info("daemon", "graceful_shutdown_started", {{"signal", signo}});
+    maint_running = false;
+    maint_timer.cancel();
     gateway.stop();  // Broadcasts TrackBShutdownWipe to all online Track B peers
     control_http.stop();
     io_ctx.stop();

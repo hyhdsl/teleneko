@@ -33,6 +33,7 @@ struct ControlPlaneHttpConfig {
   std::string bearer_token;                ///< Optional static Bearer token required on `/v1/review/*` and `/mcp`.
   std::string tls_cert_pem_path;           ///< Optional PEM certificate chain to enable HTTPS (TLS 1.3) on control plane.
   std::string tls_key_pem_path;            ///< Optional PEM private key paired with `tls_cert_pem_path`.
+  uint32_t request_timeout_sec = 15;       ///< Max seconds to receive & respond to an HTTP/HTTPS request (anti-Slowloris).
 };
 
 /**
@@ -131,6 +132,7 @@ class ControlPlaneHttpServer {
   McpServerAdapter& mcp_adapter_;               ///< Track A MCP JSON-RPC 2.0 adapter.
   std::string bearer_token_;                    ///< Optional static Bearer token for control-plane authentication.
   std::unique_ptr<asio::ssl::context> ssl_ctx_; ///< Optional TLS 1.3 context when HTTPS is configured.
+  uint32_t request_timeout_sec_ = 15;           ///< Per-connection HTTP request timeout in seconds.
   bool running_ = false;                        ///< True while `accept_loop()` is active.
 };
 

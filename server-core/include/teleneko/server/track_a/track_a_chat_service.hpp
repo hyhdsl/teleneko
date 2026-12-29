@@ -175,6 +175,65 @@ class TrackAChatService {
       std::string_view chat_id,
       std::string_view requester_principal_id);
 
+  /// @brief Lists all active Track A chats joined by @p principal_id with read cursors & epoch keys.
+  storage::StorageResult<std::vector<storage::ChatSummaryRecord>> list_chats_for_principal(
+      std::string_view principal_id);
+
+  /// @brief Lists active members in @p chat_id if @p requester_principal_id is an active member.
+  storage::StorageResult<std::vector<storage::ChatMemberRecord>> list_chat_members(
+      std::string_view chat_id,
+      std::string_view requester_principal_id);
+
+  /// @brief Creates a new Track A chat online, assigns creator as Owner, and seals epoch 1 key.
+  storage::StorageResult<storage::ChatSummaryRecord> create_chat_online(
+      std::string_view creator_user_id,
+      std::string_view chat_type,
+      std::string_view title,
+      const std::vector<std::string>& initial_member_ids,
+      int64_t now_ms);
+
+  /// @brief Adds/invites a user or guest to @p chat_id (requires `InviteMembers` permission).
+  storage::StorageResult<storage::ChatMemberRecord> invite_member(
+      std::string_view chat_id,
+      std::string_view actor_user_id,
+      std::string_view target_principal_id,
+      shared::identity::ChatRole role,
+      int64_t now_ms);
+
+  /// @brief Updates the signed chat announcement banner (requires `UpdateAnnouncement` permission).
+  storage::StorageStatus set_announcement(
+      std::string_view chat_id,
+      std::string_view actor_user_id,
+      std::string_view announcement_id,
+      const std::vector<uint8_t>& blob,
+      const std::vector<uint8_t>& sig,
+      int64_t now_ms);
+
+  /// @brief Pins or unpins a Track A message (requires `PinMessage` permission).
+  storage::StorageStatus toggle_pin(
+      std::string_view chat_id,
+      std::string_view actor_user_id,
+      std::string_view message_id,
+      bool pinned,
+      int64_t now_ms);
+
+  /// @brief Monotonically advances caller's `last_read_seq` read cursor in @p chat_id.
+  storage::StorageStatus update_read_cursor(
+      std::string_view chat_id,
+      std::string_view principal_id,
+      uint64_t last_read_seq,
+      int64_t now_ms);
+
+  /// @brief Looks up a registered user's active device public keys by `user_id` or `username`.
+  struct UserDeviceLookupResult {
+    std::string user_id;
+    std::string username;
+    std::vector<storage::DeviceRecord> devices;
+  };
+  storage::StorageResult<UserDeviceLookupResult> lookup_user_devices(
+      std::string_view user_id,
+      std::string_view username);
+
   /**
    * @brief Appends a hash-chained tamper-evident entry to `audit_logs`.
    *

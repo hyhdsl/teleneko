@@ -37,6 +37,7 @@ enum class ProtocolErrorCode : uint32_t {
   Forbidden = 403,               ///< RBAC permission denied or audit API queried with Track B `s_*`.
   NotFound = 404,                ///< Requested chat, message, media blob, or checkpoint does not exist.
   RetentionExpiredGone = 410,    ///< Cursor or media older than `effective_cutoff_ms` (HTTP 410 Gone).
+  RateLimited = 429,             ///< Too many failed authentication or control requests (HTTP 429).
   TrackBPeerOffline = 5001,      ///< Track B peer is offline; Track B frames are never queued to disk.
   TrackBBackpressureFull = 5002, ///< Track B bounded RAM queue is full; frame dropped/rejected.
   TrackBGuestForbidden = 5003,   ///< Guest principals (`g_*`) are strictly forbidden on Track B.
@@ -66,6 +67,7 @@ constexpr std::string_view error_code_name(ProtocolErrorCode code) noexcept {
     case ProtocolErrorCode::Forbidden: return "FORBIDDEN";
     case ProtocolErrorCode::NotFound: return "NOT_FOUND";
     case ProtocolErrorCode::RetentionExpiredGone: return "RETENTION_EXPIRED_GONE";
+    case ProtocolErrorCode::RateLimited: return "RATE_LIMITED";
     case ProtocolErrorCode::TrackBPeerOffline: return "TRACK_B_PEER_OFFLINE";
     case ProtocolErrorCode::TrackBBackpressureFull: return "TRACK_B_BACKPRESSURE_FULL";
     case ProtocolErrorCode::TrackBGuestForbidden: return "TRACK_B_GUEST_FORBIDDEN";

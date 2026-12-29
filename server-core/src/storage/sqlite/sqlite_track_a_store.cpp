@@ -543,7 +543,8 @@ StorageResult<ChatMemberRecord> SqliteTrackAStore::find_chat_member(std::string_
   StmtGuard g;
   const char* sql =
       "SELECT chat_id, principal_id, role, permission_mask, joined_epoch, join_state, "
-      "wrapped_epoch_key_for_devices, updated_at_ms FROM chat_members WHERE chat_id = ? AND principal_id = ?";
+      "wrapped_epoch_key_for_devices, updated_at_ms, last_read_seq "
+      "FROM chat_members WHERE chat_id = ? AND principal_id = ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<ChatMemberRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -561,6 +562,7 @@ StorageResult<ChatMemberRecord> SqliteTrackAStore::find_chat_member(std::string_
   m.join_state = col_text(g.stmt, 5);
   m.wrapped_epoch_key_for_devices = col_blob(g.stmt, 6);
   m.updated_at_ms = sqlite3_column_int64(g.stmt, 7);
+  m.last_read_seq = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 8));
   return StorageResult<ChatMemberRecord>::success(std::move(m));
 }
 
@@ -570,7 +572,7 @@ StorageResult<std::vector<ChatMemberRecord>> SqliteTrackAStore::list_active_chat
   StmtGuard g;
   const char* sql =
       "SELECT chat_id, principal_id, role, permission_mask, joined_epoch, join_state, "
-      "wrapped_epoch_key_for_devices, updated_at_ms FROM chat_members "
+      "wrapped_epoch_key_for_devices, updated_at_ms, last_read_seq FROM chat_members "
       "WHERE chat_id = ? AND join_state = 'active'";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<std::vector<ChatMemberRecord>>::failure(
@@ -588,9 +590,137 @@ StorageResult<std::vector<ChatMemberRecord>> SqliteTrackAStore::list_active_chat
     m.join_state = col_text(g.stmt, 5);
     m.wrapped_epoch_key_for_devices = col_blob(g.stmt, 6);
     m.updated_at_ms = sqlite3_column_int64(g.stmt, 7);
+    m.last_read_seq = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 8));
     members.push_back(std::move(m));
   }
   return StorageResult<std::vector<ChatMemberRecord>>::success(std::move(members));
+}
+
+StorageResult<std::vector<ChatSummaryRecord>> SqliteTrackAStore::list_chats_for_principal(
+    std::string_view principal_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT c.chat_id, c.chat_type, c.title, c.current_epoch, c.retention_days_override, "
+      "c.announcement_id, c.announcement_blob, c.announcement_sig, c.created_at_ms, "
+      "m.role, m.permission_mask, m.joined_epoch, m.join_state, m.wrapped_epoch_key_for_devices, "
+      "m.updated_at_ms, m.last_read_seq, "
+      "COALESCE((SELECT MAX(msg.chat_seq) FROM messages msg WHERE msg.chat_id = c.chat_id), 0) "
+      "FROM chat_members m JOIN chats c ON c.chat_id = m.chat_id "
+      "WHERE m.principal_id = ? AND m.join_state = 'active' ORDER BY c.created_at_ms DESC";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::vector<ChatSummaryRecord>>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, principal_id);
+  std::vector<ChatSummaryRecord> out;
+  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    ChatSummaryRecord s;
+    s.chat.chat_id = col_text(g.stmt, 0);
+    s.chat.chat_type = col_text(g.stmt, 1);
+    s.chat.title = col_text(g.stmt, 2);
+    s.chat.current_epoch = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 3));
+    if (sqlite3_column_type(g.stmt, 4) != SQLITE_NULL) {
+      s.chat.retention_days_override = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 4));
+    }
+    if (sqlite3_column_type(g.stmt, 5) != SQLITE_NULL) {
+      s.chat.announcement_id = col_text(g.stmt, 5);
+    }
+    s.chat.announcement_blob = col_blob(g.stmt, 6);
+    s.chat.announcement_sig = col_blob(g.stmt, 7);
+    s.chat.created_at_ms = sqlite3_column_int64(g.stmt, 8);
+    s.membership.chat_id = s.chat.chat_id;
+    s.membership.principal_id = std::string(principal_id);
+    s.membership.role = parse_role(col_text(g.stmt, 9));
+    s.membership.permission_mask = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 10));
+    s.membership.joined_epoch = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 11));
+    s.membership.join_state = col_text(g.stmt, 12);
+    s.membership.wrapped_epoch_key_for_devices = col_blob(g.stmt, 13);
+    s.membership.updated_at_ms = sqlite3_column_int64(g.stmt, 14);
+    s.membership.last_read_seq = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 15));
+    s.latest_chat_seq = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 16));
+    out.push_back(std::move(s));
+  }
+  return StorageResult<std::vector<ChatSummaryRecord>>::success(std::move(out));
+}
+
+StorageResult<std::vector<ChatRecord>> SqliteTrackAStore::list_all_chats(uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, "
+      "announcement_id, announcement_blob, announcement_sig, created_at_ms "
+      "FROM chats ORDER BY created_at_ms ASC LIMIT ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::vector<ChatRecord>>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  sqlite3_bind_int64(g.stmt, 1, limit);
+  std::vector<ChatRecord> out;
+  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    ChatRecord c;
+    c.chat_id = col_text(g.stmt, 0);
+    c.chat_type = col_text(g.stmt, 1);
+    c.title = col_text(g.stmt, 2);
+    c.current_epoch = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 3));
+    if (sqlite3_column_type(g.stmt, 4) != SQLITE_NULL) {
+      c.retention_days_override = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 4));
+    }
+    if (sqlite3_column_type(g.stmt, 5) != SQLITE_NULL) {
+      c.announcement_id = col_text(g.stmt, 5);
+    }
+    c.announcement_blob = col_blob(g.stmt, 6);
+    c.announcement_sig = col_blob(g.stmt, 7);
+    c.created_at_ms = sqlite3_column_int64(g.stmt, 8);
+    out.push_back(std::move(c));
+  }
+  return StorageResult<std::vector<ChatRecord>>::success(std::move(out));
+}
+
+StorageStatus SqliteTrackAStore::update_member_read_cursor(std::string_view chat_id,
+                                                           std::string_view principal_id,
+                                                           uint64_t last_read_seq,
+                                                           int64_t updated_at_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "UPDATE chat_members SET last_read_seq = MAX(last_read_seq, ?), updated_at_ms = ? "
+      "WHERE chat_id = ? AND principal_id = ? AND join_state = 'active'";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(last_read_seq));
+  sqlite3_bind_int64(g.stmt, 2, updated_at_ms);
+  bind_text(g.stmt, 3, chat_id);
+  bind_text(g.stmt, 4, principal_id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::Forbidden, "active chat membership not found");
+  }
+  return StorageStatus::success();
+}
+
+StorageResult<std::pair<std::string, int64_t>> SqliteTrackAStore::find_message_sender(
+    std::string_view chat_id,
+    std::string_view message_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT sender_id, created_at_ms FROM messages WHERE chat_id = ? AND message_id = ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::pair<std::string, int64_t>>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, chat_id);
+  bind_text(g.stmt, 2, message_id);
+  if (sqlite3_step(g.stmt) != SQLITE_ROW) {
+    return StorageResult<std::pair<std::string, int64_t>>::failure(
+        ProtocolErrorCode::NotFound, "message not found");
+  }
+  return StorageResult<std::pair<std::string, int64_t>>::success(
+      std::make_pair(col_text(g.stmt, 0), sqlite3_column_int64(g.stmt, 1)));
 }
 
 StorageResult<uint64_t> SqliteTrackAStore::increment_chat_epoch(std::string_view chat_id) {
