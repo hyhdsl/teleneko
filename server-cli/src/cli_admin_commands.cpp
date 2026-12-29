@@ -913,6 +913,124 @@ CliExitCode run_cmd_chat_set_slow_mode(const ChatSetSlowModeOptions& opts,
   return CliExitCode::Ok;
 }
 
+namespace {
+
+nlohmann::json chat_policy_to_json(std::string_view chat_id,
+                                   const server::storage::ChatPolicyRecord& p) {
+  nlohmann::json j = {
+      {"chat_id", std::string(chat_id)},
+      {"slow_mode_max_msgs_per_min", p.slow_mode_max_msgs_per_min},
+      {"allow_media_upload", p.allow_media_upload},
+      {"allow_member_invite", p.allow_member_invite},
+      {"extra_policy_json", p.extra_policy_json},
+  };
+  if (p.retention_days_override.has_value()) {
+    j["retention_days_override"] = *p.retention_days_override;
+  } else {
+    j["retention_days_override"] = nullptr;
+  }
+  if (p.mention_all_daily_limit_override.has_value()) {
+    j["mention_all_daily_limit_override"] = *p.mention_all_daily_limit_override;
+  } else {
+    j["mention_all_daily_limit_override"] = nullptr;
+  }
+  if (p.allow_guests_override.has_value()) {
+    j["allow_guests_override"] = *p.allow_guests_override;
+  } else {
+    j["allow_guests_override"] = nullptr;
+  }
+  return j;
+}
+
+void print_chat_policy_text(std::ostream& out,
+                            std::string_view chat_id,
+                            const server::storage::ChatPolicyRecord& p) {
+  out << "chat_id: " << chat_id << "\n"
+      << "retention_days_override: "
+      << (p.retention_days_override.has_value() ? std::to_string(*p.retention_days_override)
+                                                : "inherit")
+      << "\n"
+      << "slow_mode_max_msgs_per_min: " << p.slow_mode_max_msgs_per_min << "\n"
+      << "mention_all_daily_limit_override: "
+      << (p.mention_all_daily_limit_override.has_value()
+              ? std::to_string(*p.mention_all_daily_limit_override)
+              : "inherit")
+      << "\n"
+      << "allow_guests_override: "
+      << (p.allow_guests_override.has_value() ? (*p.allow_guests_override ? "true" : "false")
+                                              : "inherit")
+      << "\n"
+      << "allow_media_upload: " << (p.allow_media_upload ? "true" : "false") << "\n"
+      << "allow_member_invite: " << (p.allow_member_invite ? "true" : "false") << "\n"
+      << "extra_policy_json: " << p.extra_policy_json << "\n";
+}
+
+}  // namespace
+
+CliExitCode run_cmd_chat_policy_show(const ChatPolicyShowOptions& opts,
+                                     const OutputStyle& style,
+                                     std::ostream& out,
+                                     std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  const auto res = store->find_chat(opts.chat_id);
+  if (!res.ok()) {
+    err << style.err_tag() << "chat not found: " << opts.chat_id << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  const auto pol = res.value->policy();
+  if (style.json_output) {
+    out << chat_policy_to_json(opts.chat_id, pol).dump(2) << "\n";
+  } else {
+    print_chat_policy_text(out, opts.chat_id, pol);
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_policy_set(const ChatPolicySetOptions& opts,
+                                    const OutputStyle& style,
+                                    std::ostream& out,
+                                    std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  if (opts.actor_user_id.empty()) {
+    err << style.err_tag() << "--actor is required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  server::track_a::TrackAChatService svc(*store, Ed25519KeyPair::generate());
+  const auto res = svc.update_chat_policy(
+      opts.chat_id, opts.actor_user_id, opts.patch, current_utc_ms());
+  if (!res.ok()) {
+    err << style.err_tag() << "update chat policy failed: " << res.status.message << "\n";
+    return res.status.code == shared::protocol::ProtocolErrorCode::Forbidden
+               ? CliExitCode::PolicyOrTrackViolation
+               : CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    out << chat_policy_to_json(opts.chat_id, *res.value).dump(2) << "\n";
+  } else {
+    out << style.ok_tag() << "Updated L2 chat policy for " << opts.chat_id << "\n";
+    print_chat_policy_text(out, opts.chat_id, *res.value);
+  }
+  return CliExitCode::Ok;
+}
+
 CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts,
                                 const OutputStyle& style,
                                 std::ostream& out,

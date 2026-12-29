@@ -328,12 +328,12 @@ message ChatPolicyPayload {
 message UpdateChatPolicyRequest {
   string chat_id = 1;                                    // c_<uuidv7>
   optional uint32 retention_days_override = 2;
-  bool clear_retention_days_override = 3;
+  bool reset_retention_days_override = 3;
   optional uint32 slow_mode_max_msgs_per_min = 4;
   optional uint32 mention_all_daily_limit_override = 5;
-  bool clear_mention_all_daily_limit_override = 6;
+  bool reset_mention_all_daily_limit_override = 6;
   optional bool allow_guests_override = 7;
-  bool clear_allow_guests_override = 8;
+  bool reset_allow_guests_override = 8;
   optional bool allow_media_upload = 9;
   optional bool allow_member_invite = 10;
   optional string extra_policy_json = 11;

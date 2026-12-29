@@ -1090,18 +1090,18 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       if (req.has_retention_days_override()) {
         patch.retention_days_override = req.retention_days_override();
       }
-      patch.clear_retention_days_override = req.clear_retention_days_override();
+      patch.clear_retention_days_override = req.reset_retention_days_override();
       if (req.has_slow_mode_max_msgs_per_min()) {
         patch.slow_mode_max_msgs_per_min = req.slow_mode_max_msgs_per_min();
       }
       if (req.has_mention_all_daily_limit_override()) {
         patch.mention_all_daily_limit_override = req.mention_all_daily_limit_override();
       }
-      patch.clear_mention_all_daily_limit_override = req.clear_mention_all_daily_limit_override();
+      patch.clear_mention_all_daily_limit_override = req.reset_mention_all_daily_limit_override();
       if (req.has_allow_guests_override()) {
         patch.allow_guests_override = req.allow_guests_override();
       }
-      patch.clear_allow_guests_override = req.clear_allow_guests_override();
+      patch.clear_allow_guests_override = req.reset_allow_guests_override();
       if (req.has_allow_media_upload()) {
         patch.allow_media_upload = req.allow_media_upload();
       }

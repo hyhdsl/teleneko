@@ -191,8 +191,8 @@ struct ChatRecord {
   std::vector<uint8_t> announcement_sig;        ///< Ed25519 signature over the announcement payload.
   int64_t created_at_ms = 0;                    ///< Chat creation timestamp (UTC epoch ms).
   uint32_t slow_mode_max_msgs_per_min = 0;      ///< Per-chat slow mode cap (messages/min per normal member; 0 = disabled).
-  std::optional<uint32_t> mention_all_daily_limit_override; ///< Optional L2 `@all` daily cap (`<= L1 limit`; `0` disables).
-  std::optional<bool> allow_guests_override;    ///< Optional L2 guest toggle (cannot exceed L1 `guest_enabled`).
+  std::optional<uint32_t> mention_all_daily_limit_override = std::nullopt; ///< Optional L2 `@all` daily cap (`<= L1 limit`; `0` disables).
+  std::optional<bool> allow_guests_override = std::nullopt;    ///< Optional L2 guest toggle (cannot exceed L1 `guest_enabled`).
   bool allow_media_upload = true;               ///< Whether messages carrying media refs are permitted in this chat.
   bool allow_member_invite = false;             ///< Whether regular `Member`s (excluding guests) may invite peers.
   std::string extra_policy_json = "{}";         ///< Forward-compatible L2 JSON extension object (`<= 4 KiB`).
