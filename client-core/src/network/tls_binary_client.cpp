@@ -44,11 +44,13 @@ asio::ssl::context create_tls13_client_context(const TlsClientConfig& cfg) {
 std::vector<uint8_t> serialize_wire_frame(FrameTrack track,
                                           FrameMsgType msg_type,
                                           uint16_t flags,
-                                          std::span<const uint8_t> payload) {
+                                          std::span<const uint8_t> payload,
+                                          uint16_t request_id) {
   BinaryFrameHeader hdr;
   hdr.track = track;
   hdr.msg_type = msg_type;
   hdr.flags = flags;
+  hdr.request_id = request_id;
   hdr.payload_len = static_cast<uint32_t>(payload.size());
   const auto encoded_hdr = hdr.encode();
 
@@ -117,9 +119,10 @@ void TlsBinaryClient::close() noexcept {
 bool TlsBinaryClient::send_frame(FrameTrack track,
                                  FrameMsgType msg_type,
                                  std::span<const uint8_t> payload,
-                                 uint16_t flags) {
+                                 uint16_t flags,
+                                 uint16_t request_id) {
   if (!connected_ || !stream_) return false;
-  const auto wire = serialize_wire_frame(track, msg_type, flags, payload);
+  const auto wire = serialize_wire_frame(track, msg_type, flags, payload, request_id);
   std::lock_guard<std::mutex> lock(write_mutex_);
   asio::error_code ec;
   asio::write(*stream_, asio::buffer(wire), ec);

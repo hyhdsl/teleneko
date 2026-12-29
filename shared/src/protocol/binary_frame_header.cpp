@@ -27,9 +27,9 @@ std::array<uint8_t, BinaryFrameHeader::kEncodedSize> BinaryFrameHeader::encode()
   out[8] = static_cast<uint8_t>((flags >> 8U) & 0xFFU);
   out[9] = static_cast<uint8_t>(flags & 0xFFU);
 
-  // Bytes 10..11: big-endian 16-bit reserved field (must be 0x0000).
-  out[10] = static_cast<uint8_t>((reserved >> 8U) & 0xFFU);
-  out[11] = static_cast<uint8_t>(reserved & 0xFFU);
+  // Bytes 10..11: big-endian 16-bit request/response correlation ID (0 = server push / unindexed).
+  out[10] = static_cast<uint8_t>((request_id >> 8U) & 0xFFU);
+  out[11] = static_cast<uint8_t>(request_id & 0xFFU);
 
   // Bytes 12..15: big-endian 32-bit payload length.
   out[12] = static_cast<uint8_t>((payload_len >> 24U) & 0xFFU);
@@ -69,12 +69,8 @@ ProtocolErrorCode BinaryFrameHeader::decode(std::span<const uint8_t, kEncodedSiz
 
   const uint16_t flags =
       static_cast<uint16_t>((static_cast<uint16_t>(bytes[8]) << 8U) | bytes[9]);
-  const uint16_t reserved =
+  const uint16_t request_id =
       static_cast<uint16_t>((static_cast<uint16_t>(bytes[10]) << 8U) | bytes[11]);
-  // Reject non-zero reserved bytes to prevent smuggling or unnegotiated extensions.
-  if (reserved != 0) {
-    return ProtocolErrorCode::BadFrameHeader;
-  }
 
   const uint32_t payload_len = (static_cast<uint32_t>(bytes[12]) << 24U) |
                                (static_cast<uint32_t>(bytes[13]) << 16U) |
@@ -90,7 +86,7 @@ ProtocolErrorCode BinaryFrameHeader::decode(std::span<const uint8_t, kEncodedSiz
   out_header.track = track;
   out_header.msg_type = msg_type;
   out_header.flags = flags;
-  out_header.reserved = reserved;
+  out_header.request_id = request_id;
   out_header.payload_len = payload_len;
   return ProtocolErrorCode::Ok;
 }

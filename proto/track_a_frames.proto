@@ -144,6 +144,7 @@ message CreateChatResponse {
   string chat_id = 1;            // c_<uuidv7>
   uint64 current_epoch = 2;
   bytes my_wrapped_epoch_key_for_devices = 3;
+  bool already_existed = 4;      // True when an existing direct chat between the same two peers was reused
 }
 
 message InviteMemberRequest {
@@ -186,4 +187,26 @@ message PinToggleRequest {
 message ReadCursorUpdateRequest {
   string chat_id = 1;            // c_<uuidv7>
   uint64 last_read_seq = 2;
+}
+
+message LeaveChatRequest {
+  string chat_id = 1;            // c_<uuidv7>
+}
+
+message LeaveChatResponse {
+  string chat_id = 1;            // c_<uuidv7>
+  uint64 new_epoch = 2;
+}
+
+message SetMemberRoleRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  string target_principal_id = 2;// u_<uuidv7> or g_<uuidv7>
+  string new_role = 3;           // member | moderator | admin | owner
+}
+
+message SetMemberRoleResponse {
+  string chat_id = 1;            // c_<uuidv7>
+  string target_principal_id = 2;
+  string assigned_role = 3;
+  uint64 assigned_permission_mask = 4;
 }

@@ -71,3 +71,15 @@ message UserDeviceLookupResponse {
   string username = 2;
   repeated UserDevicePublicInfo devices = 3;
 }
+
+// Authenticated registered user self-service password change.
+message ChangePasswordRequest {
+  bytes current_password_proof = 1;
+  bytes new_password_proof = 2;
+  string totp_code = 3;          // Required when TOTP 2FA is enabled on the account
+}
+
+message ChangePasswordResponse {
+  string user_id = 1;            // u_<uuidv7>
+  int64 updated_at_ms = 2;
+}

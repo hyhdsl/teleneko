@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package teleneko.proto.content;
+
+// Canonical encrypted message plaintext kind carried inside Track A
+// DualKeyEnvelope.ciphertext and Track B RatchetMessageFrame.ciphertext.
+enum MessageContentKind {
+  MESSAGE_CONTENT_KIND_UNSPECIFIED = 0;
+  MESSAGE_CONTENT_KIND_TEXT = 1;
+  MESSAGE_CONTENT_KIND_MARKDOWN = 2;
+  MESSAGE_CONTENT_KIND_MEDIA = 3;
+  MESSAGE_CONTENT_KIND_SYSTEM_NOTICE = 4;
+}
+
+// End-to-end encrypted attachment descriptor. The server only sees the
+// opaque CAS media_sha256_refs on Track A; file_key and file_nonce remain
+// inside the E2EE payload and are never exposed to the server.
+message MediaAttachmentRef {
+  string sha256_hex = 1;   // 64 lowercase hex characters
+  bytes file_key = 2;      // 32-byte XChaCha20-Poly1305 file decryption key
+  bytes file_nonce = 3;    // 24-byte XChaCha20-Poly1305 file nonce
+  string filename = 4;     // Sanitized display filename (no path separators)
+  string mime_type = 5;    // MIME type (e.g. "image/png", "application/pdf")
+  uint64 size_bytes = 6;   // Unencrypted media size in bytes
+  uint32 width = 7;        // Optional pixel width for images/videos
+  uint32 height = 8;       // Optional pixel height for images/videos
+}
+
+// Explicit principal mention inside a message body.
+message MessageMention {
+  string principal_id = 1;   // u_<uuidv7> or g_<uuidv7>
+  string display_label = 2;  // Human-readable mention label
+}
+
+// Versioned canonical plaintext payload encrypted inside Track A and Track B
+// message ciphertexts. Provides a unified content I/O standard across all
+// frontends (TUI, GUI, bots, and future clients).
+message MessageContentPayload {
+  uint32 content_version = 1;                  // Currently 1
+  MessageContentKind kind = 2;
+  string body = 3;                             // UTF-8 message body (<= 64 KiB)
+  string reply_to_message_id = 4;              // Optional m_<uuidv7>
+  string client_msg_id = 5;                    // Optional client-generated idempotency ID
+  repeated MediaAttachmentRef attachments = 6; // Up to 16 E2EE attachments
+  repeated MessageMention mentions = 7;        // Up to 64 principal mentions
+  int64 client_sent_at_ms = 8;                 // Client-observed UTC epoch milliseconds
+}

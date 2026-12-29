@@ -8,7 +8,7 @@
  * - Byte  `5`     : FrameTrack discriminator (`0x00` Control, `0x01` TrackA, `0x02` TrackB)
  * - Bytes `6..7`  : `uint16_t` FrameMsgType (must fall inside the declared track's namespace)
  * - Bytes `8..9`  : `uint16_t` FrameFlags bitmask
- * - Bytes `10..11`: `uint16_t` reserved (MUST be `0x0000`)
+ * - Bytes `10..11`: `uint16_t` request_id (`0` for unsolicited server push / unindexed; `1..65535` for request/response correlation)
  * - Bytes `12..15`: `uint32_t` payload byte length (bounded per track/type before allocation)
  */
 
@@ -43,7 +43,7 @@ struct BinaryFrameHeader {
   FrameTrack track = FrameTrack::Control;               ///< Logical transport track discriminator.
   FrameMsgType msg_type = FrameMsgType::ControlHeartbeat; ///< Message opcode within @ref track.
   uint16_t flags = 0;                                   ///< Bitwise OR of FrameFlags values.
-  uint16_t reserved = 0;                                ///< Reserved header field (must be `0`).
+  uint16_t request_id = 0;                              ///< Request/response correlation ID (`0` = server push / unindexed).
   uint32_t payload_len = 0;                             ///< Byte length of the following payload.
 
   /**
@@ -59,8 +59,7 @@ struct BinaryFrameHeader {
    * 1. Magic bytes (`BadFrameHeader`).
    * 2. Protocol version (`UnsupportedVersion`).
    * 3. Track discriminator and cross-track msg_type membership (`TrackViolation`).
-   * 4. Zeroed reserved field (`BadFrameHeader`).
-   * 5. Per-track/per-type maximum payload cap (`PayloadTooLarge`).
+   * 4. Per-track/per-type maximum payload cap (`PayloadTooLarge`).
    *
    * On any error, @p out_header is left unmodified.
    *

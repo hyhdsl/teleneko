@@ -210,4 +210,56 @@ storage::StorageResult<std::vector<std::string>> AuthenticationService::provisio
   return storage::StorageResult<std::vector<std::string>>::success(std::move(plaintext_codes));
 }
 
+storage::StorageStatus AuthenticationService::change_user_password(
+    std::string_view user_id,
+    std::string_view current_password,
+    std::string_view new_password,
+    std::string_view totp_code,
+    int64_t now_ms) {
+  const auto user_res = store_.find_user_by_id(user_id);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageStatus::error(ProtocolErrorCode::NotFound, "active user not found");
+  }
+  const auto& user = *user_res.value;
+
+  if (!TotpAuthenticator::verify_secret_argon2id(user.password_hash, current_password)) {
+    return storage::StorageStatus::error(
+        ProtocolErrorCode::AuthenticationFailed, "current password verification failed");
+  }
+  if (new_password.size() < 8U) {
+    return storage::StorageStatus::error(
+        ProtocolErrorCode::InvalidIdentifier, "new password must be at least 8 characters");
+  }
+
+  if (user.totp_enabled) {
+    if (totp_code.empty()) {
+      return storage::StorageStatus::error(ProtocolErrorCode::TotpRequired, "TOTP code required");
+    }
+    std::optional<int64_t> accepted_step;
+    if (totp_kek_.has_value()) {
+      const auto decrypted = TotpAuthenticator::decrypt_totp_secret(
+          user.totp_secret_enc, *totp_kek_, user.user_id);
+      if (decrypted.has_value()) {
+        accepted_step = TotpAuthenticator::verify_code(
+            decrypted->span(), totp_code, now_ms / 1000LL, user.totp_last_step, 1);
+      }
+    } else if (!TotpAuthenticator::is_encrypted_totp_secret(user.totp_secret_enc)) {
+      accepted_step = TotpAuthenticator::verify_code(
+          user.totp_secret_enc, totp_code, now_ms / 1000LL, user.totp_last_step, 1);
+    }
+    if (!accepted_step.has_value()) {
+      return storage::StorageStatus::error(
+          ProtocolErrorCode::TotpInvalid, "invalid or replayed TOTP code");
+    }
+    (void)store_.update_user_totp_step(user.user_id, *accepted_step);
+  }
+
+  const auto new_hash = TotpAuthenticator::hash_secret_argon2id(new_password);
+  if (!new_hash.has_value()) {
+    return storage::StorageStatus::error(
+        ProtocolErrorCode::InternalError, "failed to hash replacement password");
+  }
+  return store_.update_user_password_hash(user.user_id, *new_hash);
+}
+
 }  // namespace teleneko::server::auth

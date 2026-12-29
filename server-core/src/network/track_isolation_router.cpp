@@ -47,10 +47,14 @@ void TrackIsolationRouter::set_device_online_check_callback(DeviceOnlineCheckFn 
 
 RoutedFrameResponse TrackIsolationRouter::make_error(ProtocolErrorCode code,
                                                      std::string_view message,
-                                                     bool disconnect) {
+                                                     bool disconnect,
+                                                     uint16_t request_id) {
   teleneko::proto::control::ErrorResponse err;
   err.set_error_code(static_cast<uint32_t>(code));
   err.set_message(std::string(message));
+  if (request_id != 0) {
+    err.set_correlation_id(std::to_string(request_id));
+  }
   std::string wire;
   err.SerializeToString(&wire);
   return RoutedFrameResponse{
@@ -577,10 +581,12 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       }
       std::vector<std::string> init_members(req.initial_member_ids().begin(),
                                             req.initial_member_ids().end());
+      bool already_existed = false;
       const auto res = track_a_.create_chat_online(
-          principal.principal_id, req.chat_type(), req.title(), init_members, now_ms);
+          principal.principal_id, req.chat_type(), req.title(), init_members, now_ms,
+          &already_existed);
       if (!res.ok()) {
-        return make_error(res.status.code, res.status.message);
+        return make_error(res.status.code, res.status.message, false, header.request_id);
       }
       teleneko::proto::track_a::CreateChatResponse resp;
       resp.set_chat_id(res.value->chat.chat_id);
@@ -590,6 +596,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
             res.value->membership.wrapped_epoch_key_for_devices.data(),
             res.value->membership.wrapped_epoch_key_for_devices.size());
       }
+      resp.set_already_existed(already_existed);
       std::string wire;
       resp.SerializeToString(&wire);
       return RoutedFrameResponse{
@@ -718,17 +725,99 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     if (header.msg_type == FrameMsgType::TrackAReadCursorUpdate) {
       teleneko::proto::track_a::ReadCursorUpdateRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
-        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed ReadCursorUpdateRequest");
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed ReadCursorUpdateRequest",
+                          false, header.request_id);
       }
       const auto st = track_a_.update_read_cursor(
           req.chat_id(), principal.principal_id, req.last_read_seq(), now_ms);
       if (!st.ok()) {
-        return make_error(st.code, st.message, st.code == ProtocolErrorCode::TrackViolation);
+        return make_error(st.code, st.message, st.code == ProtocolErrorCode::TrackViolation,
+                          header.request_id);
       }
       return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
     }
 
-    return make_error(ProtocolErrorCode::BadFrameHeader, "unhandled Track A frame type");
+    if (header.msg_type == FrameMsgType::TrackALeaveChat) {
+      teleneko::proto::track_a::LeaveChatRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed LeaveChatRequest",
+                          false, header.request_id);
+      }
+      const auto epoch_res =
+          track_a_.leave_chat_and_rotate_epoch(req.chat_id(), principal.principal_id, now_ms);
+      if (!epoch_res.ok()) {
+        return make_error(epoch_res.status.code, epoch_res.status.message,
+                          epoch_res.status.code == ProtocolErrorCode::TrackViolation,
+                          header.request_id);
+      }
+      if (track_a_push_fanout_) {
+        teleneko::proto::track_a::EpochRotateEvent ev;
+        ev.set_chat_id(req.chat_id());
+        ev.set_new_epoch(*epoch_res.value);
+        ev.set_kicked_principal_id(principal.principal_id);
+        ev.set_rotated_at_ms(now_ms);
+        std::string push_wire;
+        if (ev.SerializeToString(&push_wire)) {
+          track_a_push_fanout_(req.chat_id(), principal.principal_id, principal.device_id,
+                               FrameMsgType::TrackAEpochRotate,
+                               std::vector<uint8_t>(push_wire.begin(), push_wire.end()));
+        }
+      }
+      teleneko::proto::track_a::LeaveChatResponse resp;
+      resp.set_chat_id(req.chat_id());
+      resp.set_new_epoch(*epoch_res.value);
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackALeaveChat,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackASetMemberRole) {
+      teleneko::proto::track_a::SetMemberRoleRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed SetMemberRoleRequest",
+                          false, header.request_id);
+      }
+      shared::identity::ChatRole new_role = shared::identity::ChatRole::Member;
+      if (req.new_role() == "guest") new_role = shared::identity::ChatRole::Guest;
+      else if (req.new_role() == "member") new_role = shared::identity::ChatRole::Member;
+      else if (req.new_role() == "moderator") new_role = shared::identity::ChatRole::Moderator;
+      else if (req.new_role() == "admin") new_role = shared::identity::ChatRole::Admin;
+      else if (req.new_role() == "owner") new_role = shared::identity::ChatRole::Owner;
+      else {
+        return make_error(ProtocolErrorCode::InvalidIdentifier, "unknown role name",
+                          false, header.request_id);
+      }
+      const auto res = track_a_.set_member_role(
+          req.chat_id(), principal.principal_id, req.target_principal_id(), new_role, now_ms);
+      if (!res.ok()) {
+        return make_error(res.status.code, res.status.message,
+                          res.status.code == ProtocolErrorCode::TrackViolation,
+                          header.request_id);
+      }
+      teleneko::proto::track_a::SetMemberRoleResponse resp;
+      resp.set_chat_id(res.value->chat_id);
+      resp.set_target_principal_id(res.value->principal_id);
+      resp.set_assigned_role(std::string(shared::identity::role_to_string(res.value->role)));
+      resp.set_assigned_permission_mask(res.value->permission_mask);
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackASetMemberRole,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    return make_error(ProtocolErrorCode::BadFrameHeader, "unhandled Track A frame type",
+                      false, header.request_id);
   }
 
   // Control: lookup active registered user devices & public keys (for Track B bind / group sealing).
@@ -793,6 +882,40 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         FrameMsgType::ControlHeartbeat,
         {},
         revoking_self,
+        true,
+    };
+  }
+
+  // Control: authenticated user self-service password change.
+  if (header.msg_type == FrameMsgType::ControlChangePassword) {
+    if (principal.is_guest || auth_svc_ == nullptr) {
+      return make_error(ProtocolErrorCode::Forbidden, "password change requires registered user",
+                        false, header.request_id);
+    }
+    teleneko::proto::control::ChangePasswordRequest req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+      return make_error(ProtocolErrorCode::BadFrameHeader, "malformed ChangePasswordRequest",
+                        false, header.request_id);
+    }
+    const auto st = auth_svc_->change_user_password(
+        principal.principal_id, req.current_password_proof(), req.new_password_proof(),
+        req.totp_code(), now_ms);
+    if (!st.ok()) {
+      return make_error(st.code, st.message, false, header.request_id);
+    }
+    (void)track_a_.record_audit_event(
+        principal.principal_id, "user", "USER_PASSWORD_CHANGED",
+        std::nullopt, principal.principal_id, "{}", now_ms);
+    teleneko::proto::control::ChangePasswordResponse resp;
+    resp.set_user_id(principal.principal_id);
+    resp.set_updated_at_ms(now_ms);
+    std::string wire;
+    resp.SerializeToString(&wire);
+    return RoutedFrameResponse{
+        FrameTrack::Control,
+        FrameMsgType::ControlChangePassword,
+        std::vector<uint8_t>(wire.begin(), wire.end()),
+        false,
         true,
     };
   }

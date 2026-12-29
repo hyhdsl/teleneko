@@ -3,6 +3,7 @@ add_library(teleneko_shared STATIC
   src/identity/prefixed_uuidv7.cpp
   src/protocol/binary_frame_header.cpp
   src/protocol/canonical_serializer.cpp
+  src/protocol/message_content_codec.cpp
   src/media/media_sha256_path.cpp
   src/crypto/secure_byte_buffer.cpp
   src/crypto/aead_cipher.cpp

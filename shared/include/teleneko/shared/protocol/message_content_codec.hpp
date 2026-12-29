@@ -1,0 +1,125 @@
+/**
+ * @file message_content_codec.hpp
+ * @brief Unified versioned E2EE message plaintext content model and codec.
+ *
+ * Defines the canonical structured payload carried inside encrypted message
+ * ciphertexts for both Track A (`DualKeyEnvelope.ciphertext`) and Track B
+ * (`RatchetMessageFrame.ciphertext`). Standardizing this layer ensures all
+ * frontends (TUI, GUI, bots) interoperate cleanly on text, Markdown, replies,
+ * mentions, and E2EE attachment decryption keys.
+ */
+
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace teleneko::shared::protocol {
+
+/**
+ * @brief Semantic kind of a decrypted message content payload.
+ */
+enum class MessageContentKind : uint8_t {
+  Unspecified = 0,   ///< Invalid / uninitialized kind (rejected by validator).
+  Text = 1,          ///< Plain UTF-8 text message.
+  Markdown = 2,      ///< Markdown-formatted UTF-8 message.
+  Media = 3,         ///< Media-first message with optional caption in `body`.
+  SystemNotice = 4,  ///< Client-rendered structured system notice.
+};
+
+/**
+ * @brief End-to-end encrypted media attachment descriptor carried inside message plaintext.
+ */
+struct MediaAttachment {
+  std::string sha256_hex;              ///< 64 lowercase hex characters identifying the CAS blob.
+  std::array<uint8_t, 32> file_key{};  ///< 32-byte XChaCha20-Poly1305 file decryption key.
+  std::array<uint8_t, 24> file_nonce{};///< 24-byte XChaCha20-Poly1305 file nonce.
+  std::string filename;                ///< Sanitized display filename (<= 255 bytes, no path separators).
+  std::string mime_type;               ///< MIME type string (<= 128 bytes).
+  uint64_t size_bytes = 0;             ///< Plaintext file size in bytes.
+  uint32_t width = 0;                  ///< Optional media pixel width.
+  uint32_t height = 0;                 ///< Optional media pixel height.
+};
+
+/**
+ * @brief Principal mention reference embedded in a structured message.
+ */
+struct MessageMentionInfo {
+  std::string principal_id;   ///< Canonical `u_<uuidv7>` or `g_<uuidv7>` identifier.
+  std::string display_label;  ///< Optional display label (<= 128 bytes).
+};
+
+/**
+ * @brief Canonical structured plaintext payload encrypted inside Track A & Track B messages.
+ */
+struct StructuredMessageContent {
+  uint32_t content_version = 1;              ///< Schema version (must equal `kCurrentVersion`).
+  MessageContentKind kind = MessageContentKind::Text;  ///< Message content kind.
+  std::string body;                          ///< UTF-8 text/Markdown body or media caption (<= 64 KiB).
+  std::string reply_to_message_id;           ///< Optional canonical `m_<uuidv7>` reply target.
+  std::string client_msg_id;                 ///< Optional client idempotency identifier (<= 64 bytes).
+  std::vector<MediaAttachment> attachments;  ///< Up to 16 E2EE media attachment descriptors.
+  std::vector<MessageMentionInfo> mentions;  ///< Up to 64 principal mentions.
+  int64_t client_sent_at_ms = 0;             ///< Optional client UTC timestamp in milliseconds.
+};
+
+/**
+ * @brief Serializer, deserializer, and strict validator for `StructuredMessageContent`.
+ */
+class MessageContentCodec {
+ public:
+  /// Current schema version for `MessageContentPayload`.
+  static constexpr uint32_t kCurrentVersion = 1;
+  /// Maximum UTF-8 body byte length (64 KiB).
+  static constexpr size_t kMaxBodyBytes = 64U * 1024U;
+  /// Maximum attachments per message.
+  static constexpr size_t kMaxAttachments = 16U;
+  /// Maximum mentions per message.
+  static constexpr size_t kMaxMentions = 64U;
+  /// Maximum client_msg_id length in bytes.
+  static constexpr size_t kMaxClientMsgIdBytes = 64U;
+  /// Maximum sanitized attachment filename length in bytes.
+  static constexpr size_t kMaxFilenameBytes = 255U;
+  /// Maximum MIME type string length in bytes.
+  static constexpr size_t kMaxMimeTypeBytes = 128U;
+
+  /**
+   * @brief Validates all schema invariants on @p content.
+   *
+   * Checks version, kind, body bounds, optional `reply_to_message_id` (`m_*`),
+   * `client_msg_id` bounds, attachment counts/digests/filenames, and mention IDs.
+   *
+   * @param content   Structured message content to validate.
+   * @param error_out Optional diagnostic error string on validation failure.
+   * @return `true` if @p content is valid; `false` otherwise.
+   */
+  static bool validate(const StructuredMessageContent& content,
+                       std::string* error_out = nullptr) noexcept;
+
+  /**
+   * @brief Validates and serializes @p content into canonical Protobuf bytes ready for E2EE.
+   *
+   * @param content   Structured message content to encode.
+   * @param error_out Optional diagnostic error string on validation or serialization failure.
+   * @return Serialized payload bytes, or `std::nullopt` on error.
+   */
+  static std::optional<std::vector<uint8_t>> encode(const StructuredMessageContent& content,
+                                                    std::string* error_out = nullptr);
+
+  /**
+   * @brief Deserializes and strictly validates Protobuf plaintext bytes into `StructuredMessageContent`.
+   *
+   * @param bytes     Decrypted E2EE plaintext bytes.
+   * @param error_out Optional diagnostic error string on parse or validation failure.
+   * @return Validated `StructuredMessageContent`, or `std::nullopt` on error.
+   */
+  static std::optional<StructuredMessageContent> decode(std::span<const uint8_t> bytes,
+                                                        std::string* error_out = nullptr);
+};
+
+}  // namespace teleneko::shared::protocol

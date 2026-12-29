@@ -71,6 +71,21 @@ if(TELENEKO_BUILD_SERVER AND TARGET teleneko_server_core)
         teleneko_project_options
     )
     gtest_discover_tests(teleneko_tls_e2e_tests)
+
+    add_executable(teleneko_io_and_client_engine_tests
+      server/io_standard_and_client_engine_tests.cpp
+    )
+    target_compile_definitions(teleneko_io_and_client_engine_tests PRIVATE
+      TELENEKO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    )
+    target_link_libraries(teleneko_io_and_client_engine_tests
+      PRIVATE
+        teleneko_server_core
+        teleneko_client_core
+        GTest::gtest_main
+        teleneko_project_options
+    )
+    gtest_discover_tests(teleneko_io_and_client_engine_tests)
   endif()
 endif()
 

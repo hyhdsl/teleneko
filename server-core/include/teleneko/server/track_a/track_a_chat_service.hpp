@@ -185,11 +185,34 @@ class TrackAChatService {
       std::string_view requester_principal_id);
 
   /// @brief Creates a new Track A chat online, assigns creator as Owner, and seals epoch 1 key.
+  ///
+  /// For `chat_type == "direct"` with a single peer, reuses an existing active 2-member direct
+  /// chat between the same pair when present (setting `*out_already_existed = true`).
   storage::StorageResult<storage::ChatSummaryRecord> create_chat_online(
       std::string_view creator_user_id,
       std::string_view chat_type,
       std::string_view title,
       const std::vector<std::string>& initial_member_ids,
+      int64_t now_ms,
+      bool* out_already_existed = nullptr);
+
+  /// @brief Allows an active member to leave @p chat_id voluntarily and rotates `current_epoch`.
+  ///
+  /// Rejects departure of the sole active `Owner` (`Forbidden`) to prevent orphaned chats.
+  storage::StorageResult<uint64_t> leave_chat_and_rotate_epoch(
+      std::string_view chat_id,
+      std::string_view principal_id,
+      int64_t now_ms);
+
+  /// @brief Updates @p target_principal_id's RBAC role in @p chat_id (requires `ManageRoles`).
+  ///
+  /// Enforces principal-to-role invariants (guests cannot be promoted) and prevents
+  /// demoting the sole active `Owner`.
+  storage::StorageResult<storage::ChatMemberRecord> set_member_role(
+      std::string_view chat_id,
+      std::string_view actor_user_id,
+      std::string_view target_principal_id,
+      shared::identity::ChatRole new_role,
       int64_t now_ms);
 
   /// @brief Adds/invites a user or guest to @p chat_id (requires `InviteMembers` permission).

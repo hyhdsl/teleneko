@@ -333,7 +333,11 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
     std::string_view chat_type,
     std::string_view title,
     const std::vector<std::string>& initial_member_ids,
-    int64_t now_ms) {
+    int64_t now_ms,
+    bool* out_already_existed) {
+  if (out_already_existed != nullptr) {
+    *out_already_existed = false;
+  }
   const auto parsed_creator = PrefixedUuidV7::parse(creator_user_id);
   if (!parsed_creator.has_value() || !parsed_creator->is_registered_user()) {
     return storage::StorageResult<storage::ChatSummaryRecord>::failure(
@@ -344,6 +348,39 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
        chat_type != "public_channel" && chat_type != "private_room")) {
     return storage::StorageResult<storage::ChatSummaryRecord>::failure(
         ProtocolErrorCode::InvalidIdentifier, "invalid chat_type or empty title");
+  }
+
+  // Deduplicate 1:1 direct chats: reuse an existing active 2-member direct chat if present.
+  if (chat_type == "direct") {
+    std::vector<std::string> peers;
+    for (const auto& mid : initial_member_ids) {
+      if (mid == creator_user_id) continue;
+      if (std::find(peers.begin(), peers.end(), mid) == peers.end()) {
+        peers.push_back(mid);
+      }
+    }
+    if (peers.size() == 1U) {
+      const auto existing_chats = store_.list_chats_for_principal(creator_user_id);
+      if (existing_chats.ok()) {
+        for (const auto& summary : *existing_chats.value) {
+          if (summary.chat.chat_type != "direct") continue;
+          const auto members = store_.list_active_chat_members(summary.chat.chat_id);
+          if (!members.ok() || members.value->size() != 2U) continue;
+          bool has_creator = false;
+          bool has_peer = false;
+          for (const auto& m : *members.value) {
+            if (m.principal_id == creator_user_id) has_creator = true;
+            if (m.principal_id == peers[0]) has_peer = true;
+          }
+          if (has_creator && has_peer) {
+            if (out_already_existed != nullptr) {
+              *out_already_existed = true;
+            }
+            return storage::StorageResult<storage::ChatSummaryRecord>::success(summary);
+          }
+        }
+      }
+    }
   }
 
   storage::ChatRecord chat;
@@ -621,6 +658,146 @@ storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch
           ",\"sealed_devices\":" + std::to_string(sealed_device_count) + "}",
       now_ms);
   return new_epoch;
+}
+
+storage::StorageResult<uint64_t> TrackAChatService::leave_chat_and_rotate_epoch(
+    std::string_view chat_id,
+    std::string_view principal_id,
+    int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageResult<uint64_t>::failure(
+        ProtocolErrorCode::TrackViolation, "leave chat requires c_<uuidv7>");
+  }
+  auto member = store_.find_chat_member(chat_id, principal_id);
+  if (!member.ok() || member.value->join_state != "active") {
+    return storage::StorageResult<uint64_t>::failure(
+        ProtocolErrorCode::Forbidden, "caller is not an active member of this chat");
+  }
+
+  // Prevent the sole active Owner from leaving a chat with other active members.
+  const auto active_before = store_.list_active_chat_members(chat_id);
+  if (member.value->role == shared::identity::ChatRole::Owner && active_before.ok()) {
+    size_t other_owners = 0;
+    size_t other_members = 0;
+    for (const auto& m : *active_before.value) {
+      if (m.principal_id == principal_id) continue;
+      ++other_members;
+      if (m.role == shared::identity::ChatRole::Owner) {
+        ++other_owners;
+      }
+    }
+    if (other_members > 0 && other_owners == 0) {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::Forbidden, "transfer ownership before leaving as sole owner");
+    }
+  }
+
+  member.value->join_state = "left";
+  member.value->wrapped_epoch_key_for_devices.clear();
+  member.value->updated_at_ms = now_ms;
+  if (auto st = store_.upsert_chat_member(*member.value); !st.ok()) {
+    return storage::StorageResult<uint64_t>::failure(st.code, st.message);
+  }
+
+  auto new_epoch = store_.increment_chat_epoch(chat_id);
+  if (!new_epoch.ok()) {
+    return new_epoch;
+  }
+
+  // Rotate group epoch key for all remaining active registered members.
+  const auto fresh_epoch_key =
+      shared::crypto::SecureByteBuffer::random(shared::crypto::EpochKeyDistributor::kEpochKeyBytes);
+  size_t sealed_device_count = 0;
+  const auto active_after = store_.list_active_chat_members(chat_id);
+  if (active_after.ok()) {
+    for (auto rem : *active_after.value) {
+      const auto parsed = PrefixedUuidV7::parse(rem.principal_id);
+      if (!parsed.has_value() || !parsed->is_registered_user()) continue;
+      const auto devs = store_.list_active_devices(rem.principal_id);
+      if (!devs.ok()) continue;
+      std::vector<shared::crypto::DeviceWrappedEpochKey> wrapped;
+      wrapped.reserve(devs.value->size());
+      for (const auto& dev : *devs.value) {
+        const auto sealed = shared::crypto::EpochKeyDistributor::seal_for_device(
+            chat_id, *new_epoch.value, dev.device_id, fresh_epoch_key.span(), dev.dh_x25519_pub);
+        if (sealed.has_value()) {
+          wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{dev.device_id, *sealed});
+          ++sealed_device_count;
+        }
+      }
+      rem.wrapped_epoch_key_for_devices =
+          shared::crypto::EpochKeyDistributor::encode_device_key_bundle(wrapped);
+      rem.updated_at_ms = now_ms;
+      (void)store_.upsert_chat_member(rem);
+    }
+  }
+
+  (void)record_audit_event(
+      principal_id, "user", "TRACK_A_MEMBER_LEAVE_EPOCH_ROTATE",
+      std::string(chat_id), std::string(principal_id),
+      "{\"new_epoch\":" + std::to_string(*new_epoch.value) +
+          ",\"sealed_devices\":" + std::to_string(sealed_device_count) + "}",
+      now_ms);
+  return new_epoch;
+}
+
+storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::set_member_role(
+    std::string_view chat_id,
+    std::string_view actor_user_id,
+    std::string_view target_principal_id,
+    shared::identity::ChatRole new_role,
+    int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::TrackViolation, "set_member_role requires c_<uuidv7>");
+  }
+  const auto actor = store_.find_chat_member(chat_id, actor_user_id);
+  if (!actor.ok() || actor.value->join_state != "active" ||
+      !has_permission(actor.value->permission_mask, PermissionBit::ManageRoles)) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::Forbidden, "actor lacks ManageRoles permission");
+  }
+  const auto parsed_target = PrefixedUuidV7::parse(target_principal_id);
+  if (!parsed_target.has_value() ||
+      !shared::identity::is_role_allowed_for_principal(parsed_target->prefix(), new_role)) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::Forbidden, "role not allowed for target principal");
+  }
+  auto target = store_.find_chat_member(chat_id, target_principal_id);
+  if (!target.ok() || target.value->join_state != "active") {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::NotFound, "active target member not found");
+  }
+  if (target.value->role == shared::identity::ChatRole::Owner &&
+      new_role != shared::identity::ChatRole::Owner) {
+    const auto active = store_.list_active_chat_members(chat_id);
+    size_t owner_count = 0;
+    if (active.ok()) {
+      for (const auto& m : *active.value) {
+        if (m.role == shared::identity::ChatRole::Owner) ++owner_count;
+      }
+    }
+    if (owner_count <= 1U) {
+      return storage::StorageResult<storage::ChatMemberRecord>::failure(
+          ProtocolErrorCode::Forbidden, "cannot demote the sole active owner");
+    }
+  }
+
+  target.value->role = new_role;
+  target.value->permission_mask = shared::identity::sanitize_permissions_for_principal(
+      parsed_target->prefix(), shared::identity::default_permission_mask(new_role));
+  target.value->updated_at_ms = now_ms;
+  if (auto st = store_.upsert_chat_member(*target.value); !st.ok()) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(st.code, st.message);
+  }
+  (void)record_audit_event(
+      actor_user_id, "admin", "TRACK_A_MEMBER_ROLE_UPDATED",
+      std::string(chat_id), std::string(target_principal_id),
+      std::string("{\"role\":\"") + std::string(role_to_string(new_role)) + "\"}",
+      now_ms);
+  return storage::StorageResult<storage::ChatMemberRecord>::success(std::move(*target.value));
 }
 
 storage::StorageStatus TrackAChatService::verify_device_signature(

@@ -321,6 +321,9 @@ class ITrackAStore {
   virtual StorageResult<std::vector<UserRecord>> list_users(uint32_t limit) = 0;
   /// @brief Updates a user's lifecycle status (e.g., `"active"`, `"disabled"`).
   virtual StorageStatus update_user_status(std::string_view user_id, std::string_view status) = 0;
+  /// @brief Replaces a registered user's Argon2id password hash.
+  virtual StorageStatus update_user_password_hash(std::string_view user_id,
+                                                  std::string_view new_password_hash) = 0;
   /// @brief Atomically advances `totp_last_step` to prevent TOTP code replay.
   virtual StorageStatus update_user_totp_step(std::string_view user_id, int64_t last_step) = 0;
   /// @brief Replaces a user's JSON array of hashed single-use TOTP recovery codes.
