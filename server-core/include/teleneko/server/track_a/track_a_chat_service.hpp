@@ -50,15 +50,18 @@ class TrackAChatService {
    * Automatically computes and populates `merkle_leaf_hash` when not pre-populated,
    * persists the message, and attaches any referenced CAS media blobs (`msg.media_sha256_refs`).
    *
-   * @param msg            Encrypted Track A message envelope.
-   * @param now_ms         Current wall-clock timestamp in UTC Unix epoch milliseconds.
-   * @param out_leaf_hash  Optional output pointer receiving the persisted 32-byte Merkle leaf hash.
+   * @param msg                   Encrypted Track A message envelope.
+   * @param now_ms                Current wall-clock timestamp in UTC Unix epoch milliseconds.
+   * @param out_leaf_hash         Optional output pointer receiving the persisted 32-byte Merkle leaf hash.
+   * @param out_reply_to_chat_seq Optional output pointer receiving the active `chat_seq` of
+   *                              `msg.reply_to_message_id` (or `0` when not a reply).
    * @return Newly assigned monotonic `chat_seq` on success, or an error status.
    */
   storage::StorageResult<uint64_t> send_message(
       const storage::TrackAMessageRecord& msg,
       int64_t now_ms,
-      std::array<uint8_t, 32>* out_leaf_hash = nullptr);
+      std::array<uint8_t, 32>* out_leaf_hash = nullptr,
+      uint64_t* out_reply_to_chat_seq = nullptr);
 
   /**
    * @brief Returns a paginated slice of unexpired Track A messages for an active chat member.

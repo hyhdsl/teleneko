@@ -42,7 +42,11 @@ TrackAChatService::TrackAChatService(storage::ITrackAStore& store,
 storage::StorageResult<uint64_t> TrackAChatService::send_message(
     const storage::TrackAMessageRecord& msg,
     int64_t now_ms,
-    std::array<uint8_t, 32>* out_leaf_hash) {
+    std::array<uint8_t, 32>* out_leaf_hash,
+    uint64_t* out_reply_to_chat_seq) {
+  if (out_reply_to_chat_seq != nullptr) {
+    *out_reply_to_chat_seq = 0U;
+  }
   // Hard Track A isolation: reject any non-c_<uuidv7> chat ID (e.g. s_<uuidv7>).
   const auto parsed_chat = PrefixedUuidV7::parse(msg.chat_id);
   if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
@@ -125,6 +129,9 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
       return storage::StorageResult<uint64_t>::failure(
           ProtocolErrorCode::NotFound,
           "quoted reply_to_message_id not found or already recalled in this chat");
+    }
+    if (out_reply_to_chat_seq != nullptr) {
+      *out_reply_to_chat_seq = target_msg.value->chat_seq;
     }
   }
 
@@ -326,7 +333,7 @@ storage::StorageResult<storage::RecallEventRecord> TrackAChatService::recall_mes
       return storage::StorageResult<storage::RecallEventRecord>::failure(
           msg_owner.status.code, msg_owner.status.message);
     }
-    if (msg_owner.value->first != actor_user_id) {
+    if (msg_owner.value->sender_id != actor_user_id) {
       return storage::StorageResult<storage::RecallEventRecord>::failure(
           ProtocolErrorCode::Forbidden, "actor lacks RecallAnyMessage permission");
     }
@@ -336,7 +343,7 @@ storage::StorageResult<storage::RecallEventRecord> TrackAChatService::recall_mes
       return storage::StorageResult<storage::RecallEventRecord>::failure(
           ProtocolErrorCode::Forbidden, "member self-recall is disabled by server policy");
     }
-    const int64_t age_ms = now_ms - msg_owner.value->second;
+    const int64_t age_ms = now_ms - msg_owner.value->created_at_ms;
     if (age_ms > static_cast<int64_t>(window_sec) * 1000LL) {
       return storage::StorageResult<storage::RecallEventRecord>::failure(
           ProtocolErrorCode::Forbidden, "self-recall time window expired");

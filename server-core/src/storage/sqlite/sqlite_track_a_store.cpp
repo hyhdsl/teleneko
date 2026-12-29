@@ -728,26 +728,29 @@ StorageStatus SqliteTrackAStore::update_member_read_cursor(std::string_view chat
   return StorageStatus::success();
 }
 
-StorageResult<std::pair<std::string, int64_t>> SqliteTrackAStore::find_message_sender(
+StorageResult<ActiveMessageMetadata> SqliteTrackAStore::find_message_sender(
     std::string_view chat_id,
     std::string_view message_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
   const char* sql =
-      "SELECT sender_id, created_at_ms FROM messages "
+      "SELECT sender_id, created_at_ms, chat_seq FROM messages "
       "WHERE chat_id = ? AND message_id = ? AND is_recalled = 0";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
-    return StorageResult<std::pair<std::string, int64_t>>::failure(
+    return StorageResult<ActiveMessageMetadata>::failure(
         ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
   bind_text(g.stmt, 1, chat_id);
   bind_text(g.stmt, 2, message_id);
   if (sqlite3_step(g.stmt) != SQLITE_ROW) {
-    return StorageResult<std::pair<std::string, int64_t>>::failure(
+    return StorageResult<ActiveMessageMetadata>::failure(
         ProtocolErrorCode::NotFound, "message not found");
   }
-  return StorageResult<std::pair<std::string, int64_t>>::success(
-      std::make_pair(col_text(g.stmt, 0), sqlite3_column_int64(g.stmt, 1)));
+  ActiveMessageMetadata meta;
+  meta.sender_id = col_text(g.stmt, 0);
+  meta.created_at_ms = sqlite3_column_int64(g.stmt, 1);
+  meta.chat_seq = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 2));
+  return StorageResult<ActiveMessageMetadata>::success(std::move(meta));
 }
 
 StorageResult<uint64_t> SqliteTrackAStore::increment_chat_epoch(std::string_view chat_id) {
@@ -1010,7 +1013,8 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_vie
       "m.group_wrap_nonce, m.wrapped_dek_audit, m.audit_key_version, m.sig_sender, m.merkle_leaf_hash, "
       "r.recall_event_id, r.actor_id, r.actor_role, r.reason_code, r.recalled_at_ms, r.tombstone_sig, r.tombstone_leaf_hash, "
       "m.reply_to_message_id, m.mentioned_principal_ids_json, m.mention_all, "
-      "CASE WHEN m.reply_to_message_id IS NOT NULL AND (p.message_id IS NULL OR p.is_recalled = 1) THEN 1 ELSE 0 END "
+      "CASE WHEN m.reply_to_message_id IS NOT NULL AND (p.message_id IS NULL OR p.is_recalled = 1) THEN 1 ELSE 0 END, "
+      "CASE WHEN m.reply_to_message_id IS NOT NULL AND p.message_id IS NOT NULL AND p.is_recalled = 0 THEN p.chat_seq ELSE 0 END "
       "FROM messages m "
       "LEFT JOIN recall_events r ON r.target_message_id = m.message_id "
       "LEFT JOIN messages p ON p.message_id = m.reply_to_message_id "
@@ -1064,6 +1068,7 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_vie
     }
     m.mention_all = sqlite3_column_int(q.stmt, 25) != 0;
     m.reply_target_recalled = sqlite3_column_int(q.stmt, 26) != 0;
+    m.reply_to_chat_seq = static_cast<uint64_t>(sqlite3_column_int64(q.stmt, 27));
 
     if (!m.is_recalled) {
       m.ciphertext = col_blob(q.stmt, 8);
