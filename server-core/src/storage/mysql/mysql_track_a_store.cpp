@@ -445,7 +445,8 @@ StorageResult<ChatRecord> MysqlTrackAStore::find_chat(std::string_view chat_id) 
   if (conn_ == nullptr) return StorageResult<ChatRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, announcement_id, "
-      "announcement_blob, announcement_sig, created_at_ms FROM chats WHERE chat_id=" + quote_str_unlocked(chat_id);
+      "announcement_blob, announcement_sig, created_at_ms, slow_mode_max_msgs_per_min "
+      "FROM chats WHERE chat_id=" + quote_str_unlocked(chat_id);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<ChatRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
   }
@@ -463,6 +464,7 @@ StorageResult<ChatRecord> MysqlTrackAStore::find_chat(std::string_view chat_id) 
   c.announcement_blob = field_blob(row, lens, 6);
   c.announcement_sig = field_blob(row, lens, 7);
   c.created_at_ms = field_i64(row, 8);
+  c.slow_mode_max_msgs_per_min = static_cast<uint32_t>(field_u64(row, 9));
   return StorageResult<ChatRecord>::success(std::move(c));
 }
 
@@ -566,7 +568,7 @@ StorageResult<std::vector<ChatSummaryRecord>> MysqlTrackAStore::list_chats_for_p
       "m.role, m.permission_mask, m.joined_epoch, m.join_state, m.wrapped_epoch_key_for_devices, "
       "m.updated_at_ms, m.last_read_seq, "
       "COALESCE((SELECT MAX(msg.chat_seq) FROM messages msg WHERE msg.chat_id=c.chat_id), 0), "
-      "m.muted_until_ms, m.notifications_muted_until_ms "
+      "m.muted_until_ms, m.notifications_muted_until_ms, c.slow_mode_max_msgs_per_min "
       "FROM chat_members m JOIN chats c ON c.chat_id=m.chat_id "
       "WHERE m.principal_id=" + quote_str_unlocked(principal_id) +
       " AND m.join_state='active' ORDER BY c.created_at_ms DESC";
@@ -605,6 +607,7 @@ StorageResult<std::vector<ChatSummaryRecord>> MysqlTrackAStore::list_chats_for_p
     s.latest_chat_seq = field_u64(row, 16);
     s.membership.muted_until_ms = field_i64(row, 17);
     s.membership.notifications_muted_until_ms = field_i64(row, 18);
+    s.chat.slow_mode_max_msgs_per_min = static_cast<uint32_t>(field_u64(row, 19));
     out.push_back(std::move(s));
   }
   return StorageResult<std::vector<ChatSummaryRecord>>::success(std::move(out));
@@ -1507,6 +1510,40 @@ StorageStatus MysqlTrackAStore::set_member_notifications_muted_until(
                        " WHERE chat_id=" + quote_str_unlocked(chat_id) +
                        " AND principal_id=" + quote_str_unlocked(principal_id) +
                        " AND join_state='active'");
+}
+
+StorageStatus MysqlTrackAStore::update_chat_slow_mode(std::string_view chat_id,
+                                                      uint32_t max_msgs_per_min) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (conn_ == nullptr) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const auto st = exec_unlocked("UPDATE chats SET slow_mode_max_msgs_per_min=" +
+                                std::to_string(max_msgs_per_min) +
+                                " WHERE chat_id=" + quote_str_unlocked(chat_id));
+  if (!st.ok()) return st;
+  return StorageStatus::success();
+}
+
+StorageResult<uint32_t> MysqlTrackAStore::count_recent_messages_by_sender(
+    std::string_view chat_id,
+    std::string_view sender_id,
+    int64_t since_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (conn_ == nullptr) {
+    return StorageResult<uint32_t>::failure(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql = "SELECT COUNT(*) FROM messages WHERE chat_id=" +
+                          quote_str_unlocked(chat_id) +
+                          " AND sender_id=" + quote_str_unlocked(sender_id) +
+                          " AND created_at_ms>" + std::to_string(since_ms);
+  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    return StorageResult<uint32_t>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
+  if (!row) return StorageResult<uint32_t>::success(0);
+  return StorageResult<uint32_t>::success(static_cast<uint32_t>(field_u64(row, 0)));
 }
 
 StorageStatus MysqlTrackAStore::toggle_message_reaction(std::string_view chat_id,

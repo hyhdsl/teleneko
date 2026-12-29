@@ -522,7 +522,8 @@ StorageResult<ChatRecord> SqliteTrackAStore::find_chat(std::string_view chat_id)
   StmtGuard g;
   const char* sql =
       "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, "
-      "announcement_id, announcement_blob, announcement_sig, created_at_ms FROM chats WHERE chat_id = ?";
+      "announcement_id, announcement_blob, announcement_sig, created_at_ms, "
+      "slow_mode_max_msgs_per_min FROM chats WHERE chat_id = ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<ChatRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -544,6 +545,7 @@ StorageResult<ChatRecord> SqliteTrackAStore::find_chat(std::string_view chat_id)
   c.announcement_blob = col_blob(g.stmt, 6);
   c.announcement_sig = col_blob(g.stmt, 7);
   c.created_at_ms = sqlite3_column_int64(g.stmt, 8);
+  c.slow_mode_max_msgs_per_min = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 9));
   return StorageResult<ChatRecord>::success(std::move(c));
 }
 
@@ -653,7 +655,7 @@ StorageResult<std::vector<ChatSummaryRecord>> SqliteTrackAStore::list_chats_for_
       "m.role, m.permission_mask, m.joined_epoch, m.join_state, m.wrapped_epoch_key_for_devices, "
       "m.updated_at_ms, m.last_read_seq, "
       "COALESCE((SELECT MAX(msg.chat_seq) FROM messages msg WHERE msg.chat_id = c.chat_id), 0), "
-      "m.muted_until_ms, m.notifications_muted_until_ms "
+      "m.muted_until_ms, m.notifications_muted_until_ms, c.slow_mode_max_msgs_per_min "
       "FROM chat_members m JOIN chats c ON c.chat_id = m.chat_id "
       "WHERE m.principal_id = ? AND m.join_state = 'active' ORDER BY c.created_at_ms DESC";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -689,6 +691,7 @@ StorageResult<std::vector<ChatSummaryRecord>> SqliteTrackAStore::list_chats_for_
     s.latest_chat_seq = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 16));
     s.membership.muted_until_ms = sqlite3_column_int64(g.stmt, 17);
     s.membership.notifications_muted_until_ms = sqlite3_column_int64(g.stmt, 18);
+    s.chat.slow_mode_max_msgs_per_min = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 19));
     out.push_back(std::move(s));
   }
   return StorageResult<std::vector<ChatSummaryRecord>>::success(std::move(out));
@@ -1956,6 +1959,46 @@ StorageStatus SqliteTrackAStore::set_member_muted_until(std::string_view chat_id
     return StorageStatus::error(ProtocolErrorCode::NotFound, "active chat member not found");
   }
   return StorageStatus::success();
+}
+
+StorageStatus SqliteTrackAStore::update_chat_slow_mode(std::string_view chat_id,
+                                                       uint32_t max_msgs_per_min) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql = "UPDATE chats SET slow_mode_max_msgs_per_min = ? WHERE chat_id = ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(max_msgs_per_min));
+  bind_text(g.stmt, 2, chat_id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "chat not found");
+  }
+  return StorageStatus::success();
+}
+
+StorageResult<uint32_t> SqliteTrackAStore::count_recent_messages_by_sender(
+    std::string_view chat_id,
+    std::string_view sender_id,
+    int64_t since_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT COUNT(*) FROM messages WHERE chat_id = ? AND sender_id = ? AND created_at_ms > ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<uint32_t>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, chat_id);
+  bind_text(g.stmt, 2, sender_id);
+  sqlite3_bind_int64(g.stmt, 3, since_ms);
+  if (sqlite3_step(g.stmt) != SQLITE_ROW) {
+    return StorageResult<uint32_t>::success(0);
+  }
+  return StorageResult<uint32_t>::success(
+      static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 0)));
 }
 
 StorageStatus SqliteTrackAStore::set_member_notifications_muted_until(

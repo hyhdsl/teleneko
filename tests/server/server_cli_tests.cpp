@@ -396,6 +396,22 @@ TEST(ServerCliOpsTreeTest, FullUserDeviceChatPolicyAuditTreeAndSessionRepl) {
         << err.str();
     EXPECT_EQ(nlohmann::json::parse(out.str())["new_owner"], bob_id);
 
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "set-slow-mode",
+                           "--chat-id", chat_id, "--actor", bob_id, "--max-per-min", "5"},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_EQ(nlohmann::json::parse(out.str())["slow_mode_max_msgs_per_min"], 5U);
+
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "info",
+                           "--chat-id", chat_id},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_EQ(nlohmann::json::parse(out.str())["slow_mode_max_msgs_per_min"], 5U);
+
     EXPECT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "chat", "rename",
                            "--chat-id", secret_b, "--actor", alice_id, "--title", "Nope"},
                           out, err),

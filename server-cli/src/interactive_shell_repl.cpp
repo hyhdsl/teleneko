@@ -58,7 +58,7 @@ void print_repl_help(std::ostream& out) {
       << "  Users:      user create | user list | user info | user set-status | user reset-recovery-codes\n"
       << "  Devices:    device list | device revoke\n"
       << "  Chats (A):  chat create | chat info | chat members | chat add-member | chat kick\n"
-      << "              chat set-retention | chat rename | chat transfer-owner | chat mute-member\n"
+      << "              chat set-retention | chat rename | chat transfer-owner | chat mute-member | chat set-slow-mode\n"
       << "  Policy:     policy show | policy set\n"
       << "  Audit:      audit list | audit verify-chain | audit decrypt | audit derive-subkey\n"
       << "              (legacy alias: audit-decrypt)\n"

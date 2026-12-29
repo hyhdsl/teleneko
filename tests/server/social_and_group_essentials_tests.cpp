@@ -428,6 +428,34 @@ TEST(GroupManagementAndProfileAndBlockServiceTest, EnforcesRbacMuteBlockAndOwner
   // Renaming a direct chat must be forbidden.
   EXPECT_EQ(track_a.rename_chat(dm.value->chat.chat_id, *alice_id.value, "New DM", t0 + 4550).code,
             ProtocolErrorCode::Forbidden);
+  // Slow mode on a direct chat must also be forbidden.
+  EXPECT_EQ(track_a.set_chat_slow_mode(dm.value->chat.chat_id, *alice_id.value, 2, t0 + 4560).code,
+            ProtocolErrorCode::Forbidden);
+
+  // --- Group Slow Mode (max 2 messages per 60s per normal member; Admins/Owners exempt) ---
+  // Regular member Charlie cannot enable slow mode.
+  EXPECT_EQ(track_a.set_chat_slow_mode(chat_id, *charlie_id.value, 2, t0 + 5000).code,
+            ProtocolErrorCode::Forbidden);
+  // Owner Bob enables slow mode = 2 msgs/min.
+  ASSERT_TRUE(track_a.set_chat_slow_mode(chat_id, *bob_id.value, 2, t0 + 5010).ok());
+  const auto sm_chat = store.find_chat(chat_id);
+  ASSERT_TRUE(sm_chat.ok());
+  EXPECT_EQ(sm_chat.value->slow_mode_max_msgs_per_min, 2U);
+
+  // Charlie sends 2 messages within 60s -> allowed; 3rd within 60s -> RateLimited.
+  const int64_t sm_t0 = t0 + 100'000;
+  ASSERT_TRUE(track_a.send_message(make_msg(chat_id, *charlie_id.value, charlie_kp, "s1", sm_t0), sm_t0).ok());
+  ASSERT_TRUE(track_a.send_message(make_msg(chat_id, *charlie_id.value, charlie_kp, "s2", sm_t0 + 10'000), sm_t0 + 10'000).ok());
+  EXPECT_EQ(track_a.send_message(make_msg(chat_id, *charlie_id.value, charlie_kp, "s3", sm_t0 + 20'000), sm_t0 + 20'000).status.code,
+            ProtocolErrorCode::RateLimited);
+  // Once the 60s sliding window passes sm_t0, Charlie can send again.
+  ASSERT_TRUE(track_a.send_message(make_msg(chat_id, *charlie_id.value, charlie_kp, "s4", sm_t0 + 61'000), sm_t0 + 61'000).ok());
+  // Owner Bob is exempt from slow mode and can send 3 messages immediately.
+  ASSERT_TRUE(track_a.send_message(make_msg(chat_id, *bob_id.value, bob_kp, "b1", sm_t0 + 100), sm_t0 + 100).ok());
+  ASSERT_TRUE(track_a.send_message(make_msg(chat_id, *bob_id.value, bob_kp, "b2", sm_t0 + 200), sm_t0 + 200).ok());
+  ASSERT_TRUE(track_a.send_message(make_msg(chat_id, *bob_id.value, bob_kp, "b3", sm_t0 + 300), sm_t0 + 300).ok());
+  // Disabling slow mode (0) lifts the restriction.
+  ASSERT_TRUE(track_a.set_chat_slow_mode(chat_id, *bob_id.value, 0, sm_t0 + 62'000).ok());
 
   ASSERT_TRUE(track_a.set_user_block(*charlie_id.value, *alice_id.value, true, t0 + 4600).ok());
   const auto dm_msg = make_msg(dm.value->chat.chat_id, *alice_id.value, alice_kp, "blocked dm", t0 + 4700);
