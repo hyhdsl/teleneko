@@ -129,6 +129,23 @@ if(TELENEKO_BUILD_SERVER AND TARGET teleneko_server_core)
         teleneko_project_options
     )
     gtest_discover_tests(teleneko_social_and_group_tests)
+
+    add_executable(teleneko_core_deep_concurrency_tests
+      server/core_deep_concurrency_and_daemon_tests.cpp
+    )
+    target_compile_definitions(teleneko_core_deep_concurrency_tests PRIVATE
+      TELENEKO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+      TELENEKO_SERVER_BIN="$<TARGET_FILE:teleneko-server>"
+    )
+    target_link_libraries(teleneko_core_deep_concurrency_tests
+      PRIVATE
+        teleneko_server_core
+        teleneko_client_core
+        GTest::gtest_main
+        teleneko_project_options
+    )
+    add_dependencies(teleneko_core_deep_concurrency_tests teleneko-server)
+    gtest_discover_tests(teleneko_core_deep_concurrency_tests)
   endif()
 endif()
 
