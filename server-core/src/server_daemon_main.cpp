@@ -196,8 +196,11 @@ int main(int argc, char** argv) {
   std::string cli_control_bind;
   uint16_t cli_control_port = 8443;
   std::string cli_control_token;
+  std::string cli_control_review_token;
+  std::string cli_control_mcp_token;
   std::string cli_control_tls_cert;
   std::string cli_control_tls_key;
+  std::string cli_control_tls_client_ca;
 
   std::string cli_checkpoint_key;
   std::string cli_totp_kek;
@@ -232,11 +235,17 @@ int main(int argc, char** argv) {
   auto* opt_cbind = app.add_option("--control-bind", cli_control_bind, "Control-plane HTTP bind address");
   auto* opt_cport = app.add_option("--control-port", cli_control_port, "Control-plane HTTP port");
   auto* opt_ctoken = app.add_option("--control-token", cli_control_token,
-                                    "Control-plane Bearer token (env: TELENEKO_CONTROL_TOKEN)");
+                                    "Control-plane legacy shared Bearer token (env: TELENEKO_CONTROL_TOKEN)");
+  auto* opt_crtoken = app.add_option("--control-review-token", cli_control_review_token,
+                                     "Control-plane Bearer token scoped to /v1/review/* (env: TELENEKO_CONTROL_REVIEW_TOKEN)");
+  auto* opt_cmtoken = app.add_option("--control-mcp-token", cli_control_mcp_token,
+                                     "Control-plane Bearer token scoped to /mcp (env: TELENEKO_CONTROL_MCP_TOKEN)");
   auto* opt_ccert = app.add_option("--control-tls-cert", cli_control_tls_cert,
                                    "Optional control-plane HTTPS certificate chain PEM path");
   auto* opt_ckey = app.add_option("--control-tls-key", cli_control_tls_key,
                                   "Optional control-plane HTTPS private key PEM path");
+  auto* opt_cca = app.add_option("--control-tls-client-ca", cli_control_tls_client_ca,
+                                 "Optional PEM CA bundle enabling mandatory mTLS client cert auth on control plane");
   auto* opt_ckpt = app.add_option("--checkpoint-key", cli_checkpoint_key,
                                   "Persistent Ed25519 checkpoint signing key file (env: TELENEKO_CHECKPOINT_KEY)");
   auto* opt_tkek = app.add_option("--totp-kek-file", cli_totp_kek,
@@ -280,8 +289,11 @@ int main(int argc, char** argv) {
   if (opt_cbind->count() > 0) cfg.control_bind = cli_control_bind;
   if (opt_cport->count() > 0) cfg.control_port = cli_control_port;
   if (opt_ctoken->count() > 0) cfg.control_bearer_token = cli_control_token;
+  if (opt_crtoken->count() > 0) cfg.control_review_bearer_token = cli_control_review_token;
+  if (opt_cmtoken->count() > 0) cfg.control_mcp_bearer_token = cli_control_mcp_token;
   if (opt_ccert->count() > 0) cfg.control_tls_cert_pem = cli_control_tls_cert;
   if (opt_ckey->count() > 0) cfg.control_tls_key_pem = cli_control_tls_key;
+  if (opt_cca->count() > 0) cfg.control_tls_client_ca_pem = cli_control_tls_client_ca;
   if (opt_ckpt->count() > 0) cfg.checkpoint_key_path = cli_checkpoint_key;
   if (opt_tkek->count() > 0) cfg.totp_kek_path = cli_totp_kek;
   if (opt_lfmt->count() > 0) {
@@ -390,8 +402,11 @@ int main(int argc, char** argv) {
   hcfg.bind_address = cfg.control_bind;
   hcfg.port = cfg.control_port;
   hcfg.bearer_token = cfg.control_bearer_token;
+  hcfg.review_bearer_token = cfg.control_review_bearer_token;
+  hcfg.mcp_bearer_token = cfg.control_mcp_bearer_token;
   hcfg.tls_cert_pem_path = cfg.control_tls_cert_pem;
   hcfg.tls_key_pem_path = cfg.control_tls_key_pem;
+  hcfg.tls_client_ca_pem_path = cfg.control_tls_client_ca_pem;
   teleneko::server::api::ControlPlaneHttpServer control_http(io_ctx, hcfg, review_api, mcp_adapter);
 
   // Optional periodic Track A background maintenance (retention prune + CAS GC + Merkle checkpoints).

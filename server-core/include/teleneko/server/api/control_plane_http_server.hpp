@@ -30,9 +30,12 @@ namespace teleneko::server::api {
 struct ControlPlaneHttpConfig {
   std::string bind_address = "127.0.0.1";  ///< Local interface IP to bind (defaults to loopback).
   uint16_t port = 0;                       ///< TCP listening port; `0` requests an ephemeral OS-assigned port.
-  std::string bearer_token;                ///< Optional static Bearer token required on `/v1/review/*` and `/mcp`.
+  std::string bearer_token;                ///< Optional legacy shared Bearer token fallback for `/v1/review/*` and `/mcp`.
+  std::string review_bearer_token;         ///< Optional least-privilege Bearer token scoped exclusively to `/v1/review/*`.
+  std::string mcp_bearer_token;            ///< Optional least-privilege Bearer token scoped exclusively to `/mcp`.
   std::string tls_cert_pem_path;           ///< Optional PEM certificate chain to enable HTTPS (TLS 1.3) on control plane.
   std::string tls_key_pem_path;            ///< Optional PEM private key paired with `tls_cert_pem_path`.
+  std::string tls_client_ca_pem_path;      ///< Optional PEM CA bundle enabling mandatory mTLS client certificate auth.
   uint32_t request_timeout_sec = 15;       ///< Max seconds to receive & respond to an HTTP/HTTPS request (anti-Slowloris).
 };
 
@@ -104,9 +107,10 @@ class ControlPlaneHttpServer {
   asio::awaitable<void> handle_http_stream(AsyncStream& stream);
 
   /**
-   * @brief Constant-time verification of the `Authorization: Bearer <token>` header when configured.
+   * @brief Constant-time verification of `Authorization: Bearer <token>` against an expected token.
    */
-  bool verify_bearer_auth(std::string_view authorization_header) const noexcept;
+  static bool verify_bearer_token(std::string_view authorization_header,
+                                  std::string_view expected_token) noexcept;
 
   /**
    * @brief Dispatches a parsed HTTP request to healthz, review API, or MCP handlers.
@@ -131,8 +135,10 @@ class ControlPlaneHttpServer {
   asio::ip::tcp::acceptor acceptor_;            ///< Listening TCP acceptor.
   ReviewHttpApi& review_api_;                   ///< Track A controlled review API service.
   McpServerAdapter& mcp_adapter_;               ///< Track A MCP JSON-RPC 2.0 adapter.
-  std::string bearer_token_;                    ///< Optional static Bearer token for control-plane authentication.
-  std::unique_ptr<asio::ssl::context> ssl_ctx_; ///< Optional TLS 1.3 context when HTTPS is configured.
+  std::string bearer_token_;                    ///< Optional legacy shared Bearer token fallback.
+  std::string review_bearer_token_;             ///< Optional Bearer token scoped exclusively to `/v1/review/*`.
+  std::string mcp_bearer_token_;                ///< Optional Bearer token scoped exclusively to `/mcp`.
+  std::unique_ptr<asio::ssl::context> ssl_ctx_; ///< Optional TLS 1.3 (or mTLS) context when HTTPS is configured.
   uint32_t request_timeout_sec_ = 15;           ///< Per-connection HTTP request timeout in seconds.
   bool running_ = false;                        ///< True while `accept_loop()` is active.
 };
