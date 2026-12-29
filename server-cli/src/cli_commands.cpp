@@ -519,6 +519,10 @@ int run_cli_argv(int argc,
   auto* opt_pol_mention_all = cmd_policy_set->add_option(
       "--mention-all-daily-limit", pol_mention_all_limit,
       "Max @all mentions per user per group per UTC day (0 disables)");
+  uint32_t pol_self_recall_sec = 120;
+  auto* opt_pol_self_recall = cmd_policy_set->add_option(
+      "--self-recall-window-sec", pol_self_recall_sec,
+      "Max seconds for normal member self-recall (0 disables; default: 120)");
 
   // --- audit command tree ---
   auto* grp_audit = app.add_subcommand("audit", "Inspect tamper-evident audit logs and run offline audit decryption");
@@ -695,6 +699,9 @@ int run_cli_argv(int argc,
     if (opt_pol_max->count() > 0) policy_set_opts.max_retention_days = pol_max_ret;
     if (opt_pol_mention_all->count() > 0) {
       policy_set_opts.mention_all_daily_limit = pol_mention_all_limit;
+    }
+    if (opt_pol_self_recall->count() > 0) {
+      policy_set_opts.self_recall_window_sec = pol_self_recall_sec;
     }
     return static_cast<int>(run_cmd_policy_set(policy_set_opts, style, out, err));
   }

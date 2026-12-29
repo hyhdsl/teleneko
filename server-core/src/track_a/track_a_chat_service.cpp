@@ -123,7 +123,8 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
     const auto target_msg = store_.find_message_sender(msg.chat_id, *msg.reply_to_message_id);
     if (!target_msg.ok()) {
       return storage::StorageResult<uint64_t>::failure(
-          ProtocolErrorCode::NotFound, "quoted reply_to_message_id not found in this chat");
+          ProtocolErrorCode::NotFound,
+          "quoted reply_to_message_id not found or already recalled in this chat");
     }
   }
 
@@ -315,7 +316,8 @@ storage::StorageResult<storage::RecallEventRecord> TrackAChatService::recall_mes
         ProtocolErrorCode::Forbidden, "actor is not an active chat member");
   }
 
-  // Authorize either administrative RecallAnyMessage OR normal member self-recall of own message.
+  // Authorize either administrative RecallAnyMessage (unrestricted window)
+  // OR normal member self-recall of own active message within `self_recall_window_sec`.
   const bool is_mod_recall =
       has_permission(member.value->permission_mask, PermissionBit::RecallAnyMessage);
   if (!is_mod_recall) {
@@ -327,6 +329,17 @@ storage::StorageResult<storage::RecallEventRecord> TrackAChatService::recall_mes
     if (msg_owner.value->first != actor_user_id) {
       return storage::StorageResult<storage::RecallEventRecord>::failure(
           ProtocolErrorCode::Forbidden, "actor lacks RecallAnyMessage permission");
+    }
+    const auto pol = store_.get_policy();
+    const uint32_t window_sec = pol.ok() ? pol.value->self_recall_window_sec : 120U;
+    if (window_sec == 0U) {
+      return storage::StorageResult<storage::RecallEventRecord>::failure(
+          ProtocolErrorCode::Forbidden, "member self-recall is disabled by server policy");
+    }
+    const int64_t age_ms = now_ms - msg_owner.value->second;
+    if (age_ms > static_cast<int64_t>(window_sec) * 1000LL) {
+      return storage::StorageResult<storage::RecallEventRecord>::failure(
+          ProtocolErrorCode::Forbidden, "self-recall time window expired");
     }
   }
 

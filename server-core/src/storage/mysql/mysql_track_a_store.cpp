@@ -154,8 +154,8 @@ StorageResult<ServerPolicyRecord> MysqlTrackAStore::get_policy() {
   }
   const std::string sql =
       "SELECT guest_enabled, guest_ttl_sec, default_retention_days, max_retention_days, "
-      "active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit "
-      "FROM server_policies WHERE policy_id=1";
+      "active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit, "
+      "self_recall_window_sec FROM server_policies WHERE policy_id=1";
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<ServerPolicyRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
   }
@@ -174,6 +174,7 @@ StorageResult<ServerPolicyRecord> MysqlTrackAStore::get_policy() {
   p.active_tak_pub = field_fixed<32>(row, lens, 5);
   p.updated_at_ms = field_i64(row, 6);
   p.mention_all_daily_limit = static_cast<uint32_t>(field_u64(row, 7));
+  p.self_recall_window_sec = static_cast<uint32_t>(field_u64(row, 8));
   return StorageResult<ServerPolicyRecord>::success(std::move(p));
 }
 
@@ -181,16 +182,19 @@ StorageStatus MysqlTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::string sql =
       "INSERT INTO server_policies (policy_id, guest_enabled, guest_ttl_sec, default_retention_days, "
-      "max_retention_days, active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit) VALUES (1," +
+      "max_retention_days, active_audit_key_version, active_tak_pub, updated_at_ms, "
+      "mention_all_daily_limit, self_recall_window_sec) VALUES (1," +
       std::to_string(p.guest_enabled ? 1 : 0) + "," + std::to_string(p.guest_ttl_sec) + "," +
       std::to_string(p.default_retention_days) + "," + std::to_string(p.max_retention_days) + "," +
       std::to_string(p.active_audit_key_version) + "," +
       quote_blob(p.active_tak_pub.data(), p.active_tak_pub.size()) + "," +
-      std::to_string(p.updated_at_ms) + "," + std::to_string(p.mention_all_daily_limit) +
+      std::to_string(p.updated_at_ms) + "," + std::to_string(p.mention_all_daily_limit) + "," +
+      std::to_string(p.self_recall_window_sec) +
       ") ON DUPLICATE KEY UPDATE guest_enabled=VALUES(guest_enabled), guest_ttl_sec=VALUES(guest_ttl_sec), "
       "default_retention_days=VALUES(default_retention_days), max_retention_days=VALUES(max_retention_days), "
       "active_audit_key_version=VALUES(active_audit_key_version), active_tak_pub=VALUES(active_tak_pub), "
-      "updated_at_ms=VALUES(updated_at_ms), mention_all_daily_limit=VALUES(mention_all_daily_limit)";
+      "updated_at_ms=VALUES(updated_at_ms), mention_all_daily_limit=VALUES(mention_all_daily_limit), "
+      "self_recall_window_sec=VALUES(self_recall_window_sec)";
   return exec_unlocked(sql);
 }
 
@@ -658,7 +662,7 @@ StorageResult<std::pair<std::string, int64_t>> MysqlTrackAStore::find_message_se
   }
   const std::string sql =
       "SELECT sender_id, created_at_ms FROM messages WHERE chat_id=" + quote_str_unlocked(chat_id) +
-      " AND message_id=" + quote_str_unlocked(message_id);
+      " AND message_id=" + quote_str_unlocked(message_id) + " AND is_recalled=0";
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<std::pair<std::string, int64_t>>::failure(
         ProtocolErrorCode::InternalError, mysql_error(conn_));
@@ -849,8 +853,10 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
       "m.created_at_ms, m.is_recalled, m.ciphertext, m.content_nonce, m.wrapped_dek_group, "
       "m.group_wrap_nonce, m.wrapped_dek_audit, m.audit_key_version, m.sig_sender, m.merkle_leaf_hash, "
       "r.recall_event_id, r.actor_id, r.actor_role, r.reason_code, r.recalled_at_ms, r.tombstone_sig, r.tombstone_leaf_hash, "
-      "m.reply_to_message_id, m.mentioned_principal_ids_json, m.mention_all "
+      "m.reply_to_message_id, m.mentioned_principal_ids_json, m.mention_all, "
+      "CASE WHEN m.reply_to_message_id IS NOT NULL AND (p.message_id IS NULL OR p.is_recalled=1) THEN 1 ELSE 0 END "
       "FROM messages m LEFT JOIN recall_events r ON r.target_message_id=m.message_id "
+      "LEFT JOIN messages p ON p.message_id=m.reply_to_message_id "
       "WHERE m.chat_id=" + quote_str_unlocked(chat_id) + " AND m.chat_seq > " +
       std::to_string(after_chat_seq) + " AND m.created_at_ms >= " +
       std::to_string(effective_cutoff_ms) + " ORDER BY m.chat_seq ASC LIMIT " +
@@ -897,6 +903,7 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
       }
     }
     m.mention_all = field_i64(row, 25) != 0;
+    m.reply_target_recalled = field_i64(row, 26) != 0;
     if (!m.is_recalled) {
       m.ciphertext = field_blob(row, lens, 8);
       m.content_nonce = field_blob(row, lens, 9);

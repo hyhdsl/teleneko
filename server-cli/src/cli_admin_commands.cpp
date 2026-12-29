@@ -745,6 +745,7 @@ CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts,
                {"active_audit_key_version", p.active_audit_key_version},
                {"active_tak_pub", bytes_to_hex(p.active_tak_pub)},
                {"mention_all_daily_limit", p.mention_all_daily_limit},
+               {"self_recall_window_sec", p.self_recall_window_sec},
                {"updated_at_ms", p.updated_at_ms},
            }
                .dump(2)
@@ -755,6 +756,7 @@ CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts,
         << "default_retention_days: " << p.default_retention_days << "\n"
         << "max_retention_days: " << p.max_retention_days << "\n"
         << "mention_all_daily_limit: " << p.mention_all_daily_limit << "\n"
+        << "self_recall_window_sec: " << p.self_recall_window_sec << "\n"
         << "active_audit_key_version: " << p.active_audit_key_version << "\n"
         << "active_tak_pub: " << bytes_to_hex(p.active_tak_pub) << "\n";
   }
@@ -786,6 +788,9 @@ CliExitCode run_cmd_policy_set(const PolicySetOptions& opts,
   if (opts.mention_all_daily_limit.has_value()) {
     p.mention_all_daily_limit = *opts.mention_all_daily_limit;
   }
+  if (opts.self_recall_window_sec.has_value()) {
+    p.self_recall_window_sec = *opts.self_recall_window_sec;
+  }
   if (p.default_retention_days > p.max_retention_days) {
     err << style.err_tag() << "default_retention_days cannot exceed max_retention_days\n";
     return CliExitCode::InvalidArguments;
@@ -804,6 +809,7 @@ CliExitCode run_cmd_policy_set(const PolicySetOptions& opts,
                {"default_retention_days", p.default_retention_days},
                {"max_retention_days", p.max_retention_days},
                {"mention_all_daily_limit", p.mention_all_daily_limit},
+               {"self_recall_window_sec", p.self_recall_window_sec},
                {"updated_at_ms", p.updated_at_ms},
            }
                .dump(2)
@@ -811,7 +817,8 @@ CliExitCode run_cmd_policy_set(const PolicySetOptions& opts,
   } else {
     out << style.ok_tag() << "Updated server policy (guest=" << (p.guest_enabled ? "on" : "off")
         << ", retention=" << p.default_retention_days << "/" << p.max_retention_days
-        << "d, mention_all_daily_limit=" << p.mention_all_daily_limit << ")\n";
+        << "d, mention_all_daily_limit=" << p.mention_all_daily_limit
+        << ", self_recall_window_sec=" << p.self_recall_window_sec << "s)\n";
   }
   return CliExitCode::Ok;
 }

@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS server_policies (
   active_tak_pub VARBINARY(64) NOT NULL,
   updated_at_ms BIGINT NOT NULL,
   mention_all_daily_limit INT UNSIGNED NOT NULL DEFAULT 3,
+  self_recall_window_sec INT UNSIGNED NOT NULL DEFAULT 120,
   CHECK (max_retention_days >= default_retention_days)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 

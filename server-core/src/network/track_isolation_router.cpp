@@ -343,6 +343,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
           out->add_mentioned_principal_ids(pid);
         }
         out->set_mention_all(item.message.mention_all);
+        out->set_reply_target_recalled(item.message.reply_target_recalled);
         if (!item.message.is_recalled) {
           auto* env = out->mutable_envelope();
           env->set_ciphertext(item.message.ciphertext.data(), item.message.ciphertext.size());

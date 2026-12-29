@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS server_policies (
   active_audit_key_version INTEGER NOT NULL DEFAULT 1 CHECK (active_audit_key_version >= 1),
   active_tak_pub BLOB NOT NULL,
   updated_at_ms INTEGER NOT NULL,
-  mention_all_daily_limit INTEGER NOT NULL DEFAULT 3 CHECK (mention_all_daily_limit >= 0)
+  mention_all_daily_limit INTEGER NOT NULL DEFAULT 3 CHECK (mention_all_daily_limit >= 0),
+  self_recall_window_sec INTEGER NOT NULL DEFAULT 120 CHECK (self_recall_window_sec >= 0)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS users (

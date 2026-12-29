@@ -74,6 +74,7 @@ struct ServerPolicyRecord {
   std::array<uint8_t, 32> active_tak_pub{};  ///< 32-byte X25519 `TAK_pub` used by clients to seal audit DEKs.
   int64_t updated_at_ms = 0;                 ///< Last policy update timestamp (UTC epoch ms).
   uint32_t mention_all_daily_limit = 3;      ///< Max `@all` mentions per user per group per UTC day (`0` = disabled).
+  uint32_t self_recall_window_sec = 120;     ///< Max age (seconds) for normal member self-recall (`0` = disabled; mods unrestricted).
 };
 
 /**
@@ -199,6 +200,7 @@ struct TrackAMessageRecord {
   std::optional<std::string> reply_to_message_id;     ///< Optional quoted/replied-to `m_<uuidv7>` in the same chat.
   std::vector<std::string> mentioned_principal_ids;   ///< Optional `@` mentioned principals (group chats only).
   bool mention_all = false;                           ///< True for `@all` / `@全体成员` (group chats only).
+  bool reply_target_recalled = false;                 ///< Derived on sync: true when `reply_to_message_id` was recalled or expired.
 };
 
 /**
@@ -389,7 +391,8 @@ class ITrackAStore {
                                                   std::string_view principal_id,
                                                   uint64_t last_read_seq,
                                                   int64_t updated_at_ms) = 0;
-  /// @brief Returns `(sender_id, created_at_ms)` for a Track A message (used for self-recall auth).
+  /// @brief Returns `(sender_id, created_at_ms)` for an active (non-recalled) Track A message
+  ///        in @p chat_id (used for self-recall authorization and reply target validation).
   virtual StorageResult<std::pair<std::string, int64_t>> find_message_sender(
       std::string_view chat_id,
       std::string_view message_id) = 0;

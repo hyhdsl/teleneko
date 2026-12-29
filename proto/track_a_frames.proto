@@ -62,6 +62,7 @@ message SyncMessageItem {
   string reply_to_message_id = 14;
   repeated string mentioned_principal_ids = 15;
   bool mention_all = 16;
+  bool reply_target_recalled = 17; // True when reply_to_message_id was recalled or pruned; clients MUST mask quote preview
 }
 
 message SyncPageRequest {

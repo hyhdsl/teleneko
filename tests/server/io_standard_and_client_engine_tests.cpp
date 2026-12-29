@@ -891,6 +891,93 @@ TEST(MentionsAllQuotaAndRepliesE2E, EnforcesGroupOnlyMentionsDailyAllQuotaAndRep
     const auto m4 = make_signed_msg(grp.value->chat.chat_id, day2_ms + 10, all_c, std::nullopt, {}, true);
     ASSERT_TRUE(track_a.send_message(m4, day2_ms + 10).ok());
   }
+
+  // 4. Self-recall time window (default 120s) + reply_target_recalled propagation +
+  //    forbidding new replies to an already-recalled message.
+  {
+    // Bob (normal member) posts a message at day2_ms + 1000.
+    StructuredMessageContent bob_c;
+    bob_c.body = "Bob's message to be recalled";
+    const auto bob_pt = MessageContentCodec::encode(bob_c);
+    ASSERT_TRUE(bob_pt.has_value());
+    TrackAMessageRecord bob_msg;
+    bob_msg.message_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+    bob_msg.chat_id = grp.value->chat.chat_id;
+    bob_msg.sender_id = bob_id;
+    bob_msg.epoch = 1;
+    bob_msg.created_at_ms = day2_ms + 1000;
+    bob_msg.ciphertext = *bob_pt;
+    bob_msg.content_nonce.assign(24, 0x01);
+    bob_msg.wrapped_dek_group.assign(48, 0x02);
+    bob_msg.group_wrap_nonce.assign(24, 0x03);
+    bob_msg.wrapped_dek_audit.assign(92, 0x04);
+    bob_msg.audit_key_version = 1;
+    const auto pre = canonical_track_a_message_payload(
+        bob_msg.chat_id, bob_msg.message_id, bob_msg.sender_id, bob_msg.sender_device_id,
+        bob_msg.epoch, bob_msg.created_at_ms, bob_msg.ciphertext, bob_msg.content_nonce,
+        bob_msg.wrapped_dek_group, bob_msg.group_wrap_nonce, bob_msg.wrapped_dek_audit, 1, {});
+    bob_msg.sig_sender = *ed25519_sign(pre, bob_sign.secret_key);
+    ASSERT_TRUE(track_a.send_message(bob_msg, day2_ms + 1000).ok());
+
+    // Alice quotes Bob's active message.
+    StructuredMessageContent q_c;
+    q_c.body = "Quoting Bob";
+    q_c.reply_to_message_id = bob_msg.message_id;
+    const auto alice_quote = make_signed_msg(
+        grp.value->chat.chat_id, day2_ms + 2000, q_c, bob_msg.message_id, {}, false);
+    ASSERT_TRUE(track_a.send_message(alice_quote, day2_ms + 2000).ok());
+
+    // Before recall: reply_target_recalled must be false.
+    {
+      const auto sync_before = track_a.sync_messages(grp.value->chat.chat_id, alice_id, 0, 50, day2_ms + 3000);
+      ASSERT_TRUE(sync_before.ok());
+      bool found_quote = false;
+      for (const auto& it : sync_before.value->items) {
+        if (it.message.message_id == alice_quote.message_id) {
+          found_quote = true;
+          EXPECT_FALSE(it.message.reply_target_recalled);
+        }
+      }
+      EXPECT_TRUE(found_quote);
+    }
+
+    // Bob trying to self-recall AFTER 120s window (+121s) must be rejected with Forbidden!
+    const auto late_recall = track_a.recall_message(
+        grp.value->chat.chat_id, bob_msg.message_id, bob_id, 1, day2_ms + 1000 + 121000);
+    EXPECT_FALSE(late_recall.ok());
+    EXPECT_EQ(late_recall.status.code, ProtocolErrorCode::Forbidden);
+
+    // Bob self-recalling WITHIN 120s window (+30s) must succeed!
+    const auto timely_recall = track_a.recall_message(
+        grp.value->chat.chat_id, bob_msg.message_id, bob_id, 1, day2_ms + 1000 + 30000);
+    ASSERT_TRUE(timely_recall.ok());
+
+    // After recall: Alice's synced quote MUST report reply_target_recalled == true!
+    {
+      const auto sync_after = track_a.sync_messages(grp.value->chat.chat_id, alice_id, 0, 50, day2_ms + 40000);
+      ASSERT_TRUE(sync_after.ok());
+      bool found_quote = false;
+      for (const auto& it : sync_after.value->items) {
+        if (it.message.message_id == alice_quote.message_id) {
+          found_quote = true;
+          EXPECT_TRUE(it.message.reply_target_recalled);
+        }
+      }
+      EXPECT_TRUE(found_quote);
+    }
+
+    // Quoting Bob's already-recalled message must be rejected with NotFound!
+    const auto late_quote = make_signed_msg(
+        grp.value->chat.chat_id, day2_ms + 50000, q_c, bob_msg.message_id, {}, false);
+    const auto late_quote_res = track_a.send_message(late_quote, day2_ms + 50000);
+    EXPECT_FALSE(late_quote_res.ok());
+    EXPECT_EQ(late_quote_res.status.code, ProtocolErrorCode::NotFound);
+
+    // Owner (Alice) recalling an old message (> 120s) is unrestricted by self_recall_window_sec.
+    const auto mod_recall = track_a.recall_message(
+        grp.value->chat.chat_id, base_msg.message_id, alice_id, 2, day2_ms + 60000);
+    ASSERT_TRUE(mod_recall.ok());
+  }
 }
 
 }  // namespace

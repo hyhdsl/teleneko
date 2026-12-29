@@ -83,8 +83,12 @@ class TrackAChatService {
   /**
    * @brief Recalls a Track A message, moving its ciphertext to `messages_retained` and emitting a signed tombstone.
    *
-   * Requires the actor to have `PermRecallAny` (owner/admin/moderator) in @p chat_id,
-   * signs the tombstone with the server checkpoint key, executes `recall_message_atomic()`,
+   * Authorization rules:
+   * - Actors with `RecallAnyMessage` (owner/admin/moderator) may recall any active message at any time.
+   * - Normal members may self-recall their own active messages only within
+   *   `server_policies.self_recall_window_sec` (default 120s; `0` disables member self-recall).
+   *
+   * Signs the tombstone with the server checkpoint key, executes `recall_message_atomic()`,
    * and appends an immutable `audit_logs` entry.
    *
    * @param chat_id            Target Track A chat (`c_<uuidv7>`).
