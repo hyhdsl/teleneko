@@ -1929,4 +1929,165 @@ TEST(CoreResilienceSecurityTest, InternalSecurityScopedTokensMtlsNoNewPrivsAndMy
   std::filesystem::remove_all(tmp, ec);
 }
 
+// =============================================================================
+// 9. Production Polish: Argon2id Worker Pool Offload, Prometheus /metrics,
+//    deploy/config/server.toml.example Parse, and CLI MySQL TLS/mTLS Alignment
+// =============================================================================
+TEST(CoreResilienceOpsTest, ProductionPolishAuthPoolMetricsTomlExampleAndCliMysqlTls) {
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   ("teleneko_res_ops_" + PrefixedUuidV7::generate(EntityPrefix::ChatA).str());
+  std::filesystem::create_directories(tmp);
+  EphemeralTestPki pki;
+  ASSERT_TRUE(generate_ephemeral_pki(tmp, pki));
+
+  // (a) Verify deploy/config/server.toml.example parses cleanly with expected production defaults.
+  {
+    const auto example_path =
+        std::filesystem::path(TELENEKO_SOURCE_DIR) / "deploy/config/server.toml.example";
+    ASSERT_TRUE(std::filesystem::exists(example_path));
+    teleneko::server::config::ServerRuntimeConfig rcfg;
+    std::string err;
+    ASSERT_TRUE(teleneko::server::config::load_server_config_toml(example_path, rcfg, &err)) << err;
+    EXPECT_TRUE(rcfg.mysql_require_tls);
+    EXPECT_TRUE(rcfg.mysql_ssl_verify_server_cert);
+    EXPECT_EQ(rcfg.tls_auth_worker_threads, 2U);
+    EXPECT_FALSE(rcfg.allow_unhardened_dev);
+  }
+
+  // (b) Verify server-cli StoreConnectionConfig parses MySQL TLS/mTLS fields from TOML.
+  {
+    const auto cli_toml = tmp / "cli_mysql_tls.toml";
+    std::ofstream ofs(cli_toml);
+    ofs << "[storage]\n"
+        << "mysql_host = \"db.internal\"\n"
+        << "mysql_port = 3307\n"
+        << "mysql_require_tls = true\n"
+        << "mysql_ssl_ca_pem = \"/etc/certs/ca.pem\"\n"
+        << "mysql_ssl_cert_pem = \"/etc/certs/cli.pem\"\n"
+        << "mysql_ssl_key_pem = \"/etc/certs/cli.key\"\n"
+        << "mysql_ssl_verify_server_cert = true\n";
+    ofs.close();
+
+    teleneko::cli::StoreConnectionConfig conn;
+    conn.config_toml_path = cli_toml;
+    std::string err;
+    ASSERT_TRUE(conn.apply_config_and_env_defaults(&err)) << err;
+    EXPECT_TRUE(conn.uses_mysql());
+    EXPECT_EQ(conn.mysql_host, "db.internal");
+    EXPECT_EQ(conn.mysql_port, 3307U);
+    EXPECT_TRUE(conn.mysql_require_tls);
+    EXPECT_EQ(conn.mysql_ssl_ca_pem, "/etc/certs/ca.pem");
+    EXPECT_EQ(conn.mysql_ssl_cert_pem, "/etc/certs/cli.pem");
+    EXPECT_EQ(conn.mysql_ssl_key_pem, "/etc/certs/cli.key");
+    EXPECT_TRUE(conn.mysql_ssl_verify_server_cert);
+  }
+
+  // (c) Verify Argon2id auth worker pool offload + authenticated Prometheus GET /metrics.
+  {
+    SqliteTrackAStore store((tmp / "ops.db").string());
+    ASSERT_TRUE(store.is_open());
+    ASSERT_TRUE(store.apply_migrations(load_sqlite_schema()).ok());
+    const int64_t t0 = 1'726'700'000'000LL;
+    ServerPolicyRecord pol;
+    pol.default_retention_days = 30;
+    pol.max_retention_days = 90;
+    pol.active_audit_key_version = 1;
+    pol.active_tak_pub = X25519KeyPair::generate().public_key;
+    pol.updated_at_ms = t0;
+    ASSERT_TRUE(store.upsert_policy(pol).ok());
+
+    const std::string pwd_hash = *TotpAuthenticator::hash_secret_argon2id("pool-pass-123");
+    for (int i = 0; i < 4; ++i) {
+      UserRecord u;
+      u.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+      u.username = "pool_u_" + std::to_string(i);
+      u.password_hash = pwd_hash;
+      u.identity_ed25519_pub = Ed25519KeyPair::generate().public_key;
+      u.created_at_ms = t0;
+      ASSERT_TRUE(store.create_user(u).ok());
+    }
+
+    TrackAChatService track_a(store, Ed25519KeyPair::generate());
+    RamOnlyFrameForwarder track_b;
+    CasMediaStorage cas(tmp / "media", store);
+    AuthenticationService auth(store);
+    TrackIsolationRouter router(track_a, track_b, &cas);
+    router.set_auth_service(&auth);
+    ReviewHttpApi review_api(store, track_a);
+    McpServerAdapter mcp_adapter(store, track_a);
+
+    asio::io_context io_ctx;
+    TlsGatewayConfig gcfg;
+    gcfg.bind_address = "127.0.0.1";
+    gcfg.port = 0;
+    gcfg.cert_chain_pem_path = pki.server_cert_pem.string();
+    gcfg.private_key_pem_path = pki.server_key_pem.string();
+    gcfg.auth_worker_threads = 2;
+    TlsFrameGateway gateway(io_ctx, gcfg, store, auth, track_a, track_b, router);
+    gateway.start();
+
+    ControlPlaneHttpConfig hcfg;
+    hcfg.bind_address = "127.0.0.1";
+    hcfg.port = 0;
+    hcfg.bearer_token = "metrics-token-99";
+    hcfg.tls_cert_pem_path = pki.server_cert_pem.string();
+    hcfg.tls_key_pem_path = pki.server_key_pem.string();
+    hcfg.extra_metrics_provider = [&gateway]() {
+      return "teleneko_tls_active_connections " +
+             std::to_string(gateway.active_connection_count()) + "\n";
+    };
+    ControlPlaneHttpServer http_srv(io_ctx, hcfg, review_api, mcp_adapter);
+    http_srv.start();
+
+    const uint16_t tls_port = gateway.bound_port();
+    const uint16_t https_port = http_srv.bound_port();
+    std::thread srv_thread([&io_ctx]() { io_ctx.run(); });
+
+    // 4 concurrent Argon2id logins processed via the 2-thread auth worker pool.
+    TlsClientConfig ccfg;
+    ccfg.ca_bundle_pem_path = pki.ca_cert_pem.string();
+    std::atomic<int> logins_ok{0};
+    std::vector<std::thread> login_threads;
+    for (int i = 0; i < 4; ++i) {
+      login_threads.emplace_back([&, i]() {
+        TlsBinaryClient cli(ccfg);
+        std::string err;
+        if (!cli.connect("127.0.0.1", tls_port, &err)) return;
+        const auto lr = cli.login("pool_u_" + std::to_string(i), "pool-pass-123", "", "", "dev",
+                                  Ed25519KeyPair::generate().public_key,
+                                  X25519KeyPair::generate().public_key);
+        if (lr.has_value()) ++logins_ok;
+        cli.close();
+      });
+    }
+    for (auto& t : login_threads) t.join();
+    EXPECT_EQ(logins_ok.load(), 4);
+
+    // GET /metrics without Bearer token -> 401 Unauthorized.
+    const std::string unauth_metrics = send_https_request(
+        https_port, pki.ca_cert_pem, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    EXPECT_NE(unauth_metrics.find("HTTP/1.1 401 Unauthorized"), std::string::npos);
+
+    // GET /metrics with valid Bearer token -> 200 OK + Prometheus text exposition.
+    const std::string ok_metrics = send_https_request(
+        https_port, pki.ca_cert_pem,
+        "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer metrics-token-99\r\n\r\n");
+    EXPECT_NE(ok_metrics.find("HTTP/1.1 200 OK"), std::string::npos);
+    EXPECT_NE(ok_metrics.find("text/plain; version=0.0.4"), std::string::npos);
+    EXPECT_NE(ok_metrics.find("teleneko_control_requests_total "), std::string::npos);
+    EXPECT_NE(ok_metrics.find("teleneko_control_auth_failures_total 1"), std::string::npos);
+    EXPECT_NE(ok_metrics.find("teleneko_tls_active_connections "), std::string::npos);
+
+    asio::post(io_ctx, [&]() {
+      http_srv.stop();
+      gateway.stop();
+    });
+    io_ctx.stop();
+    srv_thread.join();
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
+}
+
 }  // namespace

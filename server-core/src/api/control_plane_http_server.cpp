@@ -121,7 +121,8 @@ ControlPlaneHttpServer::ControlPlaneHttpServer(asio::io_context& io_ctx,
       review_bearer_token_(cfg.review_bearer_token),
       mcp_bearer_token_(cfg.mcp_bearer_token),
       ssl_ctx_(maybe_create_control_tls_context(cfg)),
-      request_timeout_sec_(cfg.request_timeout_sec) {}
+      request_timeout_sec_(cfg.request_timeout_sec),
+      extra_metrics_provider_(cfg.extra_metrics_provider) {}
 
 bool ControlPlaneHttpServer::verify_bearer_token(std::string_view authorization_header,
                                                  std::string_view expected_token) noexcept {
@@ -180,6 +181,7 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
                                                       std::string_view request_id,
                                                       std::string_view body) {
   const int64_t now = current_utc_ms();
+  requests_total_.fetch_add(1, std::memory_order_relaxed);
 
   // Lightweight liveness probe (unauthenticated, no storage dependency).
   if (method == "GET" && target == "/healthz") {
@@ -200,6 +202,7 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
         !mcp_bearer_token_.empty() ? std::string_view(mcp_bearer_token_)
                                    : std::string_view(bearer_token_);
     if (!verify_bearer_token(auth_header, expected)) {
+      auth_failures_total_.fetch_add(1, std::memory_order_relaxed);
       return make_http_error(401, "UNAUTHORIZED", "missing or invalid MCP bearer token", request_id);
     }
   } else if (is_review_route) {
@@ -207,6 +210,7 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
         !review_bearer_token_.empty() ? std::string_view(review_bearer_token_)
                                       : std::string_view(bearer_token_);
     if (!verify_bearer_token(auth_header, expected)) {
+      auth_failures_total_.fetch_add(1, std::memory_order_relaxed);
       return make_http_error(401, "UNAUTHORIZED", "missing or invalid review bearer token",
                              request_id);
     }
@@ -216,6 +220,7 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
         (!review_bearer_token_.empty() && verify_bearer_token(auth_header, review_bearer_token_)) ||
         (!mcp_bearer_token_.empty() && verify_bearer_token(auth_header, mcp_bearer_token_));
     if (!ok_any) {
+      auth_failures_total_.fetch_add(1, std::memory_order_relaxed);
       return make_http_error(401, "UNAUTHORIZED", "missing or invalid bearer token", request_id);
     }
   }
@@ -339,7 +344,54 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& st
                 asio::buffers_begin(buf.data()) + static_cast<std::ptrdiff_t>(content_length));
   }
 
-  // 5. Dispatch request and write a single HTTP/1.1 response with X-Request-Id and Connection: close.
+  // 5. Handle Prometheus text exposition `GET /metrics` (authenticated; zero Track B metadata).
+  if (method == "GET" && target == "/metrics") {
+    requests_total_.fetch_add(1, std::memory_order_relaxed);
+    const bool any_token_set =
+        !bearer_token_.empty() || !review_bearer_token_.empty() || !mcp_bearer_token_.empty();
+    const bool authed =
+        !any_token_set ||
+        (!bearer_token_.empty() && verify_bearer_token(auth_header, bearer_token_)) ||
+        (!review_bearer_token_.empty() && verify_bearer_token(auth_header, review_bearer_token_)) ||
+        (!mcp_bearer_token_.empty() && verify_bearer_token(auth_header, mcp_bearer_token_));
+    if (!authed) {
+      auth_failures_total_.fetch_add(1, std::memory_order_relaxed);
+      const auto err_resp =
+          make_http_error(401, "UNAUTHORIZED", "missing or invalid bearer token", req_id);
+      const std::string json_str = err_resp.body.dump();
+      const std::string http_401 =
+          "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nX-Request-Id: " +
+          req_id + "\r\nWWW-Authenticate: Bearer\r\nContent-Length: " +
+          std::to_string(json_str.size()) + "\r\nConnection: close\r\n\r\n" + json_str;
+      co_await asio::async_write(stream, asio::buffer(http_401),
+                                 asio::redirect_error(asio::use_awaitable, ec));
+      co_return;
+    }
+
+    std::ostringstream prom;
+    prom << "# HELP teleneko_control_requests_total Total control-plane HTTP requests served.\n"
+         << "# TYPE teleneko_control_requests_total counter\n"
+         << "teleneko_control_requests_total " << requests_total_.load(std::memory_order_relaxed)
+         << "\n"
+         << "# HELP teleneko_control_auth_failures_total Total control-plane Bearer auth failures.\n"
+         << "# TYPE teleneko_control_auth_failures_total counter\n"
+         << "teleneko_control_auth_failures_total "
+         << auth_failures_total_.load(std::memory_order_relaxed) << "\n";
+    if (extra_metrics_provider_) {
+      prom << extra_metrics_provider_();
+    }
+    const std::string prom_body = prom.str();
+    const std::string http_metrics =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
+        "X-Request-Id: " +
+        req_id + "\r\nContent-Length: " + std::to_string(prom_body.size()) +
+        "\r\nConnection: close\r\n\r\n" + prom_body;
+    co_await asio::async_write(stream, asio::buffer(http_metrics),
+                               asio::redirect_error(asio::use_awaitable, ec));
+    co_return;
+  }
+
+  // 6. Dispatch request and write a single HTTP/1.1 response with X-Request-Id and Connection: close.
   const auto resp =
       route_request(method, target, auth_header, reviewer_header, actor_header, req_id, body);
   const std::string json_str = resp.body.is_null() ? std::string{} : resp.body.dump();

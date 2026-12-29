@@ -400,6 +400,10 @@ int main(int argc, char** argv) {
   teleneko::server::network::TlsFrameGateway gateway(
       io_ctx, gcfg, *store, auth_svc, track_a, track_b, router);
 
+  std::atomic<uint64_t> maint_cycles_total{0};
+  std::atomic<uint64_t> maint_pruned_messages_total{0};
+  std::atomic<uint64_t> maint_pruned_media_total{0};
+
   teleneko::server::api::ControlPlaneHttpConfig hcfg;
   hcfg.bind_address = cfg.control_bind;
   hcfg.port = cfg.control_port;
@@ -409,6 +413,25 @@ int main(int argc, char** argv) {
   hcfg.tls_cert_pem_path = cfg.control_tls_cert_pem;
   hcfg.tls_key_pem_path = cfg.control_tls_key_pem;
   hcfg.tls_client_ca_pem_path = cfg.control_tls_client_ca_pem;
+  hcfg.extra_metrics_provider = [&]() -> std::string {
+    std::ostringstream oss;
+    oss << "# HELP teleneko_tls_active_connections Current active TLS 1.3 gateway connections.\n"
+        << "# TYPE teleneko_tls_active_connections gauge\n"
+        << "teleneko_tls_active_connections " << gateway.active_connection_count() << "\n"
+        << "# HELP teleneko_maintenance_cycles_total Completed Track A maintenance cycles.\n"
+        << "# TYPE teleneko_maintenance_cycles_total counter\n"
+        << "teleneko_maintenance_cycles_total " << maint_cycles_total.load(std::memory_order_relaxed)
+        << "\n"
+        << "# HELP teleneko_maintenance_pruned_messages_total Expired Track A messages pruned.\n"
+        << "# TYPE teleneko_maintenance_pruned_messages_total counter\n"
+        << "teleneko_maintenance_pruned_messages_total "
+        << maint_pruned_messages_total.load(std::memory_order_relaxed) << "\n"
+        << "# HELP teleneko_maintenance_pruned_media_blobs_total Unreferenced CAS blobs pruned.\n"
+        << "# TYPE teleneko_maintenance_pruned_media_blobs_total counter\n"
+        << "teleneko_maintenance_pruned_media_blobs_total "
+        << maint_pruned_media_total.load(std::memory_order_relaxed) << "\n";
+    return oss.str();
+  };
   teleneko::server::api::ControlPlaneHttpServer control_http(io_ctx, hcfg, review_api, mcp_adapter);
 
   // Optional periodic Track A background maintenance (retention prune + CAS GC + Merkle checkpoints).
@@ -425,6 +448,9 @@ int main(int argc, char** argv) {
                               std::chrono::system_clock::now().time_since_epoch())
                               .count();
       const auto rep = maintenance.run_once(now);
+      maint_cycles_total.fetch_add(1, std::memory_order_relaxed);
+      maint_pruned_messages_total.fetch_add(rep.pruned_messages, std::memory_order_relaxed);
+      maint_pruned_media_total.fetch_add(rep.pruned_media_blobs, std::memory_order_relaxed);
       logger.info("maintenance", "cycle_completed",
                   {{"chats_scanned", rep.chats_scanned},
                    {"pruned_messages", rep.pruned_messages},
