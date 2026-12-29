@@ -188,9 +188,11 @@ EngineResult<EmptyOk> ClientAppEngine::connect(std::chrono::milliseconds timeout
 }
 
 void ClientAppEngine::disconnect() {
+  wipe_all_track_b_sessions();
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     authenticated_ = false;
+    is_guest_ = false;
     has_authenticated_once_ = false;
     stored_creds_.valid = false;
     wipe_string(stored_creds_.password);
@@ -797,6 +799,16 @@ EngineResult<SendMessageResult> ClientAppEngine::send_track_a_message(
   if (content.client_sent_at_ms == 0) {
     content.client_sent_at_ms = now_utc_ms();
   }
+  if (cfg_.gpg_auto_sign_messages && !cfg_.gpg_key_fingerprint.empty() &&
+      !content.gpg_signature.has_value()) {
+    const auto gpg_res = crypto::GpgDetachedSigner::sign_message_content(
+        content, cfg_.gpg_key_fingerprint);
+    if (!gpg_res.ok) {
+      return EngineResult<SendMessageResult>::failure(
+          ProtocolErrorCode::InvalidSignature,
+          "GPG auto-sign failed: " + gpg_res.diagnostic);
+    }
+  }
   std::string codec_err;
   const auto plain_bytes = MessageContentCodec::encode(content, &codec_err);
   if (!plain_bytes.has_value()) {
@@ -1301,6 +1313,7 @@ ClientUiSnapshot ClientAppEngine::snapshot() const {
   std::lock_guard<std::mutex> lock(state_mutex_);
   snap.connected = connected_;
   snap.authenticated = authenticated_;
+  snap.is_guest = is_guest_;
   snap.user_id = user_id_;
   snap.username = username_;
   snap.device_id = device_id_;
@@ -1330,6 +1343,41 @@ ClientUiSnapshot ClientAppEngine::snapshot() const {
     if (!active.empty()) {
       snap.typing_users[cid] = std::move(active);
     }
+  }
+
+  for (const auto& [sid, entry] : track_b_sessions_) {
+    TrackBSessionSummaryView sv;
+    sv.session_id = entry.session_id;
+    sv.peer_user_id = entry.peer_user_id;
+    sv.peer_device_id = entry.peer_device_id;
+    sv.is_initiator = entry.is_initiator;
+    sv.active = !entry.ratchet.is_wiped();
+    sv.pending_accept = false;
+    sv.unread_volatile_count = entry.unread_notices.size();
+    snap.track_b_sessions.push_back(std::move(sv));
+    for (const auto& n : entry.unread_notices) {
+      snap.track_b_unread_notices.push_back(n);
+    }
+  }
+  for (const auto& [sid, offer] : track_b_incoming_offers_) {
+    TrackBSessionSummaryView sv;
+    sv.session_id = offer.session_id;
+    sv.peer_user_id = offer.initiator_user_id;
+    sv.peer_device_id = offer.initiator_device_id;
+    sv.is_initiator = false;
+    sv.active = false;
+    sv.pending_accept = true;
+    snap.track_b_sessions.push_back(std::move(sv));
+  }
+  for (const auto& [sid, offer] : track_b_pending_offers_) {
+    TrackBSessionSummaryView sv;
+    sv.session_id = offer.session_id;
+    sv.peer_user_id = offer.peer_user_id;
+    sv.peer_device_id = offer.peer_device_id;
+    sv.is_initiator = true;
+    sv.active = false;
+    sv.pending_accept = false;
+    snap.track_b_sessions.push_back(std::move(sv));
   }
   return snap;
 }
@@ -1522,6 +1570,8 @@ void ClientAppEngine::handle_server_push(const EvtServerPushFrame& push) {
       last_status_message_ = "epoch rotated for " + ev.chat_id();
     }
     notify_ui();
+  } else if (push.track == FrameTrack::TrackB) {
+    handle_track_b_push(push);
   }
 }
 

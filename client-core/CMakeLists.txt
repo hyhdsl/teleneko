@@ -10,6 +10,7 @@ add_library(teleneko_client_core STATIC
   src/storage/local_message_search_index.cpp
   src/session/async_client_session.cpp
   src/session/client_app_engine.cpp
+  src/session/client_app_engine_extensions.cpp
 )
 
 target_include_directories(teleneko_client_core PUBLIC

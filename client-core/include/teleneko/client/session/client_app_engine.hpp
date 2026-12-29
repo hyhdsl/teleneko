@@ -33,11 +33,15 @@
 #include <vector>
 
 #include "teleneko/client/config/client_runtime_config.hpp"
+#include "teleneko/client/crypto/gpg_detached_signer.hpp"
+#include "teleneko/client/crypto/track_b_double_ratchet.hpp"
 #include "teleneko/client/session/async_client_session.hpp"
+#include "teleneko/client/state/merkle_checkpoint_verifier.hpp"
 #include "teleneko/client/storage/encrypted_local_vault.hpp"
 #include "teleneko/client/storage/local_message_search_index.hpp"
 #include "teleneko/shared/crypto/dual_key_envelope.hpp"
 #include "teleneko/shared/crypto/secure_byte_buffer.hpp"
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include "teleneko/shared/protocol/frame_track_and_type.hpp"
 #include "teleneko/shared/protocol/message_content_codec.hpp"
 #include "teleneko/shared/protocol/protocol_error_code.hpp"
@@ -170,9 +174,86 @@ struct AuthSessionInfo {
   std::string username;
   std::string device_id;
   std::string device_name;
+  bool is_guest = false;
+  int64_t guest_expires_at_ms = 0;
   uint32_t active_audit_key_version = 1;
   shared::crypto::AuditPolicyMode audit_policy_mode = shared::crypto::AuditPolicyMode::Single;
   size_t auditor_count = 1;
+};
+
+/**
+ * @brief Public device descriptor returned by `lookup_user_devices()`.
+ */
+struct UserDeviceView {
+  std::string device_id;
+  std::string device_name;
+  std::array<uint8_t, 32> sign_ed25519_pub{};
+  std::array<uint8_t, 32> dh_x25519_pub{};
+  bool is_online = false;
+  int64_t last_seen_ms = 0;
+  int64_t created_at_ms = 0;
+};
+
+/**
+ * @brief Registered user device directory returned by `lookup_user_devices()`.
+ */
+struct UserDeviceDirectoryView {
+  std::string user_id;
+  std::string username;
+  std::vector<UserDeviceView> devices;
+};
+
+/**
+ * @brief Unified L2 per-chat policy snapshot.
+ */
+struct ChatPolicyView {
+  std::optional<uint32_t> retention_days_override;
+  uint32_t slow_mode_max_msgs_per_min = 0;
+  std::optional<uint32_t> mention_all_daily_limit_override;
+  std::optional<bool> allow_guests_override;
+  bool allow_media_upload = true;
+  bool allow_member_invite = false;
+  std::string extra_policy_json;
+};
+
+/**
+ * @brief Partial update parameters for `update_chat_policy()`.
+ */
+struct ChatPolicyUpdateInput {
+  std::optional<uint32_t> retention_days_override;
+  bool reset_retention_days_override = false;
+  std::optional<uint32_t> slow_mode_max_msgs_per_min;
+  std::optional<uint32_t> mention_all_daily_limit_override;
+  bool reset_mention_all_daily_limit_override = false;
+  std::optional<bool> allow_guests_override;
+  bool reset_allow_guests_override = false;
+  std::optional<bool> allow_media_upload;
+  std::optional<bool> allow_member_invite;
+  std::optional<std::string> extra_policy_json;
+};
+
+/**
+ * @brief RAM-only summary of a Track B (`s_<uuidv7>`) secret session (never persisted).
+ */
+struct TrackBSessionSummaryView {
+  std::string session_id;
+  std::string peer_user_id;
+  std::string peer_device_id;
+  bool is_initiator = false;
+  bool active = false;         ///< True once handshake completed and Double Ratchet is active.
+  bool pending_accept = false; ///< True when an incoming offer awaits `accept_track_b_session()`.
+  size_t unread_volatile_count = 0;
+};
+
+/**
+ * @brief Metadata handle for an unread RAM-only Track B burn-after-read message (never plaintext).
+ */
+struct TrackBVolatileNotice {
+  std::string session_id;
+  uint64_t volatile_id = 0;
+  uint32_t msg_num = 0;
+  uint32_t burn_after_read_sec = 30;
+  int64_t received_at_ms = 0;
 };
 
 /**
@@ -181,6 +262,7 @@ struct AuthSessionInfo {
 struct ClientUiSnapshot {
   bool connected = false;
   bool authenticated = false;
+  bool is_guest = false;
   std::string user_id;
   std::string username;
   std::string device_id;
@@ -192,6 +274,10 @@ struct ClientUiSnapshot {
   std::vector<ChatSummaryView> chats;
   /// Map from `chat_id` to currently typing `sender_id` list (RAM-only).
   std::unordered_map<std::string, std::vector<std::string>> typing_users;
+  /// Active and pending Track B (`s_<uuidv7>`) secret sessions (RAM-only).
+  std::vector<TrackBSessionSummaryView> track_b_sessions;
+  /// Unread Track B burn-after-read handles awaiting `read_and_burn_track_b_message()`.
+  std::vector<TrackBVolatileNotice> track_b_unread_notices;
 };
 
 /**
@@ -269,6 +355,36 @@ class ClientAppEngine {
       std::chrono::milliseconds timeout = kDefaultRpcTimeout);
 
   /**
+   * @brief Acquires an ephemeral Track A guest lease (`ControlGuestLeaseRequest`).
+   */
+  EngineResult<AuthSessionInfo> login_as_guest(
+      const std::string& display_name,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Queries active enrolled devices and public keys for a registered user.
+   */
+  EngineResult<UserDeviceDirectoryView> lookup_user_devices(
+      const std::string& user_id,
+      const std::string& username = "",
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Revokes one of the caller's enrolled devices (`ControlDeviceRevoke`).
+   */
+  EngineResult<EmptyOk> revoke_device(const std::string& target_device_id,
+                                      const std::string& totp_code = "",
+                                      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Changes the authenticated user's password online (`ControlChangePassword`).
+   */
+  EngineResult<EmptyOk> change_password(const std::string& current_password,
+                                        const std::string& new_password,
+                                        const std::string& totp_code = "",
+                                        std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
    * @brief Fetches the caller's Track A chats and automatically unseals per-device epoch keys.
    */
   EngineResult<std::vector<ChatSummaryView>> refresh_chats(
@@ -330,6 +446,153 @@ class ClientAppEngine {
   EngineResult<EmptyOk> rename_chat(const std::string& chat_id,
                                     const std::string& new_title,
                                     std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Promotes or demotes a Track A chat member's RBAC role.
+   */
+  EngineResult<EmptyOk> set_member_role(const std::string& chat_id,
+                                        const std::string& target_principal_id,
+                                        const std::string& new_role,
+                                        std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Atomically transfers Track A chat ownership to another active registered member.
+   */
+  EngineResult<EmptyOk> transfer_ownership(const std::string& chat_id,
+                                           const std::string& target_user_id,
+                                           std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Temporarily mutes or unmutes a lower-privileged member in a Track A chat.
+   */
+  EngineResult<EmptyOk> mute_member(const std::string& chat_id,
+                                    const std::string& target_principal_id,
+                                    int64_t muted_until_ms,
+                                    std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Updates caller's personal notification mute preference for a Track A chat.
+   */
+  EngineResult<EmptyOk> set_chat_mute(const std::string& chat_id,
+                                      int64_t muted_until_ms,
+                                      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Configures per-chat slow mode (max messages per minute per normal member; 0 disables).
+   */
+  EngineResult<EmptyOk> set_slow_mode(const std::string& chat_id,
+                                      uint32_t max_msgs_per_min,
+                                      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Atomically updates unified L2 per-chat policy fields under L1 tenant ceilings.
+   */
+  EngineResult<ChatPolicyView> update_chat_policy(
+      const std::string& chat_id,
+      const ChatPolicyUpdateInput& update,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Sets or replaces the announcement banner of a Track A chat (`TrackAAnnouncementSet`).
+   */
+  EngineResult<EmptyOk> set_announcement(const std::string& chat_id,
+                                         const std::vector<uint8_t>& announcement_blob,
+                                         const std::vector<uint8_t>& announcement_sig = {},
+                                         std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Forwards a cached decrypted Track A message into @p to_chat_id with sanitized provenance.
+   */
+  EngineResult<SendMessageResult> forward_track_a_message(
+      const std::string& from_chat_id,
+      const std::string& message_id,
+      const std::string& to_chat_id,
+      std::string_view origin_sender_hint = "",
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief End-to-end encrypts a file with a fresh XChaCha20-Poly1305 key and uploads it to Track A CAS.
+   *
+   * Returns a ready-to-embed `MediaAttachment` descriptor containing the ciphertext SHA-256 and
+   * secret file decryption key/nonce (never visible to the server).
+   */
+  EngineResult<shared::protocol::MediaAttachment> upload_track_a_media(
+      const std::string& chat_id,
+      std::span<const uint8_t> plaintext_bytes,
+      const std::string& filename,
+      const std::string& mime_type = "application/octet-stream",
+      uint32_t width = 0,
+      uint32_t height = 0,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Downloads an encrypted CAS media blob, verifies its SHA-256 digest, and decrypts it in RAM.
+   */
+  EngineResult<shared::crypto::SecureByteBuffer> download_track_a_media(
+      const std::string& chat_id,
+      const shared::protocol::MediaAttachment& attachment,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Fetches and cryptographically verifies the latest Merkle checkpoint for @p chat_id.
+   */
+  EngineResult<state::ClientCheckpointView> verify_chat_checkpoint(
+      const std::string& chat_id,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Verifies a message's optional detached GPG signature against the sender's hosted public key.
+   */
+  EngineResult<crypto::GpgVerifyResult> verify_message_gpg_signature(
+      const std::string& sender_user_id,
+      const shared::protocol::StructuredMessageContent& content,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  // =========================================================================
+  // Track B (1:1 online-only, device-bound, RAM-only burn-after-read)
+  // =========================================================================
+
+  /**
+   * @brief Initiates a 1:1 device-bound Track B Double Ratchet session (`TrackBSessionOffer`).
+   * @return Newly generated canonical `s_<uuidv7>` session ID on success.
+   */
+  EngineResult<std::string> initiate_track_b_session(
+      const std::string& peer_user_id,
+      const std::string& peer_device_id,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Accepts a pending incoming Track B session offer (`TrackBSessionAccept`).
+   */
+  EngineResult<EmptyOk> accept_track_b_session(
+      const std::string& session_id,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Encrypts and relays an ephemeral burn-after-read Track B message (`TrackBRatchetMessage`).
+   */
+  EngineResult<uint32_t> send_track_b_message(
+      const std::string& session_id,
+      std::span<const uint8_t> plaintext,
+      uint32_t burn_after_read_sec = 30,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Reads an unread Track B volatile message once, burns it from RAM, and sends `TrackBBurnAck`.
+   */
+  EngineResult<shared::crypto::SecureByteBuffer> read_and_burn_track_b_message(
+      const std::string& session_id,
+      uint64_t volatile_id);
+
+  /**
+   * @brief Sweeps and zeroes all expired Track B volatile messages across active sessions.
+   */
+  size_t sweep_expired_track_b_messages();
+
+  /**
+   * @brief Immediately zeroes and destroys all RAM-only Track B sessions and pending handshakes.
+   */
+  void wipe_all_track_b_sessions();
 
   /**
    * @brief Encrypts, signs, and sends a structured Track A message under the active audit policy.
@@ -502,8 +765,33 @@ class ClientAppEngine {
     bool valid = false;
   };
 
+  struct PendingTrackBOffer {
+    std::string session_id;
+    std::string peer_user_id;
+    std::string peer_device_id;
+    shared::crypto::X25519KeyPair own_ephemeral;
+  };
+
+  struct IncomingTrackBOffer {
+    std::string session_id;
+    std::string initiator_user_id;
+    std::string initiator_device_id;
+    std::array<uint8_t, 32> initiator_ephemeral_pub{};
+    int64_t created_at_ms = 0;
+  };
+
+  struct ActiveTrackBSessionEntry {
+    std::string session_id;
+    std::string peer_user_id;
+    std::string peer_device_id;
+    bool is_initiator = false;
+    crypto::TrackBDoubleRatchetSession ratchet;
+    std::vector<TrackBVolatileNotice> unread_notices;
+  };
+
   void on_session_event(const ClientEvent& ev);
   void handle_server_push(const EvtServerPushFrame& push);
+  void handle_track_b_push(const EvtServerPushFrame& push);
   void trigger_reconnect_recovery();
   void notify_ui();
   void ensure_device_keys_locked();
@@ -530,6 +818,7 @@ class ClientAppEngine {
   mutable std::mutex state_mutex_;
   bool connected_ = false;
   bool authenticated_ = false;
+  bool is_guest_ = false;
   bool has_authenticated_once_ = false;
   std::string user_id_;
   std::string username_;
@@ -554,6 +843,14 @@ class ClientAppEngine {
   std::unordered_map<std::string, ChatSummaryView> chats_;
   /// RAM-only typing users: `chat_id -> (sender_id -> expires_at_ms)`.
   std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> typing_state_;
+  /// Last verified Merkle checkpoint per Track A chat for hash-chain continuity.
+  std::unordered_map<std::string, state::ClientCheckpointView> verified_checkpoints_;
+  /// RAM-only Track B pending outgoing offers (wiped on disconnect/shutdown).
+  std::unordered_map<std::string, PendingTrackBOffer> track_b_pending_offers_;
+  /// RAM-only Track B pending incoming offers awaiting accept (wiped on disconnect/shutdown).
+  std::unordered_map<std::string, IncomingTrackBOffer> track_b_incoming_offers_;
+  /// RAM-only active Track B Double Ratchet sessions (wiped on disconnect/shutdown).
+  std::unordered_map<std::string, ActiveTrackBSessionEntry> track_b_sessions_;
   std::string last_status_message_;
   uint64_t reconnect_recovery_count_ = 0;
 
