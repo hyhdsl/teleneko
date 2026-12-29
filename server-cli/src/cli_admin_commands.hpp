@@ -57,6 +57,14 @@ struct UserResetRecoveryCodesOptions {
   size_t count = 8;            ///< Number of fresh single-use recovery codes to generate.
 };
 
+/** @brief Options for `user reset-password` (operator Argon2id password reset). */
+struct UserResetPasswordOptions {
+  StoreConnectionConfig conn;               ///< Track A store connection configuration.
+  std::string user_id;                      ///< Target user ID (`u_<uuidv7>`).
+  std::string new_password;                 ///< New password (min 8 bytes; hashed with Argon2id).
+  std::string operator_id = "cli_operator"; ///< Operator ID recorded in `audit_logs`.
+};
+
 // --- device subcommands ---
 
 /** @brief Options for `device list` (active devices for a user). */
@@ -82,6 +90,12 @@ struct ChatCreateOptions {
   std::string title;                               ///< Human-readable chat title.
   std::optional<uint32_t> retention_days_override; ///< Optional per-chat retention window in days.
   std::string owner_user_id;                       ///< Optional initial owner user ID (`u_<uuidv7>`).
+};
+
+/** @brief Options for `chat list` (list Track A `c_<uuidv7>` chats). */
+struct ChatListOptions {
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  uint32_t limit = 100;        ///< Maximum number of Track A chats to return.
 };
 
 /** @brief Options for `chat info`. */
@@ -206,6 +220,11 @@ struct AuditKeygenOptions {
   std::filesystem::path priv_out_path;  ///< Target `0600` output path for 32-byte hex `TAK_priv`.
 };
 
+/** @brief Options for `audit policy show` (inspect active single- or multi-auditor policy). */
+struct AuditPolicyShowOptions {
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+};
+
 /** @brief Options for `audit policy set` (configure single / any_of_n / all_of_n multi-auditor policy). */
 struct AuditPolicySetOptions {
   StoreConnectionConfig conn;                 ///< Track A store connection configuration.
@@ -213,6 +232,24 @@ struct AuditPolicySetOptions {
   std::vector<std::string> auditor_specs;     ///< Entries formatted as `"<auditor_id>:<64-hex-x25519-pub>"`.
   std::optional<uint32_t> key_version;        ///< Optional explicit `audit_key_version` (defaults to current + 1).
   std::string operator_id = "cli_operator";   ///< Operator ID recorded in `audit_logs`.
+};
+
+/** @brief Options for `audit decrypt-share` (air-gapped single-auditor DEK share extraction). */
+struct AuditDecryptShareOptions {
+  StoreConnectionConfig conn;                  ///< Track A store connection configuration.
+  std::filesystem::path offline_tak_priv_path; ///< Path to 32-byte hex `TAK_priv` on this auditor's machine.
+  std::string chat_id;                         ///< Track A chat ID (`c_<uuidv7>`); `s_*` rejected.
+  std::string message_id;                      ///< Retained message ID (`m_<uuidv7>`).
+  std::filesystem::path out_share_path;        ///< Optional `0600` JSON output file path for the decrypted share.
+};
+
+/** @brief Options for `audit combine-shares` (combine air-gapped auditor shares to decrypt plaintext). */
+struct AuditCombineSharesOptions {
+  StoreConnectionConfig conn;               ///< Track A store connection configuration.
+  std::string chat_id;                      ///< Track A chat ID (`c_<uuidv7>`); `s_*` rejected.
+  std::string message_id;                   ///< Retained message ID (`m_<uuidv7>`).
+  std::vector<std::string> share_specs;     ///< Repeatable JSON share file paths or `<slot>:<total>:<mode>:<64-hex>` specs.
+  std::string operator_id = "cli_operator"; ///< Operator ID recorded in `audit_logs`.
 };
 
 /** @brief Options for `audit derive-subkey` (hardened HKDF-SHA256 TAK subkey derivation). */
@@ -259,6 +296,8 @@ CliExitCode run_cmd_user_info(const UserInfoOptions& opts, const OutputStyle& st
 CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Replaces a user's single-use TOTP recovery codes with freshly generated ones. */
 CliExitCode run_cmd_user_reset_recovery_codes(const UserResetRecoveryCodesOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Resets a registered user's Argon2id password hash and records `CLI_USER_PASSWORD_RESET`. */
+CliExitCode run_cmd_user_reset_password(const UserResetPasswordOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
 /** @brief Lists active registered devices for a user. */
 CliExitCode run_cmd_device_list(const DeviceListOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
@@ -267,6 +306,8 @@ CliExitCode run_cmd_device_revoke(const DeviceRevokeOptions& opts, const OutputS
 
 /** @brief Creates a new Track A chat (`c_<uuidv7>`) and optionally assigns an initial owner. */
 CliExitCode run_cmd_chat_create(const ChatCreateOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Lists Track A chats (`c_<uuidv7>`) up to `opts.limit`. */
+CliExitCode run_cmd_chat_list(const ChatListOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Displays Track A chat metadata, epoch, and retention override (rejects `s_*`). */
 CliExitCode run_cmd_chat_info(const ChatInfoOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Lists active members and RBAC roles in a Track A chat (rejects `s_*`). */
@@ -301,8 +342,14 @@ CliExitCode run_cmd_audit_list(const AuditListOptions& opts, const OutputStyle& 
 CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Generates an independent offline X25519 auditor keypair (no master key) and writes `0600` private key. */
 CliExitCode run_cmd_audit_keygen(const AuditKeygenOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Displays the active single- or multi-auditor policy from `server_policies`. */
+CliExitCode run_cmd_audit_policy_show(const AuditPolicyShowOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Updates the active multi-auditor sealing policy (`single | any_of_n | all_of_n`) in `server_policies`. */
 CliExitCode run_cmd_audit_policy_set(const AuditPolicySetOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Extracts a single auditor's decrypted DEK share offline (private key never leaves this device). */
+CliExitCode run_cmd_audit_decrypt_share(const AuditDecryptShareOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Combines collected offline auditor shares (order-independent) to decrypt a retained Track A message. */
+CliExitCode run_cmd_audit_combine_shares(const AuditCombineSharesOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Derives a hardened HKDF-SHA256 X25519 TAK subkey from an offline master seed and optionally rotates policy. */
 CliExitCode run_cmd_audit_derive_subkey(const AuditDeriveSubkeyOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 

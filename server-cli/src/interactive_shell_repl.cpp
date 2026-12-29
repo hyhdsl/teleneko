@@ -54,15 +54,17 @@ bool has_flag(const std::vector<std::string>& tokens, const std::string& flag) {
 /** @brief Prints the interactive command tree and REPL session built-ins. */
 void print_repl_help(std::ostream& out) {
   out << "teleneko operations CLI command tree:\n"
-      << "  Lifecycle:  init | backup | prune\n"
-      << "  Users:      user create | user list | user info | user set-status | user reset-recovery-codes\n"
+      << "  Lifecycle:  init | backup | prune | version\n"
+      << "  Users:      user create | user list | user info | user set-status\n"
+      << "              user reset-password | user reset-recovery-codes\n"
       << "  Devices:    device list | device revoke\n"
-      << "  Chats (A):  chat create | chat info | chat members | chat add-member | chat kick\n"
-      << "              chat rename | chat transfer-owner | chat mute-member | chat policy show|set\n"
-      << "              (legacy aliases: chat set-retention | chat set-slow-mode)\n"
+      << "  Chats (A):  chat create | chat list | chat info | chat members | chat add-member\n"
+      << "              chat kick | chat rename | chat transfer-owner | chat mute-member\n"
+      << "              chat policy show | chat policy set\n"
       << "  Policy:     policy show | policy set\n"
-      << "  Audit:      audit list | audit verify-chain | audit decrypt | audit keygen\n"
-      << "              audit policy set | audit derive-subkey (legacy alias: audit-decrypt)\n"
+      << "  Audit:      audit list | audit verify-chain | audit keygen | audit derive-subkey\n"
+      << "              audit policy show | audit policy set\n"
+      << "              audit decrypt | audit decrypt-share | audit combine-shares\n"
       << "  Invites:    invite create | invite list | invite revoke\n"
       << "  REPL ctx:   use-config <toml> | use-db <path> | use-media <dir> | json on|off | status | help | exit\n";
 }

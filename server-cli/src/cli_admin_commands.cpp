@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <nlohmann/json.hpp>
 
+#include "teleneko/server/audit/offline_audit_decryptor.hpp"
 #include "teleneko/server/auth/authentication_service.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 #include "teleneko/shared/crypto/audit_subkey_deriver.hpp"
@@ -316,6 +317,61 @@ CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts,
   return CliExitCode::Ok;
 }
 
+CliExitCode run_cmd_user_reset_password(const UserResetPasswordOptions& opts,
+                                        const OutputStyle& style,
+                                        std::ostream& out,
+                                        std::ostream& err) {
+  if (!PrefixedUuidV7::parse_expecting(opts.user_id, EntityPrefix::User).has_value()) {
+    err << style.err_tag() << "invalid --user-id (expected u_<uuidv7>)\n";
+    return CliExitCode::InvalidArguments;
+  }
+  if (opts.new_password.size() < 8) {
+    err << style.err_tag() << "--password must be at least 8 bytes\n";
+    return CliExitCode::InvalidArguments;
+  }
+
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  const auto existing = store->find_user_by_id(opts.user_id);
+  if (!existing.ok()) {
+    err << style.err_tag() << "user not found: " << opts.user_id << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto hash = shared::crypto::TotpAuthenticator::hash_secret_argon2id(opts.new_password);
+  if (!hash.has_value()) {
+    err << style.err_tag() << "Argon2id password hashing failed\n";
+    return CliExitCode::RuntimeError;
+  }
+  if (auto st = store->update_user_password_hash(opts.user_id, *hash); !st.ok()) {
+    err << style.err_tag() << "password reset failed: " << st.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const int64_t now = current_utc_ms();
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_USER_PASSWORD_RESET", std::nullopt, opts.user_id,
+      nlohmann::json{{"username", existing.value->username}}.dump(), now);
+
+  if (style.json_output) {
+    out << nlohmann::json{{"user_id", opts.user_id},
+                          {"username", existing.value->username},
+                          {"password_reset", true},
+                          {"updated_at_ms", now}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Reset password for user " << existing.value->username << " ("
+        << opts.user_id << ")\n";
+  }
+  return CliExitCode::Ok;
+}
+
 CliExitCode run_cmd_user_reset_recovery_codes(const UserResetRecoveryCodesOptions& opts,
                                               const OutputStyle& style,
                                               std::ostream& out,
@@ -493,6 +549,52 @@ CliExitCode run_cmd_chat_create(const ChatCreateOptions& opts,
     out << j.dump(2) << "\n";
   } else {
     out << style.ok_tag() << "Created Track A chat " << chat.chat_id << " (" << chat.title << ")\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_list(const ChatListOptions& opts,
+                              const OutputStyle& style,
+                              std::ostream& out,
+                              std::ostream& err) {
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto chats = store->list_all_chats(opts.limit);
+  if (!chats.ok()) {
+    err << style.err_tag() << "list chats failed: " << chats.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& c : *chats.value) {
+      nlohmann::json item{
+          {"chat_id", c.chat_id},
+          {"chat_type", c.chat_type},
+          {"title", c.title},
+          {"current_epoch", c.current_epoch},
+          {"slow_mode_max_msgs_per_min", c.slow_mode_max_msgs_per_min},
+          {"created_at_ms", c.created_at_ms},
+      };
+      if (c.retention_days_override.has_value()) {
+        item["retention_days_override"] = *c.retention_days_override;
+      } else {
+        item["retention_days_override"] = nullptr;
+      }
+      arr.push_back(std::move(item));
+    }
+    out << arr.dump(2) << "\n";
+  } else {
+    out << "CHAT_ID\tTYPE\tEPOCH\tSLOW_MODE\tTITLE\n";
+    for (const auto& c : *chats.value) {
+      out << c.chat_id << "\t" << c.chat_type << "\t" << c.current_epoch << "\t"
+          << c.slow_mode_max_msgs_per_min << "\t" << c.title << "\n";
+    }
   }
   return CliExitCode::Ok;
 }
@@ -1244,19 +1346,23 @@ CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts,
 
 namespace {
 
-bool write_secret_hex_0600(const std::filesystem::path& path, std::span<const uint8_t> secret) {
+bool write_text_0600(const std::filesystem::path& path, std::string_view content) {
   std::error_code ec;
   if (path.has_parent_path()) {
     std::filesystem::create_directories(path.parent_path(), ec);
   }
-  const std::string hex = bytes_to_hex(secret) + "\n";
   const int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
   if (fd < 0) return false;
   (void)::fchmod(fd, 0600);
-  const ssize_t n = ::write(fd, hex.data(), hex.size());
-  const bool ok = (n == static_cast<ssize_t>(hex.size())) && (::fsync(fd) == 0);
+  const ssize_t n = ::write(fd, content.data(), content.size());
+  const bool ok = (n == static_cast<ssize_t>(content.size())) && (::fsync(fd) == 0);
   ::close(fd);
   return ok;
+}
+
+bool write_secret_hex_0600(const std::filesystem::path& path, std::span<const uint8_t> secret) {
+  const std::string hex = bytes_to_hex(secret) + "\n";
+  return write_text_0600(path, hex);
 }
 
 }  // namespace
@@ -1292,6 +1398,48 @@ CliExitCode run_cmd_audit_keygen(const AuditKeygenOptions& opts,
     out << style.ok_tag() << "Generated independent offline X25519 auditor keypair\n"
         << "  tak_pub_hex: " << pub_hex << "\n"
         << "  priv_out:    " << opts.priv_out_path.string() << " (0600)\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_audit_policy_show(const AuditPolicyShowOptions& opts,
+                                      const OutputStyle& style,
+                                      std::ostream& out,
+                                      std::ostream& err) {
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  const auto pol = store->get_policy();
+  if (!pol.ok()) {
+    err << style.err_tag() << "policy not found: " << pol.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  const auto& p = *pol.value;
+  const auto eff = p.effective_audit_policy();
+  const std::string mode_str(shared::crypto::audit_policy_mode_to_string(eff.mode));
+  nlohmann::json auditors_json = nlohmann::json::array();
+  for (const auto& a : eff.auditors) {
+    auditors_json.push_back({{"auditor_id", a.auditor_id},
+                             {"tak_pub_hex", bytes_to_hex(a.public_key)}});
+  }
+  if (style.json_output) {
+    out << nlohmann::json{{"active_audit_key_version", p.active_audit_key_version},
+                          {"audit_policy_mode", mode_str},
+                          {"active_tak_pub", bytes_to_hex(p.active_tak_pub)},
+                          {"active_audit_auditors", std::move(auditors_json)},
+                          {"updated_at_ms", p.updated_at_ms}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << "active_audit_key_version: " << p.active_audit_key_version << "\n"
+        << "audit_policy_mode: " << mode_str << "\n"
+        << "active_tak_pub: " << bytes_to_hex(p.active_tak_pub) << "\n";
+    for (const auto& a : eff.auditors) {
+      out << "auditor[" << a.auditor_id << "]: " << bytes_to_hex(a.public_key) << "\n";
+    }
   }
   return CliExitCode::Ok;
 }
@@ -1393,6 +1541,221 @@ CliExitCode run_cmd_audit_policy_set(const AuditPolicySetOptions& opts,
   } else {
     out << style.ok_tag() << "Updated audit policy to mode=" << mode_str
         << " (v" << next_ver << ", auditors=" << cfg.auditors.size() << ")\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_audit_decrypt_share(const AuditDecryptShareOptions& opts,
+                                        const OutputStyle& style,
+                                        std::ostream& out,
+                                        std::ostream& err) {
+  if (opts.chat_id.rfind("s_", 0) == 0 ||
+      PrefixedUuidV7::parse_expecting(opts.chat_id, EntityPrefix::SecretB).has_value()) {
+    err << style.err_tag() << "Track B sessions (s_*) are excluded from audit decryption\n";
+    return CliExitCode::PolicyOrTrackViolation;
+  }
+  if (!PrefixedUuidV7::parse_expecting(opts.chat_id, EntityPrefix::ChatA).has_value() ||
+      !PrefixedUuidV7::parse_expecting(opts.message_id, EntityPrefix::Message).has_value()) {
+    err << style.err_tag() << "invalid --chat-id or --message-id\n";
+    return CliExitCode::InvalidArguments;
+  }
+
+  auto tak_priv = hex_to_secure_bytes(load_text_file(opts.offline_tak_priv_path));
+  if (!tak_priv.has_value() || tak_priv->size() != 32) {
+    err << style.err_tag() << "failed to load 32-byte offline TAK_priv hex key\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    tak_priv->wipe();
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  const auto retained = store->fetch_retained_message(opts.chat_id, opts.message_id);
+  if (!retained.ok()) {
+    tak_priv->wipe();
+    err << style.err_tag() << "retained message not found\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  auto share = server::audit::decrypt_retained_audit_share_offline(*retained.value, *tak_priv);
+  tak_priv->wipe();
+  if (!share.has_value()) {
+    err << style.err_tag() << "failed to decrypt audit DEK share (wrong key or tampered envelope)\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const std::string mode_str(shared::crypto::audit_policy_mode_to_string(share->mode));
+  const std::string share_hex = bytes_to_hex(share->share_bytes.span());
+  share->share_bytes.wipe();
+
+  const nlohmann::json share_doc{
+      {"chat_id", opts.chat_id},
+      {"message_id", opts.message_id},
+      {"slot_index", share->slot_index},
+      {"total_slots", share->total_slots},
+      {"mode", mode_str},
+      {"share_hex", share_hex},
+  };
+
+  if (!opts.out_share_path.empty()) {
+    if (!write_text_0600(opts.out_share_path, share_doc.dump(2) + "\n")) {
+      err << style.err_tag() << "failed to write 0600 share file: "
+          << opts.out_share_path.string() << "\n";
+      return CliExitCode::RuntimeError;
+    }
+    if (style.json_output) {
+      out << nlohmann::json{{"chat_id", opts.chat_id},
+                            {"message_id", opts.message_id},
+                            {"slot_index", share->slot_index},
+                            {"total_slots", share->total_slots},
+                            {"mode", mode_str},
+                            {"out_path", opts.out_share_path.string()}}
+                 .dump(2)
+          << "\n";
+    } else {
+      out << style.ok_tag() << "Wrote decrypted audit share (slot "
+          << static_cast<unsigned>(share->slot_index) << "/"
+          << static_cast<unsigned>(share->total_slots) << ", mode=" << mode_str << ") to "
+          << opts.out_share_path.string() << " (0600)\n";
+    }
+    return CliExitCode::Ok;
+  }
+
+  out << share_doc.dump(2) << "\n";
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_audit_combine_shares(const AuditCombineSharesOptions& opts,
+                                         const OutputStyle& style,
+                                         std::ostream& out,
+                                         std::ostream& err) {
+  if (opts.chat_id.rfind("s_", 0) == 0 ||
+      PrefixedUuidV7::parse_expecting(opts.chat_id, EntityPrefix::SecretB).has_value()) {
+    err << style.err_tag() << "Track B sessions (s_*) are excluded from audit decryption\n";
+    return CliExitCode::PolicyOrTrackViolation;
+  }
+  if (!PrefixedUuidV7::parse_expecting(opts.chat_id, EntityPrefix::ChatA).has_value() ||
+      !PrefixedUuidV7::parse_expecting(opts.message_id, EntityPrefix::Message).has_value() ||
+      opts.share_specs.empty()) {
+    err << style.err_tag() << "valid --chat-id, --message-id, and at least one --share are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+
+  std::vector<shared::crypto::AuditDecryptedShare> shares;
+  shares.reserve(opts.share_specs.size());
+  auto wipe_all = [&]() {
+    for (auto& s : shares) s.share_bytes.wipe();
+  };
+
+  for (const auto& spec : opts.share_specs) {
+    shared::crypto::AuditDecryptedShare item;
+    if (std::filesystem::exists(spec)) {
+      const auto raw = load_text_file(spec);
+      const auto j = nlohmann::json::parse(raw, nullptr, false);
+      if (!j.is_object() || !j.contains("slot_index") || !j.contains("total_slots") ||
+          !j.contains("mode") || !j.contains("share_hex")) {
+        wipe_all();
+        err << style.err_tag() << "malformed share JSON file: " << spec << "\n";
+        return CliExitCode::InvalidArguments;
+      }
+      if (j.contains("chat_id") && j["chat_id"].is_string() &&
+          j["chat_id"].get<std::string>() != opts.chat_id) {
+        wipe_all();
+        err << style.err_tag() << "share file chat_id mismatch: " << spec << "\n";
+        return CliExitCode::InvalidArguments;
+      }
+      if (j.contains("message_id") && j["message_id"].is_string() &&
+          j["message_id"].get<std::string>() != opts.message_id) {
+        wipe_all();
+        err << style.err_tag() << "share file message_id mismatch: " << spec << "\n";
+        return CliExitCode::InvalidArguments;
+      }
+      const auto mode_opt = shared::crypto::parse_audit_policy_mode(j["mode"].get<std::string>());
+      auto bytes_opt = hex_to_secure_bytes(j["share_hex"].get<std::string>());
+      if (!mode_opt.has_value() || !bytes_opt.has_value() || bytes_opt->size() != 32) {
+        wipe_all();
+        err << style.err_tag() << "invalid mode or 32-byte share_hex in: " << spec << "\n";
+        return CliExitCode::InvalidArguments;
+      }
+      item.slot_index = static_cast<uint8_t>(j["slot_index"].get<unsigned>());
+      item.total_slots = static_cast<uint8_t>(j["total_slots"].get<unsigned>());
+      item.mode = *mode_opt;
+      item.share_bytes = std::move(*bytes_opt);
+    } else {
+      // Inline format: "<slot_index>:<total_slots>:<mode>:<64-hex>"
+      const auto p1 = spec.find(':');
+      const auto p2 = (p1 == std::string::npos) ? std::string::npos : spec.find(':', p1 + 1);
+      const auto p3 = (p2 == std::string::npos) ? std::string::npos : spec.find(':', p2 + 1);
+      if (p3 == std::string::npos) {
+        wipe_all();
+        err << style.err_tag() << "share not found as file and invalid inline spec: " << spec << "\n";
+        return CliExitCode::InvalidArguments;
+      }
+      try {
+        item.slot_index = static_cast<uint8_t>(std::stoul(spec.substr(0, p1)));
+        item.total_slots = static_cast<uint8_t>(std::stoul(spec.substr(p1 + 1, p2 - p1 - 1)));
+      } catch (...) {
+        wipe_all();
+        err << style.err_tag() << "invalid slot indices in inline share spec\n";
+        return CliExitCode::InvalidArguments;
+      }
+      const auto mode_opt = shared::crypto::parse_audit_policy_mode(spec.substr(p2 + 1, p3 - p2 - 1));
+      auto bytes_opt = hex_to_secure_bytes(spec.substr(p3 + 1));
+      if (!mode_opt.has_value() || !bytes_opt.has_value() || bytes_opt->size() != 32) {
+        wipe_all();
+        err << style.err_tag() << "invalid mode or 32-byte hex in inline share spec\n";
+        return CliExitCode::InvalidArguments;
+      }
+      item.mode = *mode_opt;
+      item.share_bytes = std::move(*bytes_opt);
+    }
+    shares.push_back(std::move(item));
+  }
+
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    wipe_all();
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  const auto retained = store->fetch_retained_message(opts.chat_id, opts.message_id);
+  if (!retained.ok()) {
+    wipe_all();
+    err << style.err_tag() << "retained message not found\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  auto plaintext = server::audit::decrypt_retained_message_from_shares_offline(*retained.value, shares);
+  wipe_all();
+  if (!plaintext.has_value()) {
+    err << style.err_tag()
+        << "combining audit shares failed (incomplete/duplicate shares or tampered envelope)\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_AUDIT_COMBINE_SHARES_DECRYPT",
+      opts.chat_id, opts.message_id,
+      nlohmann::json{{"recall_event_id", retained.value->recall_event_id},
+                     {"shares_combined", shares.size()}}
+          .dump(),
+      current_utc_ms());
+
+  const std::string pt_str(reinterpret_cast<const char*>(plaintext->data()), plaintext->size());
+  plaintext->wipe();
+  if (style.json_output) {
+    out << nlohmann::json{{"chat_id", opts.chat_id},
+                          {"message_id", opts.message_id},
+                          {"plaintext", pt_str}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << pt_str << "\n";
   }
   return CliExitCode::Ok;
 }
