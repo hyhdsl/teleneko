@@ -149,35 +149,6 @@ std::vector<uint8_t> TrackBDoubleRatchetSession::build_aad(uint32_t msg_num) con
   return ser.bytes();
 }
 
-bool TrackBDoubleRatchetSession::perform_dh_ratchet_step(
-    const std::array<uint8_t, 32>& new_peer_pub) {
-  peer_dh_pub_ = new_peer_pub;
-  has_peer_dh_ = true;
-  recv_msg_num_ = 0;
-
-  // Step 1: Derive the new receiving chain key using our current DH private key
-  // and the peer's newly advertised DH public key.
-  auto dh_recv = x25519_shared_secret(own_dh_.secret_key, peer_dh_pub_);
-  if (!dh_recv.has_value()) return false;
-  auto recv_step = kdf_root_step(root_key_.span(), dh_recv->span());
-  if (!recv_step.has_value()) return false;
-  root_key_ = std::move(recv_step->first);
-  recv_chain_key_ = std::move(recv_step->second);
-
-  // Step 2: Wipe and rotate our own ephemeral DH keypair to obtain post-compromise
-  // security (PCS) for the next outgoing sending chain.
-  own_dh_.secret_key.wipe();
-  own_dh_ = X25519KeyPair::generate();
-  send_msg_num_ = 0;
-  auto dh_send = x25519_shared_secret(own_dh_.secret_key, peer_dh_pub_);
-  if (!dh_send.has_value()) return false;
-  auto send_step = kdf_root_step(root_key_.span(), dh_send->span());
-  if (!send_step.has_value()) return false;
-  root_key_ = std::move(send_step->first);
-  send_chain_key_ = std::move(send_step->second);
-  return true;
-}
-
 std::optional<TrackBRatchetPacket> TrackBDoubleRatchetSession::encrypt_message(
     std::span<const uint8_t> plaintext,
     uint32_t burn_after_read_sec) {
@@ -216,38 +187,72 @@ std::optional<uint64_t> TrackBDoubleRatchetSession::decrypt_into_volatile_buffer
     return std::nullopt;
   }
 
-  // Perform a DH ratchet step whenever the peer advertises a new ephemeral key.
-  if (!has_peer_dh_ || packet.dh_pub != peer_dh_pub_) {
-    if (!perform_dh_ratchet_step(packet.dh_pub)) {
-      return std::nullopt;
-    }
+  // Transactional verification: derive candidate receiving keys into temporary
+  // buffers first and authenticate the AEAD tag BEFORE mutating ratchet state.
+  // This prevents forged or corrupted packets from desynchronizing the session.
+  const bool dh_changed = (!has_peer_dh_ || packet.dh_pub != peer_dh_pub_);
+  SecureByteBuffer candidate_root;
+  SecureByteBuffer candidate_recv_ck;
+  uint32_t candidate_recv_num = 0;
+
+  if (dh_changed) {
+    auto dh_recv = x25519_shared_secret(own_dh_.secret_key, packet.dh_pub);
+    if (!dh_recv.has_value()) return std::nullopt;
+    auto recv_step = kdf_root_step(root_key_.span(), dh_recv->span());
+    if (!recv_step.has_value()) return std::nullopt;
+    candidate_root = std::move(recv_step->first);
+    candidate_recv_ck = std::move(recv_step->second);
+    candidate_recv_num = 0;
+  } else {
+    if (recv_chain_key_.size() != 32) return std::nullopt;
+    candidate_recv_ck = SecureByteBuffer(recv_chain_key_.span());
+    candidate_recv_num = recv_msg_num_;
   }
 
   // Reject replayed/out-of-order message numbers that have already been consumed.
-  if (recv_chain_key_.size() != 32 || packet.msg_num < recv_msg_num_) {
+  if (packet.msg_num < candidate_recv_num) {
     return std::nullopt;
   }
 
-  // Advance chain key to packet.msg_num (bounded skip limit to prevent DoS).
-  if (packet.msg_num - recv_msg_num_ > 64) {
+  // Advance candidate chain key to packet.msg_num (bounded skip limit to prevent DoS).
+  if (packet.msg_num - candidate_recv_num > 64) {
     return std::nullopt;
   }
 
   SecureByteBuffer msg_key;
-  while (recv_msg_num_ <= packet.msg_num) {
-    auto step = kdf_chain_step(recv_chain_key_.span());
+  while (candidate_recv_num <= packet.msg_num) {
+    auto step = kdf_chain_step(candidate_recv_ck.span());
     if (!step.has_value()) return std::nullopt;
     msg_key = std::move(step->first);
-    recv_chain_key_ = std::move(step->second);
-    ++recv_msg_num_;
+    candidate_recv_ck = std::move(step->second);
+    ++candidate_recv_num;
   }
 
-  // Verify AEAD tag against session/endpoint/sequence AAD before storing in RAM.
+  // Verify AEAD tag against session/endpoint/sequence AAD BEFORE committing state.
   const auto aad = build_aad(packet.msg_num);
   auto pt = XChaCha20Poly1305Cipher::decrypt(msg_key.span(), packet.nonce, packet.ciphertext, aad);
   if (!pt.has_value()) {
     return std::nullopt;
   }
+
+  // AEAD authenticated! Now commit ratchet state transition atomically.
+  if (dh_changed) {
+    peer_dh_pub_ = packet.dh_pub;
+    has_peer_dh_ = true;
+    root_key_ = std::move(candidate_root);
+    // Rotate our own ephemeral DH keypair for post-compromise security (PCS).
+    own_dh_.secret_key.wipe();
+    own_dh_ = X25519KeyPair::generate();
+    send_msg_num_ = 0;
+    auto dh_send = x25519_shared_secret(own_dh_.secret_key, peer_dh_pub_);
+    if (!dh_send.has_value()) return std::nullopt;
+    auto send_step = kdf_root_step(root_key_.span(), dh_send->span());
+    if (!send_step.has_value()) return std::nullopt;
+    root_key_ = std::move(send_step->first);
+    send_chain_key_ = std::move(send_step->second);
+  }
+  recv_chain_key_ = std::move(candidate_recv_ck);
+  recv_msg_num_ = candidate_recv_num;
 
   // Place decrypted plaintext in the volatile RAM-only burn buffer with TTL.
   const uint64_t vid = next_volatile_id_++;
