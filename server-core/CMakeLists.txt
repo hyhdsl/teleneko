@@ -121,6 +121,7 @@ target_link_libraries(teleneko_server_api
 add_library(teleneko_server_network STATIC
   src/network/auth_rate_limiter.cpp
   src/network/track_isolation_router.cpp
+  src/network/track_a_frame_dispatch.cpp
   src/network/tls_frame_gateway.cpp
 )
 target_include_directories(teleneko_server_network PUBLIC
