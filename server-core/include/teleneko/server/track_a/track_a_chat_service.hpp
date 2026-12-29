@@ -323,6 +323,27 @@ class TrackAChatService {
                                             int64_t now_ms);
 
   /**
+   * @brief Atomically applies a partial L2 `ChatPolicyPatch` to a Track A chat under L1 tenant ceilings.
+   *
+   * Enforces:
+   * - Track A chat (`c_<uuidv7>`) and non-`direct` chat type.
+   * - Active `actor_user_id` with `UpdateAnnouncement` permission (Admin/Owner).
+   * - Strict `L2 <= L1` ceilings against `ServerPolicyRecord`:
+   *   - `retention_days_override` in `[1, L1.max_retention_days]`.
+   *   - `mention_all_daily_limit_override <= L1.mention_all_daily_limit`.
+   *   - `allow_guests_override == true` rejected when `L1.guest_enabled == false`.
+   * - `extra_policy_json` must be a valid JSON object `<= 4096` bytes.
+   * - Records `TRACK_A_CHAT_POLICY_UPDATED` in the tamper-evident `audit_logs` chain.
+   *
+   * @return The updated `ChatPolicyRecord` snapshot on success.
+   */
+  storage::StorageResult<storage::ChatPolicyRecord> update_chat_policy(
+      std::string_view chat_id,
+      std::string_view actor_user_id,
+      const storage::ChatPolicyPatch& patch,
+      int64_t now_ms);
+
+  /**
    * @brief Adds or removes an emoji reaction on an active (non-recalled) Track A message.
    *
    * Enforces active chat membership, non-empty emoji (`<= 32` UTF-8 bytes), and verifies

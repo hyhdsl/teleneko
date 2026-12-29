@@ -80,6 +80,7 @@ enum class FrameMsgType : uint16_t {
   TrackATypingIndicator = 0x011C,      ///< RAM-only live typing indicator (client -> server -> online chat members).
   TrackASetChatMute = 0x011D,          ///< Update caller's own per-chat notification mute preference.
   TrackASetSlowMode = 0x011E,          ///< Configure per-chat slow mode max messages per minute (Admin/Owner).
+  TrackAUpdateChatPolicy = 0x011F,     ///< Atomically update unified L2 per-chat policies under L1 ceilings.
 
   // Track B (0x0200..0x02FF)
   TrackBSessionOffer = 0x0200,         ///< Initiate 1:1 online Track B ephemeral session.

@@ -640,9 +640,21 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
   EXPECT_TRUE(store.is_user_blocked(admin_id, peer_id).value.value_or(false));
   ASSERT_TRUE(store.set_user_block(admin_id, peer_id, false, now + 560).ok());
   ASSERT_TRUE(svc.set_chat_slow_mode(chat_id, admin_id, 3, now + 580).ok());
+  ChatPolicyPatch mysql_patch;
+  mysql_patch.mention_all_daily_limit_override = 1;
+  mysql_patch.allow_guests_override = false;
+  mysql_patch.allow_media_upload = false;
+  mysql_patch.allow_member_invite = true;
+  mysql_patch.extra_policy_json = "{\"region\":\"cn\"}";
+  ASSERT_TRUE(svc.update_chat_policy(chat_id, admin_id, mysql_patch, now + 590).ok());
   const auto sm_reloaded = store.find_chat(chat_id);
   ASSERT_TRUE(sm_reloaded.ok());
   EXPECT_EQ(sm_reloaded.value->slow_mode_max_msgs_per_min, 3U);
+  EXPECT_EQ(sm_reloaded.value->mention_all_daily_limit_override, 1U);
+  EXPECT_EQ(sm_reloaded.value->allow_guests_override, false);
+  EXPECT_FALSE(sm_reloaded.value->allow_media_upload);
+  EXPECT_TRUE(sm_reloaded.value->allow_member_invite);
+  EXPECT_EQ(sm_reloaded.value->extra_policy_json, "{\"region\":\"cn\"}");
   ASSERT_TRUE(svc.transfer_ownership(chat_id, admin_id, peer_id, now + 600).ok());
 }
 

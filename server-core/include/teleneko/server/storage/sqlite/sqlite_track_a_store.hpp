@@ -171,6 +171,8 @@ class SqliteTrackAStore final : public ITrackAStore {
                                                      int64_t now_ms) override;
   StorageStatus update_chat_slow_mode(std::string_view chat_id,
                                       uint32_t max_msgs_per_min) override;
+  StorageStatus update_chat_policy(std::string_view chat_id,
+                                   const ChatPolicyRecord& policy) override;
   StorageResult<uint32_t> count_recent_messages_by_sender(std::string_view chat_id,
                                                           std::string_view sender_id,
                                                           int64_t since_ms) override;

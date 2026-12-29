@@ -412,6 +412,41 @@ TEST(ServerCliOpsTreeTest, FullUserDeviceChatPolicyAuditTreeAndSessionRepl) {
         << err.str();
     EXPECT_EQ(nlohmann::json::parse(out.str())["slow_mode_max_msgs_per_min"], 5U);
 
+    // Unified L2 `chat policy set` & `chat policy show`
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "policy", "set",
+                           "--chat-id", chat_id, "--actor", bob_id,
+                           "--retention-days", "10", "--slow-mode", "3",
+                           "--mention-all-limit", "1", "--deny-guests",
+                           "--deny-media", "--allow-member-invite",
+                           "--extra-json", "{\"tag\":\"ops\"}"},
+                          out, err),
+              0)
+        << err.str();
+    {
+      const auto pj = nlohmann::json::parse(out.str());
+      EXPECT_EQ(pj["retention_days_override"], 10U);
+      EXPECT_EQ(pj["slow_mode_max_msgs_per_min"], 3U);
+      EXPECT_EQ(pj["mention_all_daily_limit_override"], 1U);
+      EXPECT_FALSE(pj["allow_guests_override"].get<bool>());
+      EXPECT_FALSE(pj["allow_media_upload"].get<bool>());
+      EXPECT_TRUE(pj["allow_member_invite"].get<bool>());
+      EXPECT_EQ(pj["extra_policy_json"], "{\"tag\":\"ops\"}");
+    }
+    out.str("");
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "policy", "show",
+                           "--chat-id", chat_id},
+                          out, err),
+              0)
+        << err.str();
+    EXPECT_EQ(nlohmann::json::parse(out.str())["slow_mode_max_msgs_per_min"], 3U);
+
+    // Exceeding L1 ceiling via CLI MUST return PolicyOrTrackViolation (exit code 3)
+    EXPECT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "chat", "policy", "set",
+                           "--chat-id", chat_id, "--actor", bob_id, "--retention-days", "9999"},
+                          out, err),
+              static_cast<int>(CliExitCode::PolicyOrTrackViolation));
+
     EXPECT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "chat", "rename",
                            "--chat-id", secret_b, "--actor", alice_id, "--title", "Nope"},
                           out, err),

@@ -529,6 +529,54 @@ int run_cli_argv(int argc,
   cmd_chat_slow->add_option("--max-per-min", chat_slow_opts.max_msgs_per_min,
                             "Max messages per member per minute (0 disables)")->required();
 
+  // Unified L2 per-chat policy command group: `chat policy show | set`
+  auto* grp_chat_policy =
+      grp_chat->add_subcommand("policy", "Inspect and update unified L2 per-chat policies");
+  grp_chat_policy->require_subcommand(1);
+  grp_chat_policy->fallthrough(true);
+
+  ChatPolicyShowOptions chat_pol_show_opts;
+  auto* cmd_chat_pol_show =
+      grp_chat_policy->add_subcommand("show", "Show unified L2 per-chat policies");
+  cmd_chat_pol_show->fallthrough(true);
+  cmd_chat_pol_show->add_option("--chat-id", chat_pol_show_opts.chat_id, "Track A chat ID (c_<uuidv7>)")
+      ->required();
+
+  ChatPolicySetOptions chat_pol_set_opts;
+  uint32_t cp_ret_days = 0;
+  uint32_t cp_slow_mode = 0;
+  uint32_t cp_mention_all = 0;
+  bool cp_allow_guests = false;
+  bool cp_deny_guests = false;
+  bool cp_allow_media = false;
+  bool cp_deny_media = false;
+  bool cp_allow_mem_inv = false;
+  bool cp_deny_mem_inv = false;
+  std::string cp_extra_json;
+  auto* cmd_chat_pol_set = grp_chat_policy->add_subcommand(
+      "set", "Partially update L2 per-chat policies under L1 tenant ceilings");
+  cmd_chat_pol_set->fallthrough(true);
+  cmd_chat_pol_set->add_option("--chat-id", chat_pol_set_opts.chat_id, "Track A chat ID (c_<uuidv7>)")
+      ->required();
+  cmd_chat_pol_set->add_option("--actor", chat_pol_set_opts.actor_user_id, "Acting Admin/Owner user ID")
+      ->required();
+  auto* opt_cp_ret = cmd_chat_pol_set->add_option("--retention-days", cp_ret_days, "Per-chat retention days (<= L1 max)");
+  cmd_chat_pol_set->add_flag("--clear-retention", chat_pol_set_opts.patch.clear_retention_days_override,
+                             "Clear retention override to inherit L1 default");
+  auto* opt_cp_slow = cmd_chat_pol_set->add_option("--slow-mode", cp_slow_mode, "Max msgs/min per normal member (0 disables)");
+  auto* opt_cp_mall = cmd_chat_pol_set->add_option("--mention-all-limit", cp_mention_all, "Per-chat @all UTC daily limit (<= L1 limit; 0 disables)");
+  cmd_chat_pol_set->add_flag("--clear-mention-all-limit", chat_pol_set_opts.patch.clear_mention_all_daily_limit_override,
+                             "Clear @all override to inherit L1 default");
+  cmd_chat_pol_set->add_flag("--allow-guests", cp_allow_guests, "Allow guests in this chat (requires L1 guest_enabled)");
+  cmd_chat_pol_set->add_flag("--deny-guests", cp_deny_guests, "Disallow guests in this chat");
+  cmd_chat_pol_set->add_flag("--inherit-guests", chat_pol_set_opts.patch.clear_allow_guests_override,
+                             "Clear guest override to inherit L1 guest_enabled");
+  cmd_chat_pol_set->add_flag("--allow-media", cp_allow_media, "Allow media attachments in this chat");
+  cmd_chat_pol_set->add_flag("--deny-media", cp_deny_media, "Block messages carrying media attachments");
+  cmd_chat_pol_set->add_flag("--allow-member-invite", cp_allow_mem_inv, "Allow regular Members to invite peers");
+  cmd_chat_pol_set->add_flag("--deny-member-invite", cp_deny_mem_inv, "Restrict invites to Moderator/Admin/Owner");
+  auto* opt_cp_extra = cmd_chat_pol_set->add_option("--extra-json", cp_extra_json, "Forward-compatible JSON object (<= 4 KiB)");
+
   // --- policy command tree ---
   auto* grp_policy = app.add_subcommand("policy", "Inspect and update global server policies");
   grp_policy->require_subcommand(1);
@@ -735,6 +783,29 @@ int run_cli_argv(int argc,
   if (cmd_chat_slow->parsed()) {
     chat_slow_opts.conn = global_conn;
     return static_cast<int>(run_cmd_chat_set_slow_mode(chat_slow_opts, style, out, err));
+  }
+  if (cmd_chat_pol_show->parsed()) {
+    chat_pol_show_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_chat_policy_show(chat_pol_show_opts, style, out, err));
+  }
+  if (cmd_chat_pol_set->parsed()) {
+    chat_pol_set_opts.conn = global_conn;
+    if ((cp_allow_guests && cp_deny_guests) || (cp_allow_media && cp_deny_media) ||
+        (cp_allow_mem_inv && cp_deny_mem_inv)) {
+      err << style.err_tag() << "conflicting allow/deny flags specified\n";
+      return static_cast<int>(CliExitCode::InvalidArguments);
+    }
+    if (opt_cp_ret->count() > 0) chat_pol_set_opts.patch.retention_days_override = cp_ret_days;
+    if (opt_cp_slow->count() > 0) chat_pol_set_opts.patch.slow_mode_max_msgs_per_min = cp_slow_mode;
+    if (opt_cp_mall->count() > 0) chat_pol_set_opts.patch.mention_all_daily_limit_override = cp_mention_all;
+    if (cp_allow_guests) chat_pol_set_opts.patch.allow_guests_override = true;
+    if (cp_deny_guests) chat_pol_set_opts.patch.allow_guests_override = false;
+    if (cp_allow_media) chat_pol_set_opts.patch.allow_media_upload = true;
+    if (cp_deny_media) chat_pol_set_opts.patch.allow_media_upload = false;
+    if (cp_allow_mem_inv) chat_pol_set_opts.patch.allow_member_invite = true;
+    if (cp_deny_mem_inv) chat_pol_set_opts.patch.allow_member_invite = false;
+    if (opt_cp_extra->count() > 0) chat_pol_set_opts.patch.extra_policy_json = cp_extra_json;
+    return static_cast<int>(run_cmd_chat_policy_set(chat_pol_set_opts, style, out, err));
   }
   if (cmd_policy_show->parsed()) {
     return static_cast<int>(run_cmd_policy_show(PolicyShowOptions{global_conn}, style, out, err));

@@ -9,6 +9,7 @@
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 
 #include <algorithm>
+#include <nlohmann/json.hpp>
 #include <unordered_set>
 
 #include "teleneko/server/policy/retention_policy_engine.hpp"
@@ -68,23 +69,32 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
         ProtocolErrorCode::Forbidden, "member is currently muted in this chat");
   }
 
-  // Enforce user-block isolation on 1:1 direct chats and per-chat slow mode on groups.
+  // Enforce user-block isolation on 1:1 direct chats, per-chat slow mode, and L2 media upload policy.
+  std::optional<storage::ChatRecord> cached_chat_meta;
   {
     const auto chat_meta = store_.find_chat(msg.chat_id);
-    if (chat_meta.ok() && chat_meta.value->chat_type != "direct" &&
-        chat_meta.value->slow_mode_max_msgs_per_min > 0 &&
+    if (chat_meta.ok()) {
+      cached_chat_meta = *chat_meta.value;
+    }
+    if (cached_chat_meta.has_value() && !cached_chat_meta->allow_media_upload &&
+        !msg.media_sha256_refs.empty()) {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::Forbidden, "media uploads are disabled by chat policy");
+    }
+    if (cached_chat_meta.has_value() && cached_chat_meta->chat_type != "direct" &&
+        cached_chat_meta->slow_mode_max_msgs_per_min > 0 &&
         !has_permission(member.value->permission_mask, PermissionBit::KickMembers)) {
       const auto recent = store_.count_recent_messages_by_sender(
           msg.chat_id, msg.sender_id, now_ms - 60'000LL);
       if (!recent.ok()) {
         return storage::StorageResult<uint64_t>::failure(recent.status.code, recent.status.message);
       }
-      if (*recent.value >= chat_meta.value->slow_mode_max_msgs_per_min) {
+      if (*recent.value >= cached_chat_meta->slow_mode_max_msgs_per_min) {
         return storage::StorageResult<uint64_t>::failure(
             ProtocolErrorCode::RateLimited, "chat slow mode rate limit exceeded");
       }
     }
-    if (chat_meta.ok() && chat_meta.value->chat_type == "direct") {
+    if (cached_chat_meta.has_value() && cached_chat_meta->chat_type == "direct") {
       const auto members = store_.list_active_chat_members(msg.chat_id);
       if (members.ok()) {
         for (const auto& peer : *members.value) {
@@ -217,10 +227,16 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
             ProtocolErrorCode::Forbidden, "guests cannot use @all mentions");
       }
       const auto pol = store_.get_policy();
-      const uint32_t daily_limit = pol.ok() ? pol.value->mention_all_daily_limit : 0U;
+      const uint32_t l1_limit = pol.ok() ? pol.value->mention_all_daily_limit : 0U;
+      // L2 per-chat @all override is strictly bounded by L1 ceiling (`min(L2, L1)`).
+      const uint32_t daily_limit =
+          (cached_chat_meta.has_value() &&
+           cached_chat_meta->mention_all_daily_limit_override.has_value())
+              ? std::min(*cached_chat_meta->mention_all_daily_limit_override, l1_limit)
+              : l1_limit;
       if (daily_limit == 0U) {
         return storage::StorageResult<uint64_t>::failure(
-            ProtocolErrorCode::Forbidden, "@all mentions are disabled by server policy");
+            ProtocolErrorCode::Forbidden, "@all mentions are disabled by chat or server policy");
       }
       constexpr int64_t kMsPerDay = 86400000LL;
       const int64_t utc_day_index = now_ms / kMsPerDay;
@@ -607,9 +623,21 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
     return storage::StorageResult<storage::ChatMemberRecord>::failure(
         ProtocolErrorCode::TrackViolation, "Track A invite requires c_<uuidv7>");
   }
+  const auto chat = store_.find_chat(chat_id);
+  if (!chat.ok()) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::NotFound, "chat not found");
+  }
   const auto actor = store_.find_chat_member(chat_id, actor_user_id);
-  if (!actor.ok() || actor.value->join_state != "active" ||
-      !has_permission(actor.value->permission_mask, PermissionBit::InviteMembers)) {
+  const bool has_rbac_invite =
+      actor.ok() && actor.value->join_state == "active" &&
+      has_permission(actor.value->permission_mask, PermissionBit::InviteMembers);
+  // L2 policy `allow_member_invite` lets active regular Members invite peers as Member only.
+  const bool allowed_by_member_policy =
+      actor.ok() && actor.value->join_state == "active" && chat.value->allow_member_invite &&
+      actor.value->role == shared::identity::ChatRole::Member &&
+      role == shared::identity::ChatRole::Member;
+  if (!has_rbac_invite && !allowed_by_member_policy) {
     return storage::StorageResult<storage::ChatMemberRecord>::failure(
         ProtocolErrorCode::Forbidden, "actor lacks InviteMembers permission");
   }
@@ -619,17 +647,22 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
     return storage::StorageResult<storage::ChatMemberRecord>::failure(
         ProtocolErrorCode::Forbidden, "invalid target principal or disallowed role for principal");
   }
+  // Enforce L1 && L2 guest allowance whenever inviting a Track A guest (`g_<uuidv7>`).
+  if (parsed_target->is_guest()) {
+    const auto pol = store_.get_policy();
+    const bool l1_guests = pol.ok() && pol.value->guest_enabled;
+    const bool effective_guests = l1_guests && chat.value->allow_guests_override.value_or(true);
+    if (!effective_guests) {
+      return storage::StorageResult<storage::ChatMemberRecord>::failure(
+          ProtocolErrorCode::Forbidden, "guests are disabled by chat or server policy");
+    }
+  }
   if (parsed_target->is_registered_user()) {
     const auto blk = store_.is_user_blocked(target_principal_id, actor_user_id);
     if (blk.ok() && *blk.value) {
       return storage::StorageResult<storage::ChatMemberRecord>::failure(
           ProtocolErrorCode::Forbidden, "target user has blocked the inviter");
     }
-  }
-  const auto chat = store_.find_chat(chat_id);
-  if (!chat.ok()) {
-    return storage::StorageResult<storage::ChatMemberRecord>::failure(
-        ProtocolErrorCode::NotFound, "chat not found");
   }
 
   storage::ChatMemberRecord rec;
@@ -1228,6 +1261,126 @@ storage::StorageStatus TrackAChatService::set_chat_slow_mode(std::string_view ch
         "{\"max_msgs_per_min\":" + std::to_string(max_msgs_per_min) + "}", now_ms);
   }
   return st;
+}
+
+storage::StorageResult<storage::ChatPolicyRecord> TrackAChatService::update_chat_policy(
+    std::string_view chat_id,
+    std::string_view actor_user_id,
+    const storage::ChatPolicyPatch& patch,
+    int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+        ProtocolErrorCode::TrackViolation, "update_chat_policy requires c_<uuidv7>");
+  }
+  const auto chat = store_.find_chat(chat_id);
+  if (!chat.ok()) {
+    return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+        chat.status.code, chat.status.message);
+  }
+  if (chat.value->chat_type == "direct") {
+    return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+        ProtocolErrorCode::Forbidden, "per-chat policies are not supported on direct chats");
+  }
+  const auto actor = store_.find_chat_member(chat_id, actor_user_id);
+  if (!actor.ok() || actor.value->join_state != "active" ||
+      !has_permission(actor.value->permission_mask, PermissionBit::UpdateAnnouncement)) {
+    return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+        ProtocolErrorCode::Forbidden, "actor lacks permission to update chat policy");
+  }
+
+  // Load L1 tenant-wide policy to enforce strict L2 <= L1 security ceilings.
+  const auto l1_res = store_.get_policy();
+  const storage::ServerPolicyRecord l1 =
+      l1_res.ok() ? *l1_res.value : storage::ServerPolicyRecord{};
+
+  storage::ChatPolicyRecord merged = chat.value->policy();
+
+  if (patch.clear_retention_days_override) {
+    merged.retention_days_override = std::nullopt;
+  } else if (patch.retention_days_override.has_value()) {
+    if (*patch.retention_days_override == 0U ||
+        *patch.retention_days_override > l1.max_retention_days) {
+      return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+          ProtocolErrorCode::Forbidden,
+          "retention_days_override must be in [1, global max_retention_days]");
+    }
+    merged.retention_days_override = *patch.retention_days_override;
+  }
+
+  if (patch.slow_mode_max_msgs_per_min.has_value()) {
+    merged.slow_mode_max_msgs_per_min = *patch.slow_mode_max_msgs_per_min;
+  }
+
+  if (patch.clear_mention_all_daily_limit_override) {
+    merged.mention_all_daily_limit_override = std::nullopt;
+  } else if (patch.mention_all_daily_limit_override.has_value()) {
+    if (*patch.mention_all_daily_limit_override > l1.mention_all_daily_limit) {
+      return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+          ProtocolErrorCode::Forbidden,
+          "chat @all daily limit cannot exceed global server policy ceiling");
+    }
+    merged.mention_all_daily_limit_override = *patch.mention_all_daily_limit_override;
+  }
+
+  if (patch.clear_allow_guests_override) {
+    merged.allow_guests_override = std::nullopt;
+  } else if (patch.allow_guests_override.has_value()) {
+    if (*patch.allow_guests_override && !l1.guest_enabled) {
+      return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+          ProtocolErrorCode::Forbidden,
+          "cannot enable chat guests when global server policy disables guests");
+    }
+    merged.allow_guests_override = *patch.allow_guests_override;
+  }
+
+  if (patch.allow_media_upload.has_value()) {
+    merged.allow_media_upload = *patch.allow_media_upload;
+  }
+  if (patch.allow_member_invite.has_value()) {
+    merged.allow_member_invite = *patch.allow_member_invite;
+  }
+
+  if (patch.extra_policy_json.has_value()) {
+    if (patch.extra_policy_json->size() > 4096U) {
+      return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+          ProtocolErrorCode::BadFrameHeader, "extra_policy_json exceeds 4096 byte limit");
+    }
+    try {
+      const auto parsed_extra = nlohmann::json::parse(*patch.extra_policy_json);
+      if (!parsed_extra.is_object()) {
+        return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+            ProtocolErrorCode::BadFrameHeader, "extra_policy_json must be a JSON object");
+      }
+      merged.extra_policy_json = parsed_extra.dump();
+    } catch (const std::exception&) {
+      return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+          ProtocolErrorCode::BadFrameHeader, "extra_policy_json is not valid JSON");
+    }
+  }
+
+  const auto st = store_.update_chat_policy(chat_id, merged);
+  if (!st.ok()) {
+    return storage::StorageResult<storage::ChatPolicyRecord>::failure(st.code, st.message);
+  }
+
+  nlohmann::json audit_meta = {
+      {"slow_mode_max_msgs_per_min", merged.slow_mode_max_msgs_per_min},
+      {"allow_media_upload", merged.allow_media_upload},
+      {"allow_member_invite", merged.allow_member_invite},
+  };
+  if (merged.retention_days_override.has_value()) {
+    audit_meta["retention_days_override"] = *merged.retention_days_override;
+  }
+  if (merged.mention_all_daily_limit_override.has_value()) {
+    audit_meta["mention_all_daily_limit_override"] = *merged.mention_all_daily_limit_override;
+  }
+  if (merged.allow_guests_override.has_value()) {
+    audit_meta["allow_guests_override"] = *merged.allow_guests_override;
+  }
+  (void)record_audit_event(actor_user_id, "admin", "TRACK_A_CHAT_POLICY_UPDATED",
+                           std::string(chat_id), std::nullopt, audit_meta.dump(), now_ms);
+  return storage::StorageResult<storage::ChatPolicyRecord>::success(std::move(merged));
 }
 
 storage::StorageStatus TrackAChatService::toggle_reaction(std::string_view chat_id,

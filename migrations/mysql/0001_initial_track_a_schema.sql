@@ -66,7 +66,12 @@ CREATE TABLE IF NOT EXISTS chats (
   announcement_blob MEDIUMBLOB NULL,
   announcement_sig VARBINARY(64) NULL,
   created_at_ms BIGINT NOT NULL,
-  slow_mode_max_msgs_per_min INT UNSIGNED NOT NULL DEFAULT 0
+  slow_mode_max_msgs_per_min INT UNSIGNED NOT NULL DEFAULT 0,
+  mention_all_daily_limit_override INT UNSIGNED NULL,
+  allow_guests_override TINYINT(1) NULL,
+  allow_media_upload TINYINT(1) NOT NULL DEFAULT 1,
+  allow_member_invite TINYINT(1) NOT NULL DEFAULT 0,
+  extra_policy_json TEXT NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS chat_members (

@@ -585,6 +585,22 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         item->set_notifications_muted_until_ms(s.membership.notifications_muted_until_ms);
         item->set_my_muted_until_ms(s.membership.muted_until_ms);
         item->set_slow_mode_max_msgs_per_min(s.chat.slow_mode_max_msgs_per_min);
+        // Populate the unified L2 ChatPolicy snapshot for multi-device UI synchronization.
+        auto* pol_pb = item->mutable_policy();
+        if (s.chat.retention_days_override.has_value()) {
+          pol_pb->set_retention_days_override(*s.chat.retention_days_override);
+        }
+        pol_pb->set_slow_mode_max_msgs_per_min(s.chat.slow_mode_max_msgs_per_min);
+        if (s.chat.mention_all_daily_limit_override.has_value()) {
+          pol_pb->set_mention_all_daily_limit_override(*s.chat.mention_all_daily_limit_override);
+        }
+        if (s.chat.allow_guests_override.has_value()) {
+          pol_pb->set_allow_guests_override(*s.chat.allow_guests_override);
+        }
+        pol_pb->set_allow_media_upload(s.chat.allow_media_upload);
+        pol_pb->set_allow_member_invite(s.chat.allow_member_invite);
+        pol_pb->set_extra_policy_json(
+            s.chat.extra_policy_json.empty() ? "{}" : s.chat.extra_policy_json);
       }
       std::string wire;
       resp.SerializeToString(&wire);
@@ -1059,6 +1075,72 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       return RoutedFrameResponse{
           FrameTrack::TrackA,
           FrameMsgType::TrackASetSlowMode,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackAUpdateChatPolicy) {
+      teleneko::proto::track_a::UpdateChatPolicyRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed UpdateChatPolicyRequest");
+      }
+      storage::ChatPolicyPatch patch;
+      if (req.has_retention_days_override()) {
+        patch.retention_days_override = req.retention_days_override();
+      }
+      patch.clear_retention_days_override = req.reset_retention_days_override();
+      if (req.has_slow_mode_max_msgs_per_min()) {
+        patch.slow_mode_max_msgs_per_min = req.slow_mode_max_msgs_per_min();
+      }
+      if (req.has_mention_all_daily_limit_override()) {
+        patch.mention_all_daily_limit_override = req.mention_all_daily_limit_override();
+      }
+      patch.clear_mention_all_daily_limit_override = req.reset_mention_all_daily_limit_override();
+      if (req.has_allow_guests_override()) {
+        patch.allow_guests_override = req.allow_guests_override();
+      }
+      patch.clear_allow_guests_override = req.reset_allow_guests_override();
+      if (req.has_allow_media_upload()) {
+        patch.allow_media_upload = req.allow_media_upload();
+      }
+      if (req.has_allow_member_invite()) {
+        patch.allow_member_invite = req.allow_member_invite();
+      }
+      if (req.has_extra_policy_json()) {
+        patch.extra_policy_json = req.extra_policy_json();
+      }
+
+      const auto res = track_a_.update_chat_policy(
+          req.chat_id(), principal.principal_id, patch, now_ms);
+      if (!res.ok()) {
+        return make_error(res.status.code, res.status.message,
+                          res.status.code == ProtocolErrorCode::TrackViolation);
+      }
+
+      teleneko::proto::track_a::UpdateChatPolicyResponse resp;
+      resp.set_chat_id(req.chat_id());
+      auto* pol_pb = resp.mutable_policy();
+      if (res.value->retention_days_override.has_value()) {
+        pol_pb->set_retention_days_override(*res.value->retention_days_override);
+      }
+      pol_pb->set_slow_mode_max_msgs_per_min(res.value->slow_mode_max_msgs_per_min);
+      if (res.value->mention_all_daily_limit_override.has_value()) {
+        pol_pb->set_mention_all_daily_limit_override(*res.value->mention_all_daily_limit_override);
+      }
+      if (res.value->allow_guests_override.has_value()) {
+        pol_pb->set_allow_guests_override(*res.value->allow_guests_override);
+      }
+      pol_pb->set_allow_media_upload(res.value->allow_media_upload);
+      pol_pb->set_allow_member_invite(res.value->allow_member_invite);
+      pol_pb->set_extra_policy_json(res.value->extra_policy_json);
+
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackAUpdateChatPolicy,
           std::vector<uint8_t>(wire.begin(), wire.end()),
           false,
           true,

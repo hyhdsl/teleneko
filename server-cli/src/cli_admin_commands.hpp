@@ -154,6 +154,20 @@ struct ChatSetSlowModeOptions {
   uint32_t max_msgs_per_min = 0;    ///< Per-member messages/min cap (`0` disables slow mode).
 };
 
+/** @brief Options for `chat policy show` (inspect unified L2 per-chat policies). */
+struct ChatPolicyShowOptions {
+  StoreConnectionConfig conn;       ///< Track A store connection configuration.
+  std::string chat_id;              ///< Track A chat ID (`c_<uuidv7>`).
+};
+
+/** @brief Options for `chat policy set` (partial update of unified L2 per-chat policies under L1 ceilings). */
+struct ChatPolicySetOptions {
+  StoreConnectionConfig conn;             ///< Track A store connection configuration.
+  std::string chat_id;                    ///< Track A chat ID (`c_<uuidv7>`).
+  std::string actor_user_id;              ///< Acting Admin/Owner user ID (`u_<uuidv7>`).
+  server::storage::ChatPolicyPatch patch; ///< Partial L2 policy overrides and clear flags.
+};
+
 // --- policy subcommands ---
 
 /** @brief Options for `policy show`. */
@@ -256,6 +270,10 @@ CliExitCode run_cmd_chat_transfer_owner(const ChatTransferOwnerOptions& opts, co
 CliExitCode run_cmd_chat_mute_member(const ChatMuteMemberOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Configures per-chat slow mode (max messages per minute per normal member; rejects `s_*`). */
 CliExitCode run_cmd_chat_set_slow_mode(const ChatSetSlowModeOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Displays the unified L2 `ChatPolicyRecord` for a Track A chat (rejects `s_*`). */
+CliExitCode run_cmd_chat_policy_show(const ChatPolicyShowOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Partially updates unified L2 per-chat policies under L1 ceilings (rejects `s_*`). */
+CliExitCode run_cmd_chat_policy_set(const ChatPolicySetOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
 /** @brief Displays the active global `server_policies` record. */
 CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);

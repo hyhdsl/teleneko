@@ -457,6 +457,104 @@ TEST(GroupManagementAndProfileAndBlockServiceTest, EnforcesRbacMuteBlockAndOwner
   // Disabling slow mode (0) lifts the restriction.
   ASSERT_TRUE(track_a.set_chat_slow_mode(chat_id, *bob_id.value, 0, sm_t0 + 62'000).ok());
 
+  // --- Unified L2 ChatPolicy (L1 ceiling enforcement + runtime enforcement) ---
+  // Configure L1: guest_enabled=false, mention_all_daily_limit=3, max_retention_days=90.
+  ServerPolicyRecord l1_pol;
+  l1_pol.guest_enabled = false;
+  l1_pol.guest_ttl_sec = 3600;
+  l1_pol.default_retention_days = 30;
+  l1_pol.max_retention_days = 90;
+  l1_pol.mention_all_daily_limit = 3;
+  l1_pol.self_recall_window_sec = 120;
+  l1_pol.active_audit_key_version = 1;
+  l1_pol.active_tak_pub.fill(0x55);
+  l1_pol.updated_at_ms = sm_t0 + 63'000;
+  ASSERT_TRUE(store.upsert_policy(l1_pol).ok());
+
+  // 1) L2 cannot exceed L1 ceilings:
+  {
+    ChatPolicyPatch bad_ret;
+    bad_ret.retention_days_override = 120;  // > L1 max 90
+    EXPECT_EQ(track_a.update_chat_policy(chat_id, *bob_id.value, bad_ret, sm_t0 + 63'100).status.code,
+              ProtocolErrorCode::Forbidden);
+
+    ChatPolicyPatch bad_mall;
+    bad_mall.mention_all_daily_limit_override = 5;  // > L1 limit 3
+    EXPECT_EQ(track_a.update_chat_policy(chat_id, *bob_id.value, bad_mall, sm_t0 + 63'200).status.code,
+              ProtocolErrorCode::Forbidden);
+
+    ChatPolicyPatch bad_guest;
+    bad_guest.allow_guests_override = true;  // L1 guest_enabled is false
+    EXPECT_EQ(track_a.update_chat_policy(chat_id, *bob_id.value, bad_guest, sm_t0 + 63'300).status.code,
+              ProtocolErrorCode::Forbidden);
+
+    ChatPolicyPatch bad_json;
+    bad_json.extra_policy_json = "[1,2,3]";  // must be JSON object
+    EXPECT_EQ(track_a.update_chat_policy(chat_id, *bob_id.value, bad_json, sm_t0 + 63'400).status.code,
+              ProtocolErrorCode::BadFrameHeader);
+  }
+
+  // 2) Valid L2 patch: disable @all (0), deny media upload, enable member invite, set extra JSON.
+  {
+    ChatPolicyPatch ok_patch;
+    ok_patch.retention_days_override = 14;
+    ok_patch.mention_all_daily_limit_override = 0;
+    ok_patch.allow_media_upload = false;
+    ok_patch.allow_member_invite = true;
+    ok_patch.extra_policy_json = "{\"require_gpg_hint\":true}";
+    const auto upd = track_a.update_chat_policy(chat_id, *bob_id.value, ok_patch, sm_t0 + 64'000);
+    ASSERT_TRUE(upd.ok()) << upd.status.message;
+    EXPECT_EQ(upd.value->retention_days_override, 14U);
+    EXPECT_EQ(upd.value->mention_all_daily_limit_override, 0U);
+    EXPECT_FALSE(upd.value->allow_media_upload);
+    EXPECT_TRUE(upd.value->allow_member_invite);
+    EXPECT_EQ(upd.value->extra_policy_json, "{\"require_gpg_hint\":true}");
+  }
+
+  // 3) Runtime enforcement: @all disabled by L2 (0), media upload blocked by L2 (false).
+  {
+    auto mall_msg = make_msg(chat_id, *bob_id.value, bob_kp, "ping all", sm_t0 + 64'100);
+    mall_msg.mention_all = true;
+    EXPECT_EQ(track_a.send_message(mall_msg, sm_t0 + 64'100).status.code,
+              ProtocolErrorCode::Forbidden);
+
+    auto media_msg = make_msg(chat_id, *bob_id.value, bob_kp, "img", sm_t0 + 64'200);
+    media_msg.media_sha256_refs = {std::string(64, 'a')};
+    {
+      const auto pre = canonical_track_a_message_payload(
+          media_msg.chat_id, media_msg.message_id, media_msg.sender_id,
+          media_msg.sender_device_id, media_msg.epoch, media_msg.created_at_ms,
+          media_msg.ciphertext, media_msg.content_nonce, media_msg.wrapped_dek_group,
+          media_msg.group_wrap_nonce, media_msg.wrapped_dek_audit,
+          media_msg.audit_key_version, media_msg.media_sha256_refs);
+      media_msg.sig_sender = *ed25519_sign(pre, bob_kp.secret_key);
+    }
+    EXPECT_EQ(track_a.send_message(media_msg, sm_t0 + 64'200).status.code,
+              ProtocolErrorCode::Forbidden);
+  }
+
+  // 4) Runtime enforcement: regular Member Charlie can invite a new user as Member (not Admin),
+  //    and guest invites are blocked when L2 allow_guests_override == false even if L1 enables guests.
+  {
+    const std::string dave_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+    EXPECT_EQ(track_a.invite_member(chat_id, *charlie_id.value, dave_id, ChatRole::Admin,
+                                    sm_t0 + 64'300).status.code,
+              ProtocolErrorCode::Forbidden);
+    ASSERT_TRUE(track_a.invite_member(chat_id, *charlie_id.value, dave_id, ChatRole::Member,
+                                      sm_t0 + 64'400).ok());
+
+    // Enable L1 guests, but disable guests at L2 -> guest invite MUST be forbidden.
+    l1_pol.guest_enabled = true;
+    ASSERT_TRUE(store.upsert_policy(l1_pol).ok());
+    ChatPolicyPatch deny_g;
+    deny_g.allow_guests_override = false;
+    ASSERT_TRUE(track_a.update_chat_policy(chat_id, *bob_id.value, deny_g, sm_t0 + 64'500).ok());
+    const std::string guest_id = PrefixedUuidV7::generate(EntityPrefix::Guest).str();
+    EXPECT_EQ(track_a.invite_member(chat_id, *bob_id.value, guest_id, ChatRole::Guest,
+                                    sm_t0 + 64'600).status.code,
+              ProtocolErrorCode::Forbidden);
+  }
+
   ASSERT_TRUE(track_a.set_user_block(*charlie_id.value, *alice_id.value, true, t0 + 4600).ok());
   const auto dm_msg = make_msg(dm.value->chat.chat_id, *alice_id.value, alice_kp, "blocked dm", t0 + 4700);
   EXPECT_EQ(track_a.send_message(dm_msg, t0 + 4700).status.code, ProtocolErrorCode::Forbidden);

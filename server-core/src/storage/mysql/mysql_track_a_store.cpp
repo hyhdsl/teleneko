@@ -432,11 +432,20 @@ StorageResult<GuestLeaseRecord> MysqlTrackAStore::find_valid_guest(std::string_v
 StorageStatus MysqlTrackAStore::create_chat(const ChatRecord& c) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::string sql =
-      "INSERT INTO chats (chat_id, chat_type, title, current_epoch, retention_days_override, created_at_ms) VALUES (" +
+      "INSERT INTO chats (chat_id, chat_type, title, current_epoch, retention_days_override, "
+      "created_at_ms, slow_mode_max_msgs_per_min, mention_all_daily_limit_override, "
+      "allow_guests_override, allow_media_upload, allow_member_invite, extra_policy_json) VALUES (" +
       quote_str_unlocked(c.chat_id) + "," + quote_str_unlocked(c.chat_type) + "," +
       quote_str_unlocked(c.title) + "," + std::to_string(c.current_epoch) + "," +
       (c.retention_days_override ? std::to_string(*c.retention_days_override) : "NULL") + "," +
-      std::to_string(c.created_at_ms) + ")";
+      std::to_string(c.created_at_ms) + "," + std::to_string(c.slow_mode_max_msgs_per_min) + "," +
+      (c.mention_all_daily_limit_override ? std::to_string(*c.mention_all_daily_limit_override)
+                                          : "NULL") +
+      "," + (c.allow_guests_override ? (*c.allow_guests_override ? "1" : "0") : "NULL") + "," +
+      (c.allow_media_upload ? "1" : "0") + "," + (c.allow_member_invite ? "1" : "0") + "," +
+      quote_str_unlocked(c.extra_policy_json.empty() ? std::string_view("{}")
+                                                     : c.extra_policy_json) +
+      ")";
   return exec_unlocked(sql);
 }
 
@@ -445,7 +454,9 @@ StorageResult<ChatRecord> MysqlTrackAStore::find_chat(std::string_view chat_id) 
   if (conn_ == nullptr) return StorageResult<ChatRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, announcement_id, "
-      "announcement_blob, announcement_sig, created_at_ms, slow_mode_max_msgs_per_min "
+      "announcement_blob, announcement_sig, created_at_ms, slow_mode_max_msgs_per_min, "
+      "mention_all_daily_limit_override, allow_guests_override, allow_media_upload, "
+      "allow_member_invite, extra_policy_json "
       "FROM chats WHERE chat_id=" + quote_str_unlocked(chat_id);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<ChatRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
@@ -465,6 +476,16 @@ StorageResult<ChatRecord> MysqlTrackAStore::find_chat(std::string_view chat_id) 
   c.announcement_sig = field_blob(row, lens, 7);
   c.created_at_ms = field_i64(row, 8);
   c.slow_mode_max_msgs_per_min = static_cast<uint32_t>(field_u64(row, 9));
+  if (row[10] != nullptr) {
+    c.mention_all_daily_limit_override = static_cast<uint32_t>(field_u64(row, 10));
+  }
+  if (row[11] != nullptr) {
+    c.allow_guests_override = (field_u64(row, 11) != 0);
+  }
+  c.allow_media_upload = (field_u64(row, 12) != 0);
+  c.allow_member_invite = (field_u64(row, 13) != 0);
+  c.extra_policy_json = field_str(row, lens, 14);
+  if (c.extra_policy_json.empty()) c.extra_policy_json = "{}";
   return StorageResult<ChatRecord>::success(std::move(c));
 }
 
@@ -568,7 +589,9 @@ StorageResult<std::vector<ChatSummaryRecord>> MysqlTrackAStore::list_chats_for_p
       "m.role, m.permission_mask, m.joined_epoch, m.join_state, m.wrapped_epoch_key_for_devices, "
       "m.updated_at_ms, m.last_read_seq, "
       "COALESCE((SELECT MAX(msg.chat_seq) FROM messages msg WHERE msg.chat_id=c.chat_id), 0), "
-      "m.muted_until_ms, m.notifications_muted_until_ms, c.slow_mode_max_msgs_per_min "
+      "m.muted_until_ms, m.notifications_muted_until_ms, c.slow_mode_max_msgs_per_min, "
+      "c.mention_all_daily_limit_override, c.allow_guests_override, c.allow_media_upload, "
+      "c.allow_member_invite, c.extra_policy_json "
       "FROM chat_members m JOIN chats c ON c.chat_id=m.chat_id "
       "WHERE m.principal_id=" + quote_str_unlocked(principal_id) +
       " AND m.join_state='active' ORDER BY c.created_at_ms DESC";
@@ -608,6 +631,16 @@ StorageResult<std::vector<ChatSummaryRecord>> MysqlTrackAStore::list_chats_for_p
     s.membership.muted_until_ms = field_i64(row, 17);
     s.membership.notifications_muted_until_ms = field_i64(row, 18);
     s.chat.slow_mode_max_msgs_per_min = static_cast<uint32_t>(field_u64(row, 19));
+    if (row[20] != nullptr) {
+      s.chat.mention_all_daily_limit_override = static_cast<uint32_t>(field_u64(row, 20));
+    }
+    if (row[21] != nullptr) {
+      s.chat.allow_guests_override = (field_u64(row, 21) != 0);
+    }
+    s.chat.allow_media_upload = (field_u64(row, 22) != 0);
+    s.chat.allow_member_invite = (field_u64(row, 23) != 0);
+    s.chat.extra_policy_json = field_str(row, lens, 24);
+    if (s.chat.extra_policy_json.empty()) s.chat.extra_policy_json = "{}";
     out.push_back(std::move(s));
   }
   return StorageResult<std::vector<ChatSummaryRecord>>::success(std::move(out));
@@ -1523,6 +1556,31 @@ StorageStatus MysqlTrackAStore::update_chat_slow_mode(std::string_view chat_id,
                                 " WHERE chat_id=" + quote_str_unlocked(chat_id));
   if (!st.ok()) return st;
   return StorageStatus::success();
+}
+
+StorageStatus MysqlTrackAStore::update_chat_policy(std::string_view chat_id,
+                                                   const ChatPolicyRecord& policy) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (conn_ == nullptr) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "UPDATE chats SET retention_days_override=" +
+      (policy.retention_days_override ? std::to_string(*policy.retention_days_override) : "NULL") +
+      ", slow_mode_max_msgs_per_min=" + std::to_string(policy.slow_mode_max_msgs_per_min) +
+      ", mention_all_daily_limit_override=" +
+      (policy.mention_all_daily_limit_override
+           ? std::to_string(*policy.mention_all_daily_limit_override)
+           : "NULL") +
+      ", allow_guests_override=" +
+      (policy.allow_guests_override ? (*policy.allow_guests_override ? "1" : "0") : "NULL") +
+      ", allow_media_upload=" + (policy.allow_media_upload ? "1" : "0") +
+      ", allow_member_invite=" + (policy.allow_member_invite ? "1" : "0") +
+      ", extra_policy_json=" +
+      quote_str_unlocked(policy.extra_policy_json.empty() ? std::string_view("{}")
+                                                          : policy.extra_policy_json) +
+      " WHERE chat_id=" + quote_str_unlocked(chat_id);
+  return exec_unlocked(sql);
 }
 
 StorageResult<uint32_t> MysqlTrackAStore::count_recent_messages_by_sender(
