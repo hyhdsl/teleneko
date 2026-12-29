@@ -85,7 +85,7 @@ bool TlsBinaryClient::connect(std::string_view host, uint16_t port, std::string*
         }
       } else {
         X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        if (SSL_set1_host(stream_->native_handle(), host_str.c_str()) != 1) {
+        if (X509_VERIFY_PARAM_set1_host(param, host_str.c_str(), host_str.size()) != 1) {
           throw std::runtime_error("failed to configure TLS hostname verification");
         }
       }

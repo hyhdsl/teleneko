@@ -25,6 +25,10 @@ endif()
 
 # Shared compiler warning and sanitizer configuration
 add_library(teleneko_project_options INTERFACE)
+if(WIN32)
+  # Target Windows 10+ so Standalone Asio does not emit _WIN32_WINNT fallback #warning.
+  target_compile_definitions(teleneko_project_options INTERFACE _WIN32_WINNT=0x0A00)
+endif()
 if(MSVC)
   target_compile_options(teleneko_project_options INTERFACE /W4 /permissive-)
   if(TELENEKO_WERROR)

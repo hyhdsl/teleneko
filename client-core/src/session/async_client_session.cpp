@@ -215,7 +215,7 @@ void AsyncClientSession::begin_connect() {
       }
     } else {
       X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-      if (SSL_set1_host(s->native_handle(), cfg_.host.c_str()) != 1) {
+      if (X509_VERIFY_PARAM_set1_host(param, cfg_.host.c_str(), cfg_.host.size()) != 1) {
         handle_transport_error("failed to configure TLS hostname verification");
         return;
       }
