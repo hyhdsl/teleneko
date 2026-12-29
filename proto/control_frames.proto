@@ -20,6 +20,12 @@ message LoginRequest {
   string totp_code = 7;          // 6-digit TOTP or recovery code when 2FA enabled
 }
 
+// Public key descriptor for one independent offline Track A auditor.
+message AuditorPublicKeyInfo {
+  string auditor_id = 1;         // Unique auditor label (e.g., "party-a", "compliance")
+  bytes tak_x25519_pub = 2;      // 32-byte X25519 public key
+}
+
 message LoginResponse {
   string user_id = 1;            // u_<uuidv7>
   string device_id = 2;          // d_<uuidv7>
@@ -27,6 +33,8 @@ message LoginResponse {
   uint32 active_audit_key_version = 4;
   bytes active_tak_x25519_pub = 5;
   bytes server_checkpoint_ed25519_pub = 6;
+  string audit_policy_mode = 7;  // "single" | "any_of_n" | "all_of_n"
+  repeated AuditorPublicKeyInfo active_audit_auditors = 8;
 }
 
 // Guest lease request (Track A only, gated by server_policies.guest_enabled).
@@ -40,6 +48,8 @@ message GuestLeaseResponse {
   int64 expires_at_ms = 2;
   uint32 active_audit_key_version = 3;
   bytes active_tak_x25519_pub = 4;
+  string audit_policy_mode = 5;  // "single" | "any_of_n" | "all_of_n"
+  repeated AuditorPublicKeyInfo active_audit_auditors = 6;
 }
 
 message DeviceRevokeRequest {
@@ -100,6 +110,8 @@ message RegisterWithInviteResponse {
   uint32 active_audit_key_version = 3;
   bytes active_tak_x25519_pub = 4;
   bytes server_checkpoint_ed25519_pub = 5;
+  string audit_policy_mode = 6;  // "single" | "any_of_n" | "all_of_n"
+  repeated AuditorPublicKeyInfo active_audit_auditors = 7;
 }
 
 // Public user profile update request (registered users only).

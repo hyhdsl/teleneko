@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <nlohmann/json.hpp>
 #include <unordered_map>
 
 namespace teleneko::server::storage {
@@ -66,6 +67,64 @@ ChatRole parse_role(std::string_view s) {
   if (s == "moderator") return ChatRole::Moderator;
   if (s == "member") return ChatRole::Member;
   return ChatRole::Guest;
+}
+
+std::string encode_hex_32(const std::array<uint8_t, 32>& bytes) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(64);
+  for (uint8_t b : bytes) {
+    out.push_back(kHex[(b >> 4U) & 0x0FU]);
+    out.push_back(kHex[b & 0x0FU]);
+  }
+  return out;
+}
+
+bool decode_hex_32(std::string_view hex, std::array<uint8_t, 32>* out) {
+  if (hex.size() != 64) return false;
+  auto nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+  };
+  for (size_t i = 0; i < 32; ++i) {
+    const int hi = nibble(hex[2 * i]);
+    const int lo = nibble(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    (*out)[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+std::string serialize_auditors_json(
+    const std::vector<shared::crypto::AuditorPublicKey>& auditors) {
+  nlohmann::json arr = nlohmann::json::array();
+  for (const auto& a : auditors) {
+    arr.push_back({{"auditor_id", a.auditor_id}, {"tak_pub_hex", encode_hex_32(a.public_key)}});
+  }
+  return arr.dump();
+}
+
+std::vector<shared::crypto::AuditorPublicKey> deserialize_auditors_json(std::string_view raw) {
+  std::vector<shared::crypto::AuditorPublicKey> out;
+  if (raw.empty()) return out;
+  const auto parsed = nlohmann::json::parse(raw.begin(), raw.end(), nullptr, false);
+  if (!parsed.is_array()) return out;
+  for (const auto& item : parsed) {
+    if (!item.is_object() || !item.contains("auditor_id") || !item.contains("tak_pub_hex")) {
+      continue;
+    }
+    if (!item["auditor_id"].is_string() || !item["tak_pub_hex"].is_string()) {
+      continue;
+    }
+    shared::crypto::AuditorPublicKey a;
+    a.auditor_id = item["auditor_id"].get<std::string>();
+    if (decode_hex_32(item["tak_pub_hex"].get<std::string>(), &a.public_key)) {
+      out.push_back(std::move(a));
+    }
+  }
+  return out;
 }
 
 }  // namespace
@@ -156,7 +215,8 @@ StorageResult<ServerPolicyRecord> MysqlTrackAStore::get_policy() {
   const std::string sql =
       "SELECT guest_enabled, guest_ttl_sec, default_retention_days, max_retention_days, "
       "active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit, "
-      "self_recall_window_sec FROM server_policies WHERE policy_id=1";
+      "self_recall_window_sec, audit_policy_mode, audit_auditors_json "
+      "FROM server_policies WHERE policy_id=1";
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<ServerPolicyRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
   }
@@ -176,26 +236,34 @@ StorageResult<ServerPolicyRecord> MysqlTrackAStore::get_policy() {
   p.updated_at_ms = field_i64(row, 6);
   p.mention_all_daily_limit = static_cast<uint32_t>(field_u64(row, 7));
   p.self_recall_window_sec = static_cast<uint32_t>(field_u64(row, 8));
+  p.audit_policy_mode =
+      shared::crypto::parse_audit_policy_mode(field_str(row, lens, 9))
+          .value_or(shared::crypto::AuditPolicyMode::Single);
+  p.active_audit_auditors = deserialize_auditors_json(field_str(row, lens, 10));
   return StorageResult<ServerPolicyRecord>::success(std::move(p));
 }
 
 StorageStatus MysqlTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   std::lock_guard<std::mutex> lock(mutex_);
+  const std::string mode_str(shared::crypto::audit_policy_mode_to_string(p.audit_policy_mode));
+  const std::string auditors_json = serialize_auditors_json(p.active_audit_auditors);
   const std::string sql =
       "INSERT INTO server_policies (policy_id, guest_enabled, guest_ttl_sec, default_retention_days, "
       "max_retention_days, active_audit_key_version, active_tak_pub, updated_at_ms, "
-      "mention_all_daily_limit, self_recall_window_sec) VALUES (1," +
+      "mention_all_daily_limit, self_recall_window_sec, audit_policy_mode, audit_auditors_json) VALUES (1," +
       std::to_string(p.guest_enabled ? 1 : 0) + "," + std::to_string(p.guest_ttl_sec) + "," +
       std::to_string(p.default_retention_days) + "," + std::to_string(p.max_retention_days) + "," +
       std::to_string(p.active_audit_key_version) + "," +
       quote_blob(p.active_tak_pub.data(), p.active_tak_pub.size()) + "," +
       std::to_string(p.updated_at_ms) + "," + std::to_string(p.mention_all_daily_limit) + "," +
-      std::to_string(p.self_recall_window_sec) +
+      std::to_string(p.self_recall_window_sec) + "," +
+      quote_str_unlocked(mode_str) + "," + quote_str_unlocked(auditors_json) +
       ") ON DUPLICATE KEY UPDATE guest_enabled=VALUES(guest_enabled), guest_ttl_sec=VALUES(guest_ttl_sec), "
       "default_retention_days=VALUES(default_retention_days), max_retention_days=VALUES(max_retention_days), "
       "active_audit_key_version=VALUES(active_audit_key_version), active_tak_pub=VALUES(active_tak_pub), "
       "updated_at_ms=VALUES(updated_at_ms), mention_all_daily_limit=VALUES(mention_all_daily_limit), "
-      "self_recall_window_sec=VALUES(self_recall_window_sec)";
+      "self_recall_window_sec=VALUES(self_recall_window_sec), "
+      "audit_policy_mode=VALUES(audit_policy_mode), audit_auditors_json=VALUES(audit_auditors_json)";
   return exec_unlocked(sql);
 }
 

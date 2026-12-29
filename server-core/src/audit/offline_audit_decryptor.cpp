@@ -1,10 +1,10 @@
 /**
  * @file offline_audit_decryptor.cpp
- * @brief Implementation of offline Track A retained-message decryption using `TAK_priv`.
+ * @brief Implementation of offline Track A retained-message decryption (single & multi-auditor).
  *
  * Reconstructs the `DualKeyEnvelope` and `DualKeyEnvelopeContext` from a persisted
  * `RetainedMessageRecord` and delegates cryptographic unwrapping to
- * `shared::crypto::open_dual_key_envelope_for_audit()`.
+ * `shared::crypto::open_dual_key_envelope_*` and `decrypt_audit_dek_share_offline`.
  */
 #include "teleneko/server/audit/offline_audit_decryptor.hpp"
 
@@ -14,33 +14,74 @@
 
 namespace teleneko::server::audit {
 
+namespace {
+
+bool build_envelope_and_context(const storage::RetainedMessageRecord& retained,
+                                shared::crypto::DualKeyEnvelope* env_out,
+                                shared::crypto::DualKeyEnvelopeContext* ctx_out) {
+  if (retained.content_nonce.size() != 24 || retained.group_wrap_nonce.size() != 24) {
+    return false;
+  }
+  env_out->ciphertext = retained.ciphertext;
+  std::copy(retained.content_nonce.begin(), retained.content_nonce.end(),
+            env_out->content_nonce.begin());
+  env_out->wrapped_dek_group = retained.wrapped_dek_group;
+  std::copy(retained.group_wrap_nonce.begin(), retained.group_wrap_nonce.end(),
+            env_out->group_wrap_nonce.begin());
+  env_out->wrapped_dek_audit = retained.wrapped_dek_audit;
+  env_out->audit_key_version = retained.audit_key_version;
+
+  ctx_out->chat_id = retained.chat_id;
+  ctx_out->message_id = retained.message_id;
+  ctx_out->epoch = retained.epoch;
+  ctx_out->audit_key_version = retained.audit_key_version;
+  return true;
+}
+
+}  // namespace
+
 std::optional<shared::crypto::SecureByteBuffer> decrypt_retained_message_offline(
     const storage::RetainedMessageRecord& retained,
     const shared::crypto::SecureByteBuffer& tak_x25519_secret_key) {
-  // XChaCha20-Poly1305 requires 24-byte nonces for both content encryption and group DEK wrapping.
-  if (retained.content_nonce.size() != 24 || retained.group_wrap_nonce.size() != 24) {
+  shared::crypto::DualKeyEnvelope env;
+  shared::crypto::DualKeyEnvelopeContext ctx;
+  if (!build_envelope_and_context(retained, &env, &ctx)) {
     return std::nullopt;
   }
-
-  // Reassemble the dual-key envelope from persisted storage columns.
-  shared::crypto::DualKeyEnvelope env;
-  env.ciphertext = retained.ciphertext;
-  std::copy(retained.content_nonce.begin(), retained.content_nonce.end(), env.content_nonce.begin());
-  env.wrapped_dek_group = retained.wrapped_dek_group;
-  std::copy(retained.group_wrap_nonce.begin(),
-            retained.group_wrap_nonce.end(),
-            env.group_wrap_nonce.begin());
-  env.wrapped_dek_audit = retained.wrapped_dek_audit;
-  env.audit_key_version = retained.audit_key_version;
-
-  // Bind the exact AAD context (chat_id, message_id, epoch, audit_key_version) verified during AEAD open.
-  shared::crypto::DualKeyEnvelopeContext ctx;
-  ctx.chat_id = retained.chat_id;
-  ctx.message_id = retained.message_id;
-  ctx.epoch = retained.epoch;
-  ctx.audit_key_version = retained.audit_key_version;
-
   return shared::crypto::open_dual_key_envelope_for_audit(ctx, env, tak_x25519_secret_key);
+}
+
+std::optional<shared::crypto::AuditDecryptedShare> decrypt_retained_audit_share_offline(
+    const storage::RetainedMessageRecord& retained,
+    const shared::crypto::SecureByteBuffer& tak_x25519_secret_key) {
+  shared::crypto::DualKeyEnvelope env;
+  shared::crypto::DualKeyEnvelopeContext ctx;
+  if (!build_envelope_and_context(retained, &env, &ctx)) {
+    return std::nullopt;
+  }
+  return shared::crypto::decrypt_audit_dek_share_offline(ctx, env, tak_x25519_secret_key);
+}
+
+std::optional<shared::crypto::SecureByteBuffer> decrypt_retained_message_from_shares_offline(
+    const storage::RetainedMessageRecord& retained,
+    std::span<const shared::crypto::AuditDecryptedShare> shares) {
+  shared::crypto::DualKeyEnvelope env;
+  shared::crypto::DualKeyEnvelopeContext ctx;
+  if (!build_envelope_and_context(retained, &env, &ctx)) {
+    return std::nullopt;
+  }
+  return shared::crypto::open_dual_key_envelope_from_audit_shares(ctx, env, shares);
+}
+
+std::optional<shared::crypto::SecureByteBuffer> decrypt_retained_message_multi_offline(
+    const storage::RetainedMessageRecord& retained,
+    std::span<const shared::crypto::SecureByteBuffer> auditor_secret_keys) {
+  shared::crypto::DualKeyEnvelope env;
+  shared::crypto::DualKeyEnvelopeContext ctx;
+  if (!build_envelope_and_context(retained, &env, &ctx)) {
+    return std::nullopt;
+  }
+  return shared::crypto::open_dual_key_envelope_for_multi_audit(ctx, env, auditor_secret_keys);
 }
 
 }  // namespace teleneko::server::audit
