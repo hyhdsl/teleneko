@@ -529,6 +529,105 @@ TEST(ServerCliOpsTreeTest, FullUserDeviceChatPolicyAuditTreeAndSessionRepl) {
     EXPECT_EQ(nlohmann::json::parse(out2.str())["active_audit_key_version"], 2);
   }
 
+  // 7c. Multi-auditor fair audit: `audit keygen` + `audit policy set --mode all_of_n` + `audit decrypt`
+  {
+    const auto key_a = tmp / "auditor_a.key";
+    const auto key_b = tmp / "auditor_b.key";
+    std::ostringstream out_a, err_a, out_b, err_b;
+    ASSERT_EQ(invoke_argv({"teleneko", "--json", "audit", "keygen", "--priv-out", key_a.string()},
+                          out_a, err_a),
+              0)
+        << err_a.str();
+    ASSERT_EQ(invoke_argv({"teleneko", "--json", "audit", "keygen", "--priv-out", key_b.string()},
+                          out_b, err_b),
+              0)
+        << err_b.str();
+    const std::string pub_a_hex = nlohmann::json::parse(out_a.str())["tak_pub_hex"].get<std::string>();
+    const std::string pub_b_hex = nlohmann::json::parse(out_b.str())["tak_pub_hex"].get<std::string>();
+
+    std::ostringstream out_pol, err_pol;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "audit", "policy", "set",
+                           "--mode", "all_of_n",
+                           "--auditor", "party-a:" + pub_a_hex,
+                           "--auditor", "party-b:" + pub_b_hex},
+                          out_pol, err_pol),
+              0)
+        << err_pol.str();
+    const auto j_pol = nlohmann::json::parse(out_pol.str());
+    EXPECT_EQ(j_pol["audit_policy_mode"], "all_of_n");
+    EXPECT_EQ(j_pol["active_audit_key_version"], 3);
+    ASSERT_EQ(j_pol["active_audit_auditors"].size(), 2U);
+
+    // Confirm `policy show` exposes multi-auditor fields
+    std::ostringstream out_show, err_show;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "policy", "show"},
+                          out_show, err_show),
+              0)
+        << err_show.str();
+    const auto j_show = nlohmann::json::parse(out_show.str());
+    EXPECT_EQ(j_show["audit_policy_mode"], "all_of_n");
+    ASSERT_EQ(j_show["active_audit_auditors"].size(), 2U);
+
+    // Seal a 2-of-2 message, retain it, and verify 1 key fails while 2 keys succeed via `audit decrypt`
+    const std::string msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+    const std::string secret_pt = "CLI 2-of-2 joint fair audit secret";
+    {
+      SqliteTrackAStore store(db_path.string());
+      const auto pol = store.get_policy();
+      ASSERT_TRUE(pol.ok());
+      const auto group_key = SecureByteBuffer::random(32);
+      const auto env = seal_dual_key_envelope(
+          DualKeyEnvelopeContext{chat_id, msg_id, 2, 3},
+          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(secret_pt.data()),
+                                   secret_pt.size()),
+          group_key.span(),
+          pol.value->effective_audit_policy());
+      ASSERT_TRUE(env.has_value());
+
+      // Insert parent message + atomically recall into messages_retained
+      TrackAMessageRecord m;
+      m.message_id = msg_id;
+      m.chat_id = chat_id;
+      m.sender_id = alice_id;
+      m.epoch = 2;
+      m.created_at_ms = 5000;
+      m.ciphertext = env->ciphertext;
+      m.content_nonce.assign(env->content_nonce.begin(), env->content_nonce.end());
+      m.wrapped_dek_group = env->wrapped_dek_group;
+      m.group_wrap_nonce.assign(env->group_wrap_nonce.begin(), env->group_wrap_nonce.end());
+      m.wrapped_dek_audit = env->wrapped_dek_audit;
+      m.audit_key_version = 3;
+      ASSERT_TRUE(store.append_message(m).ok());
+      RecallEventRecord re;
+      re.recall_event_id = PrefixedUuidV7::generate(EntityPrefix::Recall).str();
+      re.chat_id = chat_id;
+      re.target_message_id = msg_id;
+      re.actor_id = alice_id;
+      re.actor_role = "owner";
+      re.recalled_at_ms = 5100;
+      ASSERT_TRUE(store.recall_message_atomic(re).ok());
+    }
+
+    // Single key MUST fail on AllOfN
+    std::ostringstream out_one, err_one;
+    EXPECT_NE(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "audit", "decrypt",
+                           "--tak-priv", key_a.string(),
+                           "--chat-id", chat_id, "--message-id", msg_id},
+                          out_one, err_one),
+              0);
+
+    // Both keys MUST succeed on AllOfN
+    std::ostringstream out_both, err_both;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "audit", "decrypt",
+                           "--tak-priv", key_a.string(),
+                           "--tak-priv", key_b.string(),
+                           "--chat-id", chat_id, "--message-id", msg_id},
+                          out_both, err_both),
+              0)
+        << err_both.str();
+    EXPECT_EQ(nlohmann::json::parse(out_both.str())["plaintext"], secret_pt);
+  }
+
   // 8. Interactive REPL with session-scoped `use-config`, `use-db`, `help`, & `json on`
   {
     // Populate profile + GPG metadata on Alice to verify `user info` outputs them

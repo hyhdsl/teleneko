@@ -19,6 +19,7 @@
 #include <string_view>
 #include <vector>
 
+#include "teleneko/shared/crypto/dual_key_envelope.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
 #include "teleneko/shared/identity/rbac_permission_mask.hpp"
 #include "teleneko/shared/protocol/protocol_error_code.hpp"
@@ -70,11 +71,33 @@ struct ServerPolicyRecord {
   uint32_t guest_ttl_sec = 3600;             ///< Lifetime in seconds of newly issued guest leases.
   uint32_t default_retention_days = 90;      ///< Default Track A retention window (days).
   uint32_t max_retention_days = 365;         ///< Hard upper bound for per-chat retention overrides (days).
-  uint32_t active_audit_key_version = 1;     ///< Version tag of the active Tenant Audit Public Key (`TAK_pub`).
-  std::array<uint8_t, 32> active_tak_pub{};  ///< 32-byte X25519 `TAK_pub` used by clients to seal audit DEKs.
+  uint32_t active_audit_key_version = 1;     ///< Version tag of the active Tenant Audit Key policy.
+  std::array<uint8_t, 32> active_tak_pub{};  ///< Primary 32-byte X25519 `TAK_pub` (legacy compatibility / auditors[0]).
   int64_t updated_at_ms = 0;                 ///< Last policy update timestamp (UTC epoch ms).
   uint32_t mention_all_daily_limit = 3;      ///< Max `@all` mentions per user per group per UTC day (`0` = disabled).
   uint32_t self_recall_window_sec = 120;     ///< Max age (seconds) for normal member self-recall (`0` = disabled; mods unrestricted).
+  /// Active offline audit sealing mode (`Single`, `AnyOfN`, or `AllOfN`).
+  shared::crypto::AuditPolicyMode audit_policy_mode = shared::crypto::AuditPolicyMode::Single;
+  /// Configured offline auditor public keys (empty implies single legacy `active_tak_pub`).
+  std::vector<shared::crypto::AuditorPublicKey> active_audit_auditors = {};
+
+  /**
+   * @brief Returns the effective @ref shared::crypto::AuditPolicyConfig for Track A sealing.
+   *
+   * Falls back to a single `"primary"` auditor backed by `active_tak_pub` when
+   * `active_audit_auditors` is empty (backward compatibility with legacy single-TAK policies).
+   */
+  shared::crypto::AuditPolicyConfig effective_audit_policy() const {
+    shared::crypto::AuditPolicyConfig cfg;
+    cfg.mode = audit_policy_mode;
+    if (!active_audit_auditors.empty()) {
+      cfg.auditors = active_audit_auditors;
+    } else {
+      cfg.mode = shared::crypto::AuditPolicyMode::Single;
+      cfg.auditors.push_back(shared::crypto::AuditorPublicKey{"primary", active_tak_pub});
+    }
+    return cfg;
+  }
 };
 
 /**

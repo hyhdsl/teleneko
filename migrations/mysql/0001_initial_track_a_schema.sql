@@ -12,7 +12,10 @@ CREATE TABLE IF NOT EXISTS server_policies (
   updated_at_ms BIGINT NOT NULL,
   mention_all_daily_limit INT UNSIGNED NOT NULL DEFAULT 3,
   self_recall_window_sec INT UNSIGNED NOT NULL DEFAULT 120,
-  CHECK (max_retention_days >= default_retention_days)
+  audit_policy_mode VARCHAR(16) NOT NULL DEFAULT 'single',
+  audit_auditors_json TEXT NOT NULL,
+  CHECK (max_retention_days >= default_retention_days),
+  CHECK (audit_policy_mode IN ('single', 'any_of_n', 'all_of_n'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS users (
@@ -105,7 +108,7 @@ CREATE TABLE IF NOT EXISTS messages (
   content_nonce VARBINARY(24) NULL,
   wrapped_dek_group VARBINARY(128) NULL,
   group_wrap_nonce VARBINARY(24) NULL,
-  wrapped_dek_audit VARBINARY(128) NULL,
+  wrapped_dek_audit VARBINARY(4096) NULL,
   audit_key_version INT UNSIGNED NOT NULL,
   sig_sender VARBINARY(64) NOT NULL,
   merkle_leaf_hash VARBINARY(32) NOT NULL,
@@ -153,7 +156,7 @@ CREATE TABLE IF NOT EXISTS messages_retained (
   content_nonce VARBINARY(24) NOT NULL,
   wrapped_dek_group VARBINARY(128) NOT NULL,
   group_wrap_nonce VARBINARY(24) NOT NULL,
-  wrapped_dek_audit VARBINARY(128) NOT NULL,
+  wrapped_dek_audit VARBINARY(4096) NOT NULL,
   audit_key_version INT UNSIGNED NOT NULL,
   sig_sender VARBINARY(64) NOT NULL,
   merkle_leaf_hash VARBINARY(32) NOT NULL,

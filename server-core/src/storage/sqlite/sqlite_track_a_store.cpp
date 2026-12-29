@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -82,6 +83,64 @@ ChatRole parse_role(std::string_view s) {
   return ChatRole::Guest;
 }
 
+std::string encode_hex_32(const std::array<uint8_t, 32>& bytes) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(64);
+  for (uint8_t b : bytes) {
+    out.push_back(kHex[(b >> 4U) & 0x0FU]);
+    out.push_back(kHex[b & 0x0FU]);
+  }
+  return out;
+}
+
+bool decode_hex_32(std::string_view hex, std::array<uint8_t, 32>* out) {
+  if (hex.size() != 64) return false;
+  auto nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+  };
+  for (size_t i = 0; i < 32; ++i) {
+    const int hi = nibble(hex[2 * i]);
+    const int lo = nibble(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    (*out)[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+std::string serialize_auditors_json(
+    const std::vector<shared::crypto::AuditorPublicKey>& auditors) {
+  nlohmann::json arr = nlohmann::json::array();
+  for (const auto& a : auditors) {
+    arr.push_back({{"auditor_id", a.auditor_id}, {"tak_pub_hex", encode_hex_32(a.public_key)}});
+  }
+  return arr.dump();
+}
+
+std::vector<shared::crypto::AuditorPublicKey> deserialize_auditors_json(std::string_view raw) {
+  std::vector<shared::crypto::AuditorPublicKey> out;
+  if (raw.empty()) return out;
+  const auto parsed = nlohmann::json::parse(raw.begin(), raw.end(), nullptr, false);
+  if (!parsed.is_array()) return out;
+  for (const auto& item : parsed) {
+    if (!item.is_object() || !item.contains("auditor_id") || !item.contains("tak_pub_hex")) {
+      continue;
+    }
+    if (!item["auditor_id"].is_string() || !item["tak_pub_hex"].is_string()) {
+      continue;
+    }
+    shared::crypto::AuditorPublicKey a;
+    a.auditor_id = item["auditor_id"].get<std::string>();
+    if (decode_hex_32(item["tak_pub_hex"].get<std::string>(), &a.public_key)) {
+      out.push_back(std::move(a));
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 SqliteTrackAStore::SqliteTrackAStore(const std::string& db_path) {
@@ -133,7 +192,8 @@ StorageResult<ServerPolicyRecord> SqliteTrackAStore::get_policy() {
   const char* sql =
       "SELECT guest_enabled, guest_ttl_sec, default_retention_days, max_retention_days, "
       "active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit, "
-      "self_recall_window_sec FROM server_policies WHERE policy_id = 1";
+      "self_recall_window_sec, audit_policy_mode, audit_auditors_json "
+      "FROM server_policies WHERE policy_id = 1";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<ServerPolicyRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -150,6 +210,10 @@ StorageResult<ServerPolicyRecord> SqliteTrackAStore::get_policy() {
   rec.updated_at_ms = sqlite3_column_int64(g.stmt, 6);
   rec.mention_all_daily_limit = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 7));
   rec.self_recall_window_sec = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 8));
+  rec.audit_policy_mode =
+      shared::crypto::parse_audit_policy_mode(col_text(g.stmt, 9))
+          .value_or(shared::crypto::AuditPolicyMode::Single);
+  rec.active_audit_auditors = deserialize_auditors_json(col_text(g.stmt, 10));
   return StorageResult<ServerPolicyRecord>::success(std::move(rec));
 }
 
@@ -159,17 +223,20 @@ StorageStatus SqliteTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   const char* sql =
       "INSERT INTO server_policies (policy_id, guest_enabled, guest_ttl_sec, default_retention_days, "
       "max_retention_days, active_audit_key_version, active_tak_pub, updated_at_ms, "
-      "mention_all_daily_limit, self_recall_window_sec) "
-      "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+      "mention_all_daily_limit, self_recall_window_sec, audit_policy_mode, audit_auditors_json) "
+      "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
       "ON CONFLICT(policy_id) DO UPDATE SET "
       "guest_enabled=excluded.guest_enabled, guest_ttl_sec=excluded.guest_ttl_sec, "
       "default_retention_days=excluded.default_retention_days, max_retention_days=excluded.max_retention_days, "
       "active_audit_key_version=excluded.active_audit_key_version, active_tak_pub=excluded.active_tak_pub, "
       "updated_at_ms=excluded.updated_at_ms, mention_all_daily_limit=excluded.mention_all_daily_limit, "
-      "self_recall_window_sec=excluded.self_recall_window_sec";
+      "self_recall_window_sec=excluded.self_recall_window_sec, "
+      "audit_policy_mode=excluded.audit_policy_mode, audit_auditors_json=excluded.audit_auditors_json";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
+  const std::string mode_str(shared::crypto::audit_policy_mode_to_string(p.audit_policy_mode));
+  const std::string auditors_json = serialize_auditors_json(p.active_audit_auditors);
   sqlite3_bind_int(g.stmt, 1, p.guest_enabled ? 1 : 0);
   sqlite3_bind_int64(g.stmt, 2, p.guest_ttl_sec);
   sqlite3_bind_int64(g.stmt, 3, p.default_retention_days);
@@ -179,6 +246,8 @@ StorageStatus SqliteTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   sqlite3_bind_int64(g.stmt, 7, p.updated_at_ms);
   sqlite3_bind_int64(g.stmt, 8, p.mention_all_daily_limit);
   sqlite3_bind_int64(g.stmt, 9, p.self_recall_window_sec);
+  sqlite3_bind_text(g.stmt, 10, mode_str.c_str(), static_cast<int>(mode_str.size()), SQLITE_TRANSIENT);
+  sqlite3_bind_text(g.stmt, 11, auditors_json.c_str(), static_cast<int>(auditors_json.size()), SQLITE_TRANSIENT);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }

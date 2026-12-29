@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <ostream>
 #include <string>
+#include <vector>
 
 #include "cli_context.hpp"
 
@@ -61,12 +62,13 @@ struct PruneOptions {
  *        Track A message using the air-gapped `TAK_priv`).
  */
 struct AuditDecryptOptions {
-  StoreConnectionConfig conn;                  ///< Resolved Track A storage connection config.
-  std::filesystem::path db_path;               ///< Legacy/direct SQLite DB path override.
-  std::filesystem::path offline_tak_priv_path; ///< Path to 32-byte hex-encoded offline `TAK_priv`.
-  std::string chat_id;                         ///< Track A chat ID (`c_<uuidv7>`); `s_*` rejected with `PolicyOrTrackViolation`.
-  std::string message_id;                      ///< Retained Track A message ID (`m_<uuidv7>`).
-  std::string operator_id = "u_cli_operator";  ///< Operator ID recorded in `audit_logs`.
+  StoreConnectionConfig conn;                               ///< Resolved Track A storage connection config.
+  std::filesystem::path db_path;                            ///< Legacy/direct SQLite DB path override.
+  std::filesystem::path offline_tak_priv_path;              ///< Single offline `TAK_priv` path (legacy callers).
+  std::vector<std::filesystem::path> offline_tak_priv_paths;///< One or more offline `TAK_priv` hex files (for `Single`, `AnyOfN`, or `AllOfN`).
+  std::string chat_id;                                      ///< Track A chat ID (`c_<uuidv7>`); `s_*` rejected with `PolicyOrTrackViolation`.
+  std::string message_id;                                   ///< Retained Track A message ID (`m_<uuidv7>`).
+  std::string operator_id = "u_cli_operator";               ///< Operator ID recorded in `audit_logs`.
 };
 
 /**

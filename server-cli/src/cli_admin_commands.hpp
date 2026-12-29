@@ -13,6 +13,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <vector>
 
 #include "cli_context.hpp"
 
@@ -200,6 +201,20 @@ struct AuditVerifyChainOptions {
   uint32_t limit = 1000;       ///< Maximum audit log entries to hash-verify.
 };
 
+/** @brief Options for `audit keygen` (independent offline X25519 auditor keypair, zero master key). */
+struct AuditKeygenOptions {
+  std::filesystem::path priv_out_path;  ///< Target `0600` output path for 32-byte hex `TAK_priv`.
+};
+
+/** @brief Options for `audit policy set` (configure single / any_of_n / all_of_n multi-auditor policy). */
+struct AuditPolicySetOptions {
+  StoreConnectionConfig conn;                 ///< Track A store connection configuration.
+  std::string mode;                           ///< `"single"`, `"any_of_n"`, or `"all_of_n"`.
+  std::vector<std::string> auditor_specs;     ///< Entries formatted as `"<auditor_id>:<64-hex-x25519-pub>"`.
+  std::optional<uint32_t> key_version;        ///< Optional explicit `audit_key_version` (defaults to current + 1).
+  std::string operator_id = "cli_operator";   ///< Operator ID recorded in `audit_logs`.
+};
+
 /** @brief Options for `audit derive-subkey` (hardened HKDF-SHA256 TAK subkey derivation). */
 struct AuditDeriveSubkeyOptions {
   StoreConnectionConfig conn;              ///< Optional Track A store connection (used when `apply_to_policy` is true).
@@ -284,6 +299,10 @@ CliExitCode run_cmd_policy_set(const PolicySetOptions& opts, const OutputStyle& 
 CliExitCode run_cmd_audit_list(const AuditListOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Recomputes and verifies SHA-256 `entry_hash` integrity across `audit_logs`. */
 CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Generates an independent offline X25519 auditor keypair (no master key) and writes `0600` private key. */
+CliExitCode run_cmd_audit_keygen(const AuditKeygenOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Updates the active multi-auditor sealing policy (`single | any_of_n | all_of_n`) in `server_policies`. */
+CliExitCode run_cmd_audit_policy_set(const AuditPolicySetOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Derives a hardened HKDF-SHA256 X25519 TAK subkey from an offline master seed and optionally rotates policy. */
 CliExitCode run_cmd_audit_derive_subkey(const AuditDeriveSubkeyOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 

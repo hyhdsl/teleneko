@@ -14,7 +14,9 @@ CREATE TABLE IF NOT EXISTS server_policies (
   active_tak_pub BLOB NOT NULL,
   updated_at_ms INTEGER NOT NULL,
   mention_all_daily_limit INTEGER NOT NULL DEFAULT 3 CHECK (mention_all_daily_limit >= 0),
-  self_recall_window_sec INTEGER NOT NULL DEFAULT 120 CHECK (self_recall_window_sec >= 0)
+  self_recall_window_sec INTEGER NOT NULL DEFAULT 120 CHECK (self_recall_window_sec >= 0),
+  audit_policy_mode TEXT NOT NULL DEFAULT 'single' CHECK (audit_policy_mode IN ('single', 'any_of_n', 'all_of_n')),
+  audit_auditors_json TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS users (

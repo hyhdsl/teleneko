@@ -147,6 +147,169 @@ TEST(DualKeyEnvelopeTest, MemberAndOfflineAuditorBothDecryptAndTamperingFails) {
   bad_ctx.epoch = 8;
   EXPECT_FALSE(open_dual_key_envelope_as_member(bad_ctx, *env, group_wrap_key.span()).has_value());
   EXPECT_FALSE(open_dual_key_envelope_for_audit(bad_ctx, *env, tak_kp.secret_key).has_value());
+  EXPECT_EQ(inspect_envelope_audit_mode(*env), AuditPolicyMode::Single);
+  EXPECT_EQ(env->wrapped_dek_audit.size(), 92U);
+}
+
+TEST(DualKeyEnvelopeTest, MultiAuditorAnyOfNIndependentFairAudit) {
+  const auto group_wrap_key = SecureByteBuffer::random(32);
+  const auto party_a = X25519KeyPair::generate();
+  const auto party_b = X25519KeyPair::generate();
+  const auto outsider = X25519KeyPair::generate();
+
+  AuditPolicyConfig policy;
+  policy.mode = AuditPolicyMode::AnyOfN;
+  policy.auditors = {
+      AuditorPublicKey{"party-a", party_a.public_key},
+      AuditorPublicKey{"party-b", party_b.public_key},
+  };
+  ASSERT_TRUE(validate_audit_policy_config(policy));
+
+  DualKeyEnvelopeContext ctx{
+      PrefixedUuidV7::generate(EntityPrefix::ChatA).str(),
+      PrefixedUuidV7::generate(EntityPrefix::Message).str(),
+      3,
+      5,
+  };
+  const std::string secret_msg = "Fair 1-of-2 independent audit payload";
+  const std::span<const uint8_t> pt(reinterpret_cast<const uint8_t*>(secret_msg.data()),
+                                    secret_msg.size());
+
+  auto env = seal_dual_key_envelope(ctx, pt, group_wrap_key.span(), policy);
+  ASSERT_TRUE(env.has_value());
+  EXPECT_EQ(inspect_envelope_audit_mode(*env), AuditPolicyMode::AnyOfN);
+  EXPECT_EQ(env->wrapped_dek_audit.size(), 7U + 2U * 100U);
+
+  // Member decryption is unaffected by multi-auditor policy.
+  auto member_pt = open_dual_key_envelope_as_member(ctx, *env, group_wrap_key.span());
+  ASSERT_TRUE(member_pt.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(member_pt->data()), member_pt->size()),
+            secret_msg);
+
+  // Both Party A and Party B can independently decrypt offline; outsider fails.
+  auto audit_a = open_dual_key_envelope_for_audit(ctx, *env, party_a.secret_key);
+  auto audit_b = open_dual_key_envelope_for_audit(ctx, *env, party_b.secret_key);
+  ASSERT_TRUE(audit_a.has_value());
+  ASSERT_TRUE(audit_b.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(audit_a->data()), audit_a->size()),
+            secret_msg);
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(audit_b->data()), audit_b->size()),
+            secret_msg);
+  EXPECT_FALSE(open_dual_key_envelope_for_audit(ctx, *env, outsider.secret_key).has_value());
+}
+
+TEST(DualKeyEnvelopeTest, MultiAuditorAllOfNJointControlXorSplitAndTamperRejection) {
+  const auto group_wrap_key = SecureByteBuffer::random(32);
+  const auto party_a = X25519KeyPair::generate();
+  const auto party_b = X25519KeyPair::generate();
+  const auto party_c = X25519KeyPair::generate();
+  const auto outsider = X25519KeyPair::generate();
+
+  AuditPolicyConfig policy;
+  policy.mode = AuditPolicyMode::AllOfN;
+  policy.auditors = {
+      AuditorPublicKey{"party-a", party_a.public_key},
+      AuditorPublicKey{"party-b", party_b.public_key},
+      AuditorPublicKey{"party-c", party_c.public_key},
+  };
+  ASSERT_TRUE(validate_audit_policy_config(policy));
+
+  DualKeyEnvelopeContext ctx{
+      PrefixedUuidV7::generate(EntityPrefix::ChatA).str(),
+      PrefixedUuidV7::generate(EntityPrefix::Message).str(),
+      9,
+      6,
+  };
+  const std::string secret_msg = "Joint 3-of-3 zero-master-key fair audit payload";
+  const std::span<const uint8_t> pt(reinterpret_cast<const uint8_t*>(secret_msg.data()),
+                                    secret_msg.size());
+
+  auto env = seal_dual_key_envelope(ctx, pt, group_wrap_key.span(), policy);
+  ASSERT_TRUE(env.has_value());
+  EXPECT_EQ(inspect_envelope_audit_mode(*env), AuditPolicyMode::AllOfN);
+  EXPECT_EQ(env->wrapped_dek_audit.size(), 7U + 3U * 100U);
+
+  // Member still decrypts normally.
+  auto member_pt = open_dual_key_envelope_as_member(ctx, *env, group_wrap_key.span());
+  ASSERT_TRUE(member_pt.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(member_pt->data()), member_pt->size()),
+            secret_msg);
+
+  // Single-auditor decryption MUST fail for AllOfN.
+  EXPECT_FALSE(open_dual_key_envelope_for_audit(ctx, *env, party_a.secret_key).has_value());
+  EXPECT_FALSE(open_dual_key_envelope_for_audit(ctx, *env, party_b.secret_key).has_value());
+
+  // Each party independently decrypts its own XOR share offline.
+  auto share_a = decrypt_audit_dek_share_offline(ctx, *env, party_a.secret_key);
+  auto share_b = decrypt_audit_dek_share_offline(ctx, *env, party_b.secret_key);
+  auto share_c = decrypt_audit_dek_share_offline(ctx, *env, party_c.secret_key);
+  ASSERT_TRUE(share_a.has_value());
+  ASSERT_TRUE(share_b.has_value());
+  ASSERT_TRUE(share_c.has_value());
+  EXPECT_FALSE(decrypt_audit_dek_share_offline(ctx, *env, outsider.secret_key).has_value());
+
+  // Partial shares (2 of 3) MUST fail.
+  std::vector<AuditDecryptedShare> partial;
+  partial.push_back(AuditDecryptedShare{
+      share_a->slot_index, share_a->total_slots, share_a->mode,
+      SecureByteBuffer(share_a->share_bytes.span())});
+  partial.push_back(AuditDecryptedShare{
+      share_b->slot_index, share_b->total_slots, share_b->mode,
+      SecureByteBuffer(share_b->share_bytes.span())});
+  EXPECT_FALSE(open_dual_key_envelope_from_audit_shares(ctx, *env, partial).has_value());
+
+  // Duplicate slot shares (A, A, B) MUST fail.
+  std::vector<AuditDecryptedShare> dup_shares;
+  dup_shares.push_back(AuditDecryptedShare{
+      share_a->slot_index, share_a->total_slots, share_a->mode,
+      SecureByteBuffer(share_a->share_bytes.span())});
+  dup_shares.push_back(AuditDecryptedShare{
+      share_a->slot_index, share_a->total_slots, share_a->mode,
+      SecureByteBuffer(share_a->share_bytes.span())});
+  dup_shares.push_back(AuditDecryptedShare{
+      share_b->slot_index, share_b->total_slots, share_b->mode,
+      SecureByteBuffer(share_b->share_bytes.span())});
+  EXPECT_FALSE(open_dual_key_envelope_from_audit_shares(ctx, *env, dup_shares).has_value());
+
+  // Out-of-order full share set (C, A, B) MUST succeed (order-independent XOR reconstruction).
+  std::vector<AuditDecryptedShare> full_shares;
+  full_shares.push_back(std::move(*share_c));
+  full_shares.push_back(std::move(*share_a));
+  full_shares.push_back(std::move(*share_b));
+  auto joint_pt = open_dual_key_envelope_from_audit_shares(ctx, *env, full_shares);
+  ASSERT_TRUE(joint_pt.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(joint_pt->data()), joint_pt->size()),
+            secret_msg);
+
+  // Convenience multi-audit helper succeeds with all 3 keys (even with outsider mixed in).
+  std::vector<SecureByteBuffer> keys;
+  keys.emplace_back(outsider.secret_key.span());
+  keys.emplace_back(party_b.secret_key.span());
+  keys.emplace_back(party_c.secret_key.span());
+  keys.emplace_back(party_a.secret_key.span());
+  auto multi_pt = open_dual_key_envelope_for_multi_audit(ctx, *env, keys);
+  ASSERT_TRUE(multi_pt.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(multi_pt->data()), multi_pt->size()),
+            secret_msg);
+
+  // Downgrade attack: flipping mode header byte from AllOfN(2) to AnyOfN(1) MUST fail AEAD.
+  DualKeyEnvelope tampered = *env;
+  tampered.wrapped_dek_audit[5] = static_cast<uint8_t>(AuditPolicyMode::AnyOfN);
+  EXPECT_FALSE(open_dual_key_envelope_for_audit(ctx, tampered, party_a.secret_key).has_value());
+
+  // Validation rejects duplicate keys and <2 auditors for AllOfN.
+  AuditPolicyConfig bad_dup;
+  bad_dup.mode = AuditPolicyMode::AllOfN;
+  bad_dup.auditors = {
+      AuditorPublicKey{"a", party_a.public_key},
+      AuditorPublicKey{"b", party_a.public_key},
+  };
+  EXPECT_FALSE(validate_audit_policy_config(bad_dup));
+
+  AuditPolicyConfig bad_one;
+  bad_one.mode = AuditPolicyMode::AllOfN;
+  bad_one.auditors = {AuditorPublicKey{"only-one", party_a.public_key}};
+  EXPECT_FALSE(validate_audit_policy_config(bad_one));
 }
 
 TEST(Ed25519AndMerkleTest, SignVerifyAndInclusionProof) {

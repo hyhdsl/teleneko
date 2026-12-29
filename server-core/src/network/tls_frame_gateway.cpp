@@ -451,6 +451,14 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         resp.set_active_audit_key_version(pol.value->active_audit_key_version);
         resp.set_active_tak_x25519_pub(pol.value->active_tak_pub.data(),
                                        pol.value->active_tak_pub.size());
+        const auto eff = pol.value->effective_audit_policy();
+        resp.set_audit_policy_mode(
+            std::string(shared::crypto::audit_policy_mode_to_string(eff.mode)));
+        for (const auto& auditor : eff.auditors) {
+          auto* info = resp.add_active_audit_auditors();
+          info->set_auditor_id(auditor.auditor_id);
+          info->set_tak_x25519_pub(auditor.public_key.data(), auditor.public_key.size());
+        }
       }
       const auto& ckpt_pub = track_a_.checkpoint_public_key();
       resp.set_server_checkpoint_ed25519_pub(ckpt_pub.data(), ckpt_pub.size());
@@ -507,6 +515,14 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         resp.set_active_audit_key_version(pol.value->active_audit_key_version);
         resp.set_active_tak_x25519_pub(pol.value->active_tak_pub.data(),
                                        pol.value->active_tak_pub.size());
+        const auto eff = pol.value->effective_audit_policy();
+        resp.set_audit_policy_mode(
+            std::string(shared::crypto::audit_policy_mode_to_string(eff.mode)));
+        for (const auto& auditor : eff.auditors) {
+          auto* info = resp.add_active_audit_auditors();
+          info->set_auditor_id(auditor.auditor_id);
+          info->set_tak_x25519_pub(auditor.public_key.data(), auditor.public_key.size());
+        }
       }
       std::string wire;
       resp.SerializeToString(&wire);
@@ -587,6 +603,14 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         resp.set_active_audit_key_version(pol.value->active_audit_key_version);
         resp.set_active_tak_x25519_pub(pol.value->active_tak_pub.data(),
                                        pol.value->active_tak_pub.size());
+        const auto eff = pol.value->effective_audit_policy();
+        resp.set_audit_policy_mode(
+            std::string(shared::crypto::audit_policy_mode_to_string(eff.mode)));
+        for (const auto& auditor : eff.auditors) {
+          auto* info = resp.add_active_audit_auditors();
+          info->set_auditor_id(auditor.auditor_id);
+          info->set_tak_x25519_pub(auditor.public_key.data(), auditor.public_key.size());
+        }
       }
       const auto& ckpt_pub = track_a_.checkpoint_public_key();
       resp.set_server_checkpoint_ed25519_pub(ckpt_pub.data(), ckpt_pub.size());

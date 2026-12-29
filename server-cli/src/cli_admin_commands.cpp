@@ -1049,7 +1049,14 @@ CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts,
   }
 
   const auto& p = *pol.value;
+  const auto eff = p.effective_audit_policy();
+  const std::string audit_mode_str(shared::crypto::audit_policy_mode_to_string(eff.mode));
   if (style.json_output) {
+    nlohmann::json auditors_json = nlohmann::json::array();
+    for (const auto& a : eff.auditors) {
+      auditors_json.push_back({{"auditor_id", a.auditor_id},
+                               {"tak_pub_hex", bytes_to_hex(a.public_key)}});
+    }
     out << nlohmann::json{
                {"guest_enabled", p.guest_enabled},
                {"guest_ttl_sec", p.guest_ttl_sec},
@@ -1057,6 +1064,8 @@ CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts,
                {"max_retention_days", p.max_retention_days},
                {"active_audit_key_version", p.active_audit_key_version},
                {"active_tak_pub", bytes_to_hex(p.active_tak_pub)},
+               {"audit_policy_mode", audit_mode_str},
+               {"active_audit_auditors", std::move(auditors_json)},
                {"mention_all_daily_limit", p.mention_all_daily_limit},
                {"self_recall_window_sec", p.self_recall_window_sec},
                {"updated_at_ms", p.updated_at_ms},
@@ -1071,7 +1080,11 @@ CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts,
         << "mention_all_daily_limit: " << p.mention_all_daily_limit << "\n"
         << "self_recall_window_sec: " << p.self_recall_window_sec << "\n"
         << "active_audit_key_version: " << p.active_audit_key_version << "\n"
+        << "audit_policy_mode: " << audit_mode_str << "\n"
         << "active_tak_pub: " << bytes_to_hex(p.active_tak_pub) << "\n";
+    for (const auto& a : eff.auditors) {
+      out << "auditor[" << a.auditor_id << "]: " << bytes_to_hex(a.public_key) << "\n";
+    }
   }
   return CliExitCode::Ok;
 }
@@ -1247,6 +1260,142 @@ bool write_secret_hex_0600(const std::filesystem::path& path, std::span<const ui
 }
 
 }  // namespace
+
+CliExitCode run_cmd_audit_keygen(const AuditKeygenOptions& opts,
+                                 const OutputStyle& style,
+                                 std::ostream& out,
+                                 std::ostream& err) {
+  if (opts.priv_out_path.empty()) {
+    err << style.err_tag() << "--priv-out is required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  if (std::filesystem::exists(opts.priv_out_path)) {
+    err << style.err_tag() << "output key file already exists (refusing to overwrite): "
+        << opts.priv_out_path.string() << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  auto kp = shared::crypto::X25519KeyPair::generate();
+  const bool wrote = write_secret_hex_0600(opts.priv_out_path, kp.secret_key.span());
+  kp.secret_key.wipe();
+  if (!wrote) {
+    err << style.err_tag() << "failed to write 0600 auditor private key file\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const std::string pub_hex = bytes_to_hex(kp.public_key);
+  if (style.json_output) {
+    out << nlohmann::json{{"tak_pub_hex", pub_hex},
+                          {"priv_out", opts.priv_out_path.string()}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Generated independent offline X25519 auditor keypair\n"
+        << "  tak_pub_hex: " << pub_hex << "\n"
+        << "  priv_out:    " << opts.priv_out_path.string() << " (0600)\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_audit_policy_set(const AuditPolicySetOptions& opts,
+                                     const OutputStyle& style,
+                                     std::ostream& out,
+                                     std::ostream& err) {
+  const auto parsed_mode = shared::crypto::parse_audit_policy_mode(opts.mode);
+  if (!parsed_mode.has_value()) {
+    err << style.err_tag() << "invalid --mode (expected: single | any_of_n | all_of_n)\n";
+    return CliExitCode::InvalidArguments;
+  }
+  if (opts.auditor_specs.empty()) {
+    err << style.err_tag() << "at least one --auditor <id>:<64-hex-pub> is required\n";
+    return CliExitCode::InvalidArguments;
+  }
+
+  shared::crypto::AuditPolicyConfig cfg;
+  cfg.mode = *parsed_mode;
+  for (const auto& spec : opts.auditor_specs) {
+    const auto sep = spec.find(':');
+    if (sep == std::string::npos || sep == 0 || sep + 1 >= spec.size()) {
+      err << style.err_tag() << "invalid --auditor spec '" << spec
+          << "' (expected '<auditor_id>:<64-hex-x25519-pub>')\n";
+      return CliExitCode::InvalidArguments;
+    }
+    const std::string auditor_id = spec.substr(0, sep);
+    const std::string pub_hex = spec.substr(sep + 1);
+    auto pub_bytes = hex_to_secure_bytes(pub_hex);
+    if (!pub_bytes.has_value() || pub_bytes->size() != 32) {
+      err << style.err_tag() << "invalid 32-byte hex public key for auditor '" << auditor_id << "'\n";
+      return CliExitCode::InvalidArguments;
+    }
+    shared::crypto::AuditorPublicKey entry;
+    entry.auditor_id = auditor_id;
+    std::copy_n(pub_bytes->data(), 32, entry.public_key.begin());
+    cfg.auditors.push_back(std::move(entry));
+  }
+
+  std::string val_err;
+  if (!shared::crypto::validate_audit_policy_config(cfg, &val_err)) {
+    err << style.err_tag() << "invalid audit policy: " << val_err << "\n";
+    return CliExitCode::InvalidArguments;
+  }
+
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  auto pol_res = store->get_policy();
+  if (!pol_res.ok()) {
+    err << style.err_tag() << "failed to load server policy: " << pol_res.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  auto pol = *pol_res.value;
+  const uint32_t next_ver =
+      opts.key_version.value_or(pol.active_audit_key_version + 1U);
+  if (next_ver == 0) {
+    err << style.err_tag() << "--version must be >= 1\n";
+    return CliExitCode::InvalidArguments;
+  }
+  pol.active_audit_key_version = next_ver;
+  pol.audit_policy_mode = cfg.mode;
+  pol.active_audit_auditors = cfg.auditors;
+  pol.active_tak_pub = cfg.auditors[0].public_key;
+  pol.updated_at_ms = current_utc_ms();
+
+  if (auto st = store->upsert_policy(pol); !st.ok()) {
+    err << style.err_tag() << "failed to update server policy: " << st.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  nlohmann::json auditors_json = nlohmann::json::array();
+  for (const auto& a : cfg.auditors) {
+    auditors_json.push_back({{"auditor_id", a.auditor_id},
+                             {"tak_pub_hex", bytes_to_hex(a.public_key)}});
+  }
+  const std::string mode_str(shared::crypto::audit_policy_mode_to_string(cfg.mode));
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_AUDIT_POLICY_UPDATED", std::nullopt, std::nullopt,
+      nlohmann::json{{"audit_key_version", next_ver},
+                     {"audit_policy_mode", mode_str},
+                     {"auditors", auditors_json}}
+          .dump(),
+      pol.updated_at_ms);
+
+  if (style.json_output) {
+    out << nlohmann::json{{"active_audit_key_version", next_ver},
+                          {"audit_policy_mode", mode_str},
+                          {"active_audit_auditors", auditors_json},
+                          {"updated_at_ms", pol.updated_at_ms}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Updated audit policy to mode=" << mode_str
+        << " (v" << next_ver << ", auditors=" << cfg.auditors.size() << ")\n";
+  }
+  return CliExitCode::Ok;
+}
 
 CliExitCode run_cmd_audit_derive_subkey(const AuditDeriveSubkeyOptions& opts,
                                         const OutputStyle& style,
