@@ -539,6 +539,25 @@ int run_cli_argv(int argc,
   cmd_audit_decrypt_sub->add_option("--message-id", audit_decrypt_opts.message_id, "Retained message ID (m_<uuidv7>)")->required();
   cmd_audit_decrypt_sub->add_option("--operator-id", audit_decrypt_opts.operator_id, "Operator ID recorded in audit_logs");
 
+  AuditDeriveSubkeyOptions audit_derive_opts;
+  auto* cmd_audit_derive = grp_audit->add_subcommand(
+      "derive-subkey", "Derive a hardened HKDF-SHA256 X25519 TAK subkey from an offline master seed");
+  cmd_audit_derive->fallthrough(true);
+  cmd_audit_derive->add_option("--master-seed", audit_derive_opts.master_seed_path,
+                               "Path to offline 32-byte hex TAK_master_seed file")->required();
+  cmd_audit_derive->add_flag("--generate-master-seed", audit_derive_opts.generate_master_seed,
+                             "Generate a fresh 0600 TAK_master_seed file at --master-seed");
+  cmd_audit_derive->add_option("--version", audit_derive_opts.key_version,
+                               "Target audit_key_version (>= 1)")->required();
+  cmd_audit_derive->add_option("--scope", audit_derive_opts.scope_label,
+                               "Scope label (e.g. 2026-Q2 or c_<uuidv7>; default: default)");
+  cmd_audit_derive->add_option("--subkey-priv-out", audit_derive_opts.subkey_priv_out,
+                               "Optional 0600 output path for derived sub_tak_priv hex");
+  cmd_audit_derive->add_flag("--apply-to-policy", audit_derive_opts.apply_to_policy,
+                             "Rotate server_policies active_audit_key_version & active_tak_pub");
+  cmd_audit_derive->add_option("--operator-id", audit_derive_opts.operator_id,
+                               "Operator ID recorded in audit_logs when rotating policy");
+
   // Backward-compatible top-level alias `audit-decrypt`
   AuditDecryptOptions legacy_audit_opts;
   auto* cmd_audit_legacy = app.add_subcommand("audit-decrypt", "Alias for `audit decrypt` (offline decryption)");
@@ -661,6 +680,10 @@ int run_cli_argv(int argc,
   if (cmd_audit_decrypt_sub->parsed()) {
     audit_decrypt_opts.conn = global_conn;
     return static_cast<int>(run_cmd_audit_decrypt(audit_decrypt_opts, style, out, err));
+  }
+  if (cmd_audit_derive->parsed()) {
+    audit_derive_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_audit_derive_subkey(audit_derive_opts, style, out, err));
   }
   return static_cast<int>(CliExitCode::InvalidArguments);
 }

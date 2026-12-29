@@ -6,11 +6,16 @@
 
 #include "cli_admin_commands.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <nlohmann/json.hpp>
 
 #include "teleneko/server/auth/authentication_service.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
+#include "teleneko/shared/crypto/audit_subkey_deriver.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
 #include "teleneko/shared/crypto/totp_authenticator.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
@@ -893,6 +898,126 @@ CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts,
     out << nlohmann::json{{"valid", true}, {"verified_entries", verified}}.dump(2) << "\n";
   } else {
     out << style.ok_tag() << "Verified " << verified << " audit log entries (intact)\n";
+  }
+  return CliExitCode::Ok;
+}
+
+namespace {
+
+bool write_secret_hex_0600(const std::filesystem::path& path, std::span<const uint8_t> secret) {
+  std::error_code ec;
+  if (path.has_parent_path()) {
+    std::filesystem::create_directories(path.parent_path(), ec);
+  }
+  const std::string hex = bytes_to_hex(secret) + "\n";
+  const int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+  if (fd < 0) return false;
+  (void)::fchmod(fd, 0600);
+  const ssize_t n = ::write(fd, hex.data(), hex.size());
+  const bool ok = (n == static_cast<ssize_t>(hex.size())) && (::fsync(fd) == 0);
+  ::close(fd);
+  return ok;
+}
+
+}  // namespace
+
+CliExitCode run_cmd_audit_derive_subkey(const AuditDeriveSubkeyOptions& opts,
+                                        const OutputStyle& style,
+                                        std::ostream& out,
+                                        std::ostream& err) {
+  if (opts.master_seed_path.empty() || opts.key_version == 0 || opts.scope_label.empty()) {
+    err << style.err_tag() << "--master-seed, --version (>=1), and non-empty --scope are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+
+  std::optional<shared::crypto::SecureByteBuffer> master_seed;
+  if (opts.generate_master_seed) {
+    if (std::filesystem::exists(opts.master_seed_path)) {
+      err << style.err_tag() << "master seed file already exists (refusing to overwrite): "
+          << opts.master_seed_path.string() << "\n";
+      return CliExitCode::RuntimeError;
+    }
+    master_seed = shared::crypto::AuditSubkeyDeriver::generate_master_seed();
+    if (!write_secret_hex_0600(opts.master_seed_path, master_seed->span())) {
+      err << style.err_tag() << "failed to write master seed with 0600 permissions\n";
+      return CliExitCode::RuntimeError;
+    }
+  } else {
+    master_seed = hex_to_secure_bytes(load_text_file(opts.master_seed_path));
+    if (!master_seed.has_value() ||
+        master_seed->size() != shared::crypto::AuditSubkeyDeriver::kMasterSeedBytes) {
+      err << style.err_tag() << "invalid or missing 32-byte hex TAK_master_seed file: "
+          << opts.master_seed_path.string() << "\n";
+      return CliExitCode::RuntimeError;
+    }
+  }
+
+  auto derived = shared::crypto::AuditSubkeyDeriver::derive_subkey(
+      master_seed->span(), opts.key_version, opts.scope_label);
+  master_seed->wipe();
+  if (!derived.has_value()) {
+    err << style.err_tag() << "failed to derive HKDF-SHA256 audit subkey\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  bool priv_written = false;
+  if (!opts.subkey_priv_out.empty()) {
+    if (!write_secret_hex_0600(opts.subkey_priv_out, derived->keypair.secret_key.span())) {
+      err << style.err_tag() << "failed to write derived subkey private file: "
+          << opts.subkey_priv_out.string() << "\n";
+      return CliExitCode::RuntimeError;
+    }
+    priv_written = true;
+  }
+  derived->keypair.secret_key.wipe();
+
+  bool policy_updated = false;
+  if (opts.apply_to_policy) {
+    std::string open_err;
+    auto store = open_track_a_store(opts.conn, &open_err);
+    if (!store) {
+      err << style.err_tag() << open_err << "\n";
+      return CliExitCode::RuntimeError;
+    }
+    auto pol_res = store->get_policy();
+    if (!pol_res.ok()) {
+      err << style.err_tag() << "failed to load server policy: " << pol_res.status.message << "\n";
+      return CliExitCode::RuntimeError;
+    }
+    auto pol = *pol_res.value;
+    pol.active_audit_key_version = derived->key_version;
+    pol.active_tak_pub = derived->keypair.public_key;
+    pol.updated_at_ms = current_utc_ms();
+    if (auto st = store->upsert_policy(pol); !st.ok()) {
+      err << style.err_tag() << "failed to update server policy: " << st.message << "\n";
+      return CliExitCode::RuntimeError;
+    }
+    server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+    (void)audit_recorder.record_audit_event(
+        opts.operator_id, "cli", "CLI_TAK_SUBKEY_ROTATED", std::nullopt, std::nullopt,
+        nlohmann::json{{"key_version", derived->key_version},
+                       {"scope", derived->scope_label},
+                       {"tak_pub_hex", bytes_to_hex(derived->keypair.public_key)}}
+            .dump(),
+        pol.updated_at_ms);
+    policy_updated = true;
+  }
+
+  const std::string pub_hex = bytes_to_hex(derived->keypair.public_key);
+  if (style.json_output) {
+    out << nlohmann::json{{"key_version", derived->key_version},
+                          {"scope", derived->scope_label},
+                          {"subkey_public_hex", pub_hex},
+                          {"subkey_priv_written", priv_written},
+                          {"policy_updated", policy_updated}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Derived TAK subkey v" << derived->key_version << " (scope: "
+        << derived->scope_label << ")\n"
+        << "  public_hex:      " << pub_hex << "\n"
+        << "  priv_written:    " << (priv_written ? opts.subkey_priv_out.string() : "(not written)") << "\n"
+        << "  policy_updated:  " << (policy_updated ? "true" : "false") << "\n";
   }
   return CliExitCode::Ok;
 }

@@ -6,6 +6,7 @@
 
 #include "teleneko/shared/config/toml_config_parser.hpp"
 #include "teleneko/shared/crypto/aead_cipher.hpp"
+#include "teleneko/shared/crypto/audit_subkey_deriver.hpp"
 #include "teleneko/shared/crypto/dual_key_envelope.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
 #include "teleneko/shared/crypto/merkle_hash_tree.hpp"
@@ -249,6 +250,49 @@ allow_unhardened_dev = false
   const auto bad = TomlConfigParser::parse_string("[broken\nkey = 1\n");
   EXPECT_FALSE(bad.ok);
   EXPECT_NE(bad.error.find("line 1"), std::string::npos);
+}
+
+TEST(AuditSubkeyDeriverTest, DerivesDeterministicIsolatedSubkeysCompatibleWithDualKeyEnvelope) {
+  const auto master_seed = AuditSubkeyDeriver::generate_master_seed();
+  const auto sub_q1_a = AuditSubkeyDeriver::derive_subkey(master_seed.span(), 1, "2026-Q1");
+  const auto sub_q1_b = AuditSubkeyDeriver::derive_subkey(master_seed.span(), 1, "2026-Q1");
+  const auto sub_q2 = AuditSubkeyDeriver::derive_subkey(master_seed.span(), 2, "2026-Q2");
+  ASSERT_TRUE(sub_q1_a.has_value());
+  ASSERT_TRUE(sub_q1_b.has_value());
+  ASSERT_TRUE(sub_q2.has_value());
+
+  // Deterministic for identical (master_seed, version, scope).
+  EXPECT_EQ(sub_q1_a->keypair.public_key, sub_q1_b->keypair.public_key);
+  // Cryptographically isolated across versions/scopes.
+  EXPECT_NE(sub_q1_a->keypair.public_key, sub_q2->keypair.public_key);
+
+  // Full DualKeyEnvelope seal/unseal with derived sub_q2; sub_q1 MUST fail to decrypt.
+  const auto group_key = SecureByteBuffer::random(32);
+  const DualKeyEnvelopeContext ctx{
+      PrefixedUuidV7::generate(EntityPrefix::ChatA).str(),
+      PrefixedUuidV7::generate(EntityPrefix::Message).str(),
+      1,
+      2,
+  };
+  const std::string msg = "Scoped Q2 audit envelope payload";
+  const auto env = seal_dual_key_envelope(
+      ctx,
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(msg.data()), msg.size()),
+      group_key.span(),
+      sub_q2->keypair.public_key);
+  ASSERT_TRUE(env.has_value());
+
+  // Wrong-scope subkey (Q1) cannot decrypt Q2 envelope.
+  EXPECT_FALSE(open_dual_key_envelope_for_audit(ctx, *env, sub_q1_a->keypair.secret_key).has_value());
+
+  // Matching derived subkey (Q2) decrypts cleanly.
+  const auto pt = open_dual_key_envelope_for_audit(ctx, *env, sub_q2->keypair.secret_key);
+  ASSERT_TRUE(pt.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(pt->data()), pt->size()), msg);
+
+  // Invalid inputs rejected.
+  EXPECT_FALSE(AuditSubkeyDeriver::derive_subkey(master_seed.span(), 0, "2026-Q1").has_value());
+  EXPECT_FALSE(AuditSubkeyDeriver::derive_subkey(master_seed.span(), 1, "").has_value());
 }
 
 }  // namespace

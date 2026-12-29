@@ -37,6 +37,16 @@ struct X25519KeyPair {
    * @throws std::runtime_error If libsodium fails to initialize.
    */
   static X25519KeyPair generate();
+
+  /**
+   * @brief Derives an X25519KeyPair deterministically from a 32-byte secret scalar.
+   *
+   * Computes `public_key = crypto_scalarmult_base(secret_key)` via libsodium.
+   *
+   * @param secret_key 32-byte X25519 private scalar (`kKeyBytes`).
+   * @return Reconstructed X25519KeyPair, or `std::nullopt` if @p secret_key length is invalid.
+   */
+  static std::optional<X25519KeyPair> from_secret_key(std::span<const uint8_t> secret_key);
 };
 
 /**
