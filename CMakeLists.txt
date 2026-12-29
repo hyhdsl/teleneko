@@ -38,6 +38,11 @@ else()
   target_compile_options(teleneko_project_options INTERFACE
     -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion
     -Wno-unused-parameter)
+  # Suppress two known GCC 12 libstdc++ -O3 false positives (PR105793 / PR105651, fixed in GCC 13).
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "13.0")
+    target_compile_options(teleneko_project_options INTERFACE
+      -Wno-stringop-overflow -Wno-restrict)
+  endif()
   if(TELENEKO_WERROR)
     target_compile_options(teleneko_project_options INTERFACE -Werror)
   endif()
