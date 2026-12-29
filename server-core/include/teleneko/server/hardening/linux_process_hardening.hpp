@@ -19,6 +19,7 @@ namespace teleneko::server::hardening {
 struct ProcessHardeningResult {
   bool core_dump_disabled = false;  ///< True if `RLIMIT_CORE` was successfully set to `0`.
   bool dumpable_cleared = false;    ///< True if `prctl(PR_SET_DUMPABLE, 0)` succeeded.
+  bool no_new_privs_enabled = false;///< True if `prctl(PR_SET_NO_NEW_PRIVS, 1)` succeeded.
   bool mlock_attempted = false;     ///< True if `mlockall()` was requested by the caller.
   bool mlock_succeeded = false;     ///< True if `mlockall(MCL_CURRENT | MCL_FUTURE)` succeeded.
   std::string diagnostic;           ///< Human-readable summary of applied protections or errno failures.

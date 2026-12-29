@@ -315,7 +315,8 @@ int main(int argc, char** argv) {
   }
   logger.info("hardening", "linux_hardening_applied",
               {{"core_dump_disabled", harden.core_dump_disabled},
-               {"dumpable_cleared", harden.dumpable_cleared}});
+               {"dumpable_cleared", harden.dumpable_cleared},
+               {"no_new_privs_enabled", harden.no_new_privs_enabled}});
 
   // Initialize Track A persistent backend: MySQL 8.0+ when mysql_host is configured, else SQLite3.
   std::unique_ptr<teleneko::server::storage::ITrackAStore> store;
