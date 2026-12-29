@@ -300,32 +300,52 @@ CliExitCode run_cmd_audit_decrypt(const AuditDecryptOptions& opts,
     return CliExitCode::InvalidArguments;
   }
 
-  const std::string key_hex = load_text_file(opts.offline_tak_priv_path);
-  auto tak_priv = hex_to_secure_bytes(key_hex);
-  if (!tak_priv.has_value() || tak_priv->size() != 32) {
-    err << style.err_tag() << "failed to load 32-byte offline TAK_priv hex key\n";
-    return CliExitCode::RuntimeError;
+  std::vector<std::filesystem::path> key_paths = opts.offline_tak_priv_paths;
+  if (!opts.offline_tak_priv_path.empty()) {
+    key_paths.push_back(opts.offline_tak_priv_path);
+  }
+  if (key_paths.empty()) {
+    err << style.err_tag() << "at least one --tak-priv hex key file is required\n";
+    return CliExitCode::InvalidArguments;
+  }
+
+  std::vector<shared::crypto::SecureByteBuffer> secret_keys;
+  secret_keys.reserve(key_paths.size());
+  for (const auto& kp : key_paths) {
+    const std::string key_hex = load_text_file(kp);
+    auto tak_priv = hex_to_secure_bytes(key_hex);
+    if (!tak_priv.has_value() || tak_priv->size() != 32) {
+      for (auto& sk : secret_keys) sk.wipe();
+      err << style.err_tag() << "failed to load 32-byte offline TAK_priv hex key: "
+          << kp.string() << "\n";
+      return CliExitCode::RuntimeError;
+    }
+    secret_keys.push_back(std::move(*tak_priv));
   }
 
   const auto conn = merge_conn(opts.conn, opts.db_path, {});
   std::string open_err;
   auto store = open_track_a_store(conn, &open_err);
   if (!store) {
+    for (auto& sk : secret_keys) sk.wipe();
     err << style.err_tag() << open_err << "\n";
     return CliExitCode::RuntimeError;
   }
 
   const auto retained = store->fetch_retained_message(opts.chat_id, opts.message_id);
   if (!retained.ok()) {
+    for (auto& sk : secret_keys) sk.wipe();
     err << style.err_tag() << "retained message not found\n";
     return CliExitCode::RuntimeError;
   }
 
-  // Decrypt the retained Track A envelope offline and immediately wipe TAK_priv from RAM.
-  auto plaintext = server::audit::decrypt_retained_message_offline(*retained.value, *tak_priv);
-  tak_priv->wipe();
+  // Decrypt the retained Track A envelope offline (supports Single, AnyOfN, and AllOfN)
+  // and immediately wipe all secret keys from RAM.
+  auto plaintext = server::audit::decrypt_retained_message_multi_offline(*retained.value, secret_keys);
+  for (auto& sk : secret_keys) sk.wipe();
   if (!plaintext.has_value()) {
-    err << style.err_tag() << "offline audit decryption failed (wrong key or tampered envelope)\n";
+    err << style.err_tag()
+        << "offline audit decryption failed (wrong/insufficient keys or tampered envelope)\n";
     return CliExitCode::RuntimeError;
   }
 
@@ -623,12 +643,37 @@ int run_cli_argv(int argc,
   cmd_audit_verify->add_option("--limit", audit_verify_opts.limit, "Maximum entries to verify");
 
   AuditDecryptOptions audit_decrypt_opts;
-  auto* cmd_audit_decrypt_sub = grp_audit->add_subcommand("decrypt", "Offline decryption of retained Track A message");
+  auto* cmd_audit_decrypt_sub = grp_audit->add_subcommand("decrypt", "Offline decryption of retained Track A message (supports repeatable --tak-priv for AllOfN)");
   cmd_audit_decrypt_sub->fallthrough(true);
-  cmd_audit_decrypt_sub->add_option("--tak-priv", audit_decrypt_opts.offline_tak_priv_path, "Offline TAK_priv hex file")->required();
+  cmd_audit_decrypt_sub->add_option("--tak-priv", audit_decrypt_opts.offline_tak_priv_paths, "Offline TAK_priv hex file (repeatable for multi-auditor AllOfN)")->required();
   cmd_audit_decrypt_sub->add_option("--chat-id", audit_decrypt_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
   cmd_audit_decrypt_sub->add_option("--message-id", audit_decrypt_opts.message_id, "Retained message ID (m_<uuidv7>)")->required();
   cmd_audit_decrypt_sub->add_option("--operator-id", audit_decrypt_opts.operator_id, "Operator ID recorded in audit_logs");
+
+  AuditKeygenOptions audit_keygen_opts;
+  auto* cmd_audit_keygen = grp_audit->add_subcommand(
+      "keygen", "Generate an independent offline X25519 auditor keypair (zero master key)");
+  cmd_audit_keygen->fallthrough(true);
+  cmd_audit_keygen->add_option("--priv-out", audit_keygen_opts.priv_out_path,
+                               "Output path for 0600 32-byte hex TAK_priv")->required();
+
+  auto* grp_audit_policy = grp_audit->add_subcommand(
+      "policy", "Manage multi-auditor fair audit policy (single | any_of_n | all_of_n)");
+  grp_audit_policy->require_subcommand(1);
+  grp_audit_policy->fallthrough(true);
+
+  AuditPolicySetOptions audit_policy_set_opts;
+  auto* cmd_audit_policy_set = grp_audit_policy->add_subcommand(
+      "set", "Configure active multi-auditor sealing policy in server_policies");
+  cmd_audit_policy_set->fallthrough(true);
+  cmd_audit_policy_set->add_option("--mode", audit_policy_set_opts.mode,
+                                   "Audit policy mode: single | any_of_n | all_of_n")->required();
+  cmd_audit_policy_set->add_option("--auditor", audit_policy_set_opts.auditor_specs,
+                                   "Auditor spec '<auditor_id>:<64-hex-x25519-pub>' (repeatable)")->required();
+  cmd_audit_policy_set->add_option("--version", audit_policy_set_opts.key_version,
+                                   "Optional explicit audit_key_version (default: current + 1)");
+  cmd_audit_policy_set->add_option("--operator-id", audit_policy_set_opts.operator_id,
+                                   "Operator ID recorded in audit_logs");
 
   AuditDeriveSubkeyOptions audit_derive_opts;
   auto* cmd_audit_derive = grp_audit->add_subcommand(
@@ -840,6 +885,13 @@ int run_cli_argv(int argc,
   if (cmd_audit_decrypt_sub->parsed()) {
     audit_decrypt_opts.conn = global_conn;
     return static_cast<int>(run_cmd_audit_decrypt(audit_decrypt_opts, style, out, err));
+  }
+  if (cmd_audit_keygen->parsed()) {
+    return static_cast<int>(run_cmd_audit_keygen(audit_keygen_opts, style, out, err));
+  }
+  if (cmd_audit_policy_set->parsed()) {
+    audit_policy_set_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_audit_policy_set(audit_policy_set_opts, style, out, err));
   }
   if (cmd_audit_derive->parsed()) {
     audit_derive_opts.conn = global_conn;

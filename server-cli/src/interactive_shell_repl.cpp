@@ -61,8 +61,8 @@ void print_repl_help(std::ostream& out) {
       << "              chat rename | chat transfer-owner | chat mute-member | chat policy show|set\n"
       << "              (legacy aliases: chat set-retention | chat set-slow-mode)\n"
       << "  Policy:     policy show | policy set\n"
-      << "  Audit:      audit list | audit verify-chain | audit decrypt | audit derive-subkey\n"
-      << "              (legacy alias: audit-decrypt)\n"
+      << "  Audit:      audit list | audit verify-chain | audit decrypt | audit keygen\n"
+      << "              audit policy set | audit derive-subkey (legacy alias: audit-decrypt)\n"
       << "  Invites:    invite create | invite list | invite revoke\n"
       << "  REPL ctx:   use-config <toml> | use-db <path> | use-media <dir> | json on|off | status | help | exit\n";
 }

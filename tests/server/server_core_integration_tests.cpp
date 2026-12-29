@@ -656,6 +656,216 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
   EXPECT_TRUE(sm_reloaded.value->allow_member_invite);
   EXPECT_EQ(sm_reloaded.value->extra_policy_json, "{\"region\":\"cn\"}");
   ASSERT_TRUE(svc.transfer_ownership(chat_id, admin_id, peer_id, now + 600).ok());
+
+  // Verify multi-auditor AllOfN policy persistence + 207-byte v2 wrapped_dek_audit storage in MySQL 8.0
+  const auto party_a = X25519KeyPair::generate();
+  const auto party_b = X25519KeyPair::generate();
+  auto mysql_pol = *store.get_policy().value;
+  mysql_pol.active_audit_key_version = 2;
+  mysql_pol.audit_policy_mode = teleneko::shared::crypto::AuditPolicyMode::AllOfN;
+  mysql_pol.active_audit_auditors = {
+      teleneko::shared::crypto::AuditorPublicKey{"party-a", party_a.public_key},
+      teleneko::shared::crypto::AuditorPublicKey{"party-b", party_b.public_key},
+  };
+  mysql_pol.active_tak_pub = party_a.public_key;
+  mysql_pol.updated_at_ms = now + 650;
+  ASSERT_TRUE(store.upsert_policy(mysql_pol).ok());
+  const auto reloaded_pol = store.get_policy();
+  ASSERT_TRUE(reloaded_pol.ok());
+  EXPECT_EQ(reloaded_pol.value->audit_policy_mode, teleneko::shared::crypto::AuditPolicyMode::AllOfN);
+  ASSERT_EQ(reloaded_pol.value->active_audit_auditors.size(), 2U);
+
+  const std::string joint_msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const std::string joint_pt = "MySQL 8.0 2-of-2 joint fair audit payload";
+  const auto joint_env = seal_dual_key_envelope(
+      DualKeyEnvelopeContext{chat_id, joint_msg_id, 1, 2},
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(joint_pt.data()), joint_pt.size()),
+      group_key.span(),
+      reloaded_pol.value->effective_audit_policy());
+  ASSERT_TRUE(joint_env.has_value());
+  EXPECT_EQ(joint_env->wrapped_dek_audit.size(), 207U);
+
+  TrackAMessageRecord joint_msg;
+  joint_msg.message_id = joint_msg_id;
+  joint_msg.chat_id = chat_id;
+  joint_msg.sender_id = admin_id;
+  joint_msg.epoch = 1;
+  joint_msg.created_at_ms = now + 700;
+  joint_msg.ciphertext = joint_env->ciphertext;
+  joint_msg.content_nonce.assign(joint_env->content_nonce.begin(), joint_env->content_nonce.end());
+  joint_msg.wrapped_dek_group = joint_env->wrapped_dek_group;
+  joint_msg.group_wrap_nonce.assign(joint_env->group_wrap_nonce.begin(),
+                                    joint_env->group_wrap_nonce.end());
+  joint_msg.wrapped_dek_audit = joint_env->wrapped_dek_audit;
+  joint_msg.audit_key_version = 2;
+  {
+    const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
+        joint_msg.chat_id, joint_msg.message_id, joint_msg.sender_id, joint_msg.sender_device_id,
+        joint_msg.epoch, joint_msg.created_at_ms, joint_msg.ciphertext, joint_msg.content_nonce,
+        joint_msg.wrapped_dek_group, joint_msg.group_wrap_nonce, joint_msg.wrapped_dek_audit,
+        joint_msg.audit_key_version, joint_msg.media_sha256_refs);
+    joint_msg.sig_sender = *teleneko::shared::crypto::ed25519_sign(pre, admin_sign_kp.secret_key);
+  }
+  ASSERT_TRUE(svc.send_message(joint_msg, now + 700).ok());
+  ASSERT_TRUE(svc.recall_message(chat_id, joint_msg_id, admin_id, 1, now + 750).ok());
+
+  const auto joint_ret = store.fetch_retained_message(chat_id, joint_msg_id);
+  ASSERT_TRUE(joint_ret.ok());
+  EXPECT_FALSE(decrypt_retained_message_offline(*joint_ret.value, party_a.secret_key).has_value());
+  std::vector<SecureByteBuffer> both_keys;
+  both_keys.emplace_back(party_a.secret_key.span());
+  both_keys.emplace_back(party_b.secret_key.span());
+  const auto joint_dec = decrypt_retained_message_multi_offline(*joint_ret.value, both_keys);
+  ASSERT_TRUE(joint_dec.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(joint_dec->data()), joint_dec->size()),
+            joint_pt);
+}
+
+TEST(TrackAMultiAuditorEnvelopeTest, PersistsPolicyAndSupportsAnyOfNAndAllOfNJointOfflineAudit) {
+  SqliteTrackAStore store(":memory:");
+  ASSERT_TRUE(store.apply_migrations(read_sqlite_migration()).ok());
+
+  const int64_t now = 1'780'000'000'000LL;
+  const auto admin_sign_kp = Ed25519KeyPair::generate();
+  const auto party_a = X25519KeyPair::generate();
+  const auto party_b = X25519KeyPair::generate();
+  const auto group_key = SecureByteBuffer::random(32);
+
+  // Configure Model A (AnyOfN / 1-of-2 OR) first.
+  ServerPolicyRecord pol;
+  pol.active_audit_key_version = 1;
+  pol.audit_policy_mode = teleneko::shared::crypto::AuditPolicyMode::AnyOfN;
+  pol.active_audit_auditors = {
+      teleneko::shared::crypto::AuditorPublicKey{"party-a", party_a.public_key},
+      teleneko::shared::crypto::AuditorPublicKey{"party-b", party_b.public_key},
+  };
+  pol.active_tak_pub = party_a.public_key;
+  pol.updated_at_ms = now;
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+
+  const auto loaded_or = store.get_policy();
+  ASSERT_TRUE(loaded_or.ok());
+  EXPECT_EQ(loaded_or.value->audit_policy_mode, teleneko::shared::crypto::AuditPolicyMode::AnyOfN);
+  ASSERT_EQ(loaded_or.value->active_audit_auditors.size(), 2U);
+
+  const std::string admin_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  UserRecord aud_admin;
+  aud_admin.user_id = admin_id;
+  aud_admin.username = "aud_admin";
+  aud_admin.password_hash = "hash";
+  aud_admin.identity_ed25519_pub = admin_sign_kp.public_key;
+  aud_admin.created_at_ms = now;
+  ASSERT_TRUE(store.create_user(aud_admin).ok());
+  ASSERT_TRUE(store.create_chat(ChatRecord{chat_id, "group", "FairAuditRoom", 1, std::nullopt,
+                                           std::nullopt, {}, {}, now})
+                  .ok());
+  ASSERT_TRUE(store.upsert_chat_member(ChatMemberRecord{
+                  chat_id, admin_id, ChatRole::Owner, default_permission_mask(ChatRole::Owner),
+                  1, "active", {}, now})
+                  .ok());
+
+  TrackAChatService svc(store, Ed25519KeyPair::generate());
+
+  // 1. Send + recall a Model A (AnyOfN) message -> both parties can decrypt independently.
+  const std::string msg_or_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const std::string pt_or = "Model A 1-of-2 independent audit message";
+  const auto env_or = seal_dual_key_envelope(
+      DualKeyEnvelopeContext{chat_id, msg_or_id, 1, 1},
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(pt_or.data()), pt_or.size()),
+      group_key.span(),
+      loaded_or.value->effective_audit_policy());
+  ASSERT_TRUE(env_or.has_value());
+
+  TrackAMessageRecord rec_or;
+  rec_or.message_id = msg_or_id;
+  rec_or.chat_id = chat_id;
+  rec_or.sender_id = admin_id;
+  rec_or.epoch = 1;
+  rec_or.created_at_ms = now + 10;
+  rec_or.ciphertext = env_or->ciphertext;
+  rec_or.content_nonce.assign(env_or->content_nonce.begin(), env_or->content_nonce.end());
+  rec_or.wrapped_dek_group = env_or->wrapped_dek_group;
+  rec_or.group_wrap_nonce.assign(env_or->group_wrap_nonce.begin(), env_or->group_wrap_nonce.end());
+  rec_or.wrapped_dek_audit = env_or->wrapped_dek_audit;
+  rec_or.audit_key_version = 1;
+  {
+    const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
+        rec_or.chat_id, rec_or.message_id, rec_or.sender_id, rec_or.sender_device_id,
+        rec_or.epoch, rec_or.created_at_ms, rec_or.ciphertext, rec_or.content_nonce,
+        rec_or.wrapped_dek_group, rec_or.group_wrap_nonce, rec_or.wrapped_dek_audit,
+        rec_or.audit_key_version, rec_or.media_sha256_refs);
+    rec_or.sig_sender = *teleneko::shared::crypto::ed25519_sign(pre, admin_sign_kp.secret_key);
+  }
+  ASSERT_TRUE(svc.send_message(rec_or, now + 10).ok());
+  ASSERT_TRUE(svc.recall_message(chat_id, msg_or_id, admin_id, 1, now + 20).ok());
+
+  const auto ret_or = store.fetch_retained_message(chat_id, msg_or_id);
+  ASSERT_TRUE(ret_or.ok());
+  const auto dec_or_a = decrypt_retained_message_offline(*ret_or.value, party_a.secret_key);
+  const auto dec_or_b = decrypt_retained_message_offline(*ret_or.value, party_b.secret_key);
+  ASSERT_TRUE(dec_or_a.has_value());
+  ASSERT_TRUE(dec_or_b.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(dec_or_a->data()), dec_or_a->size()), pt_or);
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(dec_or_b->data()), dec_or_b->size()), pt_or);
+
+  // 2. Rotate to Model B (AllOfN / 2-of-2 AND) -> single party fails; air-gapped shares combine.
+  pol.active_audit_key_version = 2;
+  pol.audit_policy_mode = teleneko::shared::crypto::AuditPolicyMode::AllOfN;
+  pol.updated_at_ms = now + 30;
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+  const auto loaded_and = store.get_policy();
+  ASSERT_TRUE(loaded_and.ok());
+  EXPECT_EQ(loaded_and.value->audit_policy_mode, teleneko::shared::crypto::AuditPolicyMode::AllOfN);
+
+  const std::string msg_and_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const std::string pt_and = "Model B 2-of-2 joint fair audit message";
+  const auto env_and = seal_dual_key_envelope(
+      DualKeyEnvelopeContext{chat_id, msg_and_id, 1, 2},
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(pt_and.data()), pt_and.size()),
+      group_key.span(),
+      loaded_and.value->effective_audit_policy());
+  ASSERT_TRUE(env_and.has_value());
+
+  TrackAMessageRecord rec_and;
+  rec_and.message_id = msg_and_id;
+  rec_and.chat_id = chat_id;
+  rec_and.sender_id = admin_id;
+  rec_and.epoch = 1;
+  rec_and.created_at_ms = now + 40;
+  rec_and.ciphertext = env_and->ciphertext;
+  rec_and.content_nonce.assign(env_and->content_nonce.begin(), env_and->content_nonce.end());
+  rec_and.wrapped_dek_group = env_and->wrapped_dek_group;
+  rec_and.group_wrap_nonce.assign(env_and->group_wrap_nonce.begin(), env_and->group_wrap_nonce.end());
+  rec_and.wrapped_dek_audit = env_and->wrapped_dek_audit;
+  rec_and.audit_key_version = 2;
+  {
+    const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
+        rec_and.chat_id, rec_and.message_id, rec_and.sender_id, rec_and.sender_device_id,
+        rec_and.epoch, rec_and.created_at_ms, rec_and.ciphertext, rec_and.content_nonce,
+        rec_and.wrapped_dek_group, rec_and.group_wrap_nonce, rec_and.wrapped_dek_audit,
+        rec_and.audit_key_version, rec_and.media_sha256_refs);
+    rec_and.sig_sender = *teleneko::shared::crypto::ed25519_sign(pre, admin_sign_kp.secret_key);
+  }
+  ASSERT_TRUE(svc.send_message(rec_and, now + 40).ok());
+  ASSERT_TRUE(svc.recall_message(chat_id, msg_and_id, admin_id, 1, now + 50).ok());
+
+  const auto ret_and = store.fetch_retained_message(chat_id, msg_and_id);
+  ASSERT_TRUE(ret_and.ok());
+  EXPECT_FALSE(decrypt_retained_message_offline(*ret_and.value, party_a.secret_key).has_value());
+  EXPECT_FALSE(decrypt_retained_message_offline(*ret_and.value, party_b.secret_key).has_value());
+
+  // Air-gapped per-party share decryption + combination in reverse order (B then A).
+  auto share_a = decrypt_retained_audit_share_offline(*ret_and.value, party_a.secret_key);
+  auto share_b = decrypt_retained_audit_share_offline(*ret_and.value, party_b.secret_key);
+  ASSERT_TRUE(share_a.has_value());
+  ASSERT_TRUE(share_b.has_value());
+  std::vector<teleneko::shared::crypto::AuditDecryptedShare> shares;
+  shares.push_back(std::move(*share_b));
+  shares.push_back(std::move(*share_a));
+  const auto dec_and = decrypt_retained_message_from_shares_offline(*ret_and.value, shares);
+  ASSERT_TRUE(dec_and.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(dec_and->data()), dec_and->size()), pt_and);
 }
 
 }  // namespace
