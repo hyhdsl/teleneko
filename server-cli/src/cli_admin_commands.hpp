@@ -149,6 +149,18 @@ struct AuditVerifyChainOptions {
   uint32_t limit = 1000;       ///< Maximum audit log entries to hash-verify.
 };
 
+/** @brief Options for `audit derive-subkey` (hardened HKDF-SHA256 TAK subkey derivation). */
+struct AuditDeriveSubkeyOptions {
+  StoreConnectionConfig conn;              ///< Optional Track A store connection (used when `apply_to_policy` is true).
+  std::filesystem::path master_seed_path;  ///< Path to offline 32-byte hex `TAK_master_seed` file.
+  bool generate_master_seed = false;       ///< If true, generates and persists a new `0600` master seed at `master_seed_path`.
+  uint32_t key_version = 1;                ///< Target `audit_key_version` (`>= 1`).
+  std::string scope_label = "default";     ///< Scope label (e.g., `"2026-Q2"` or `"c_<uuidv7>"`).
+  std::filesystem::path subkey_priv_out;   ///< Optional `0600` output path for derived 32-byte hex `sub_tak_priv`.
+  bool apply_to_policy = false;            ///< If true, rotates `server_policies` to the derived public key & version.
+  std::string operator_id = "cli_operator";///< Operator identifier recorded in `audit_logs` when rotating policy.
+};
+
 /** @brief Creates a registered user account with Argon2id password hash and optional TOTP. */
 CliExitCode run_cmd_user_create(const UserCreateOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Lists registered user accounts up to `opts.limit`. */
@@ -187,5 +199,7 @@ CliExitCode run_cmd_policy_set(const PolicySetOptions& opts, const OutputStyle& 
 CliExitCode run_cmd_audit_list(const AuditListOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Recomputes and verifies SHA-256 `entry_hash` integrity across `audit_logs`. */
 CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Derives a hardened HKDF-SHA256 X25519 TAK subkey from an offline master seed and optionally rotates policy. */
+CliExitCode run_cmd_audit_derive_subkey(const AuditDeriveSubkeyOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
 }  // namespace teleneko::cli

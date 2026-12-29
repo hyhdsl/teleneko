@@ -398,6 +398,39 @@ TEST(ServerCliOpsTreeTest, FullUserDeviceChatPolicyAuditTreeAndSessionRepl) {
     EXPECT_EQ(nlohmann::json::parse(out.str())["guest_ttl_sec"], 7200);
   }
 
+  // 7c. audit derive-subkey: generate offline master seed, derive v2 scoped subkey, and rotate policy
+  {
+    const auto master_seed_file = tmp / "tak_master.seed";
+    const auto subkey_v2_priv = tmp / "tak_v2_2026Q2.priv";
+    std::ostringstream out, err;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json",
+                           "audit", "derive-subkey",
+                           "--master-seed", master_seed_file.string(),
+                           "--generate-master-seed",
+                           "--version", "2",
+                           "--scope", "2026-Q2",
+                           "--subkey-priv-out", subkey_v2_priv.string(),
+                           "--apply-to-policy"},
+                          out, err),
+              0)
+        << err.str();
+    const auto j = nlohmann::json::parse(out.str());
+    EXPECT_EQ(j["key_version"], 2);
+    EXPECT_EQ(j["scope"], "2026-Q2");
+    EXPECT_TRUE(j["subkey_priv_written"].get<bool>());
+    EXPECT_TRUE(j["policy_updated"].get<bool>());
+    EXPECT_TRUE(std::filesystem::exists(master_seed_file));
+    EXPECT_TRUE(std::filesystem::exists(subkey_v2_priv));
+
+    // Confirm policy show reflects active_audit_key_version == 2
+    std::ostringstream out2, err2;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "policy", "show"},
+                          out2, err2),
+              0)
+        << err2.str();
+    EXPECT_EQ(nlohmann::json::parse(out2.str())["active_audit_key_version"], 2);
+  }
+
   // 8. Interactive REPL with session-scoped `use-db` & `json on`
   {
     std::istringstream in("use-db \"" + db_path.string() + "\"\njson on\nstatus\npolicy show\nuser info --username alice\nexit\n");

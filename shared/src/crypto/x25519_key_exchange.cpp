@@ -51,6 +51,19 @@ X25519KeyPair X25519KeyPair::generate() {
   return kp;
 }
 
+std::optional<X25519KeyPair> X25519KeyPair::from_secret_key(std::span<const uint8_t> secret_key) {
+  ensure_sodium();
+  if (secret_key.size() != kKeyBytes) {
+    return std::nullopt;
+  }
+  X25519KeyPair kp;
+  kp.secret_key = SecureByteBuffer(secret_key);
+  if (crypto_scalarmult_base(kp.public_key.data(), kp.secret_key.data()) != 0) {
+    return std::nullopt;
+  }
+  return kp;
+}
+
 std::optional<SecureByteBuffer> x25519_shared_secret(
     const SecureByteBuffer& own_secret_key,
     std::span<const uint8_t> peer_public_key) {
