@@ -54,6 +54,7 @@ enum class FrameMsgType : uint16_t {
   TrackAMediaDownloadRequest = 0x010B, ///< Request encrypted CAS media blob by SHA-256.
   TrackAMediaDownloadChunk = 0x010C,   ///< Streamed encrypted CAS media blob chunk.
   TrackACheckpointFetch = 0x010D,      ///< Fetch signed Merkle checkpoint for audit verification.
+  TrackAMessagePush = 0x010E,          ///< Server-pushed live Track A SyncMessageItem to online members.
 
   // Track B (0x0200..0x02FF)
   TrackBSessionOffer = 0x0200,         ///< Initiate 1:1 online Track B ephemeral session.

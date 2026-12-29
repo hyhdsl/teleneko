@@ -40,6 +40,16 @@ struct Ed25519KeyPair {
    * @throws std::runtime_error If libsodium fails to initialize.
    */
   static Ed25519KeyPair generate();
+
+  /**
+   * @brief Reconstructs an Ed25519KeyPair from a persisted 64-byte libsodium secret key.
+   *
+   * Extracts the embedded 32-byte public key via `crypto_sign_ed25519_sk_to_pk()`.
+   *
+   * @param secret_key 64-byte libsodium Ed25519 secret key (`kSecretKeyBytes`).
+   * @return Reconstructed Ed25519KeyPair, or `std::nullopt` if @p secret_key has invalid size.
+   */
+  static std::optional<Ed25519KeyPair> from_secret_key(std::span<const uint8_t> secret_key);
 };
 
 /**

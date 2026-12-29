@@ -283,6 +283,26 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
   ASSERT_TRUE(ack_frame.has_value());
   EXPECT_EQ(ack_frame->header.msg_type, FrameMsgType::TrackASendMessageAck);
 
+  // M2: Verify SendMessageAck contains a real non-zero 32-byte Merkle leaf hash.
+  teleneko::proto::track_a::SendMessageAck send_ack;
+  ASSERT_TRUE(send_ack.ParseFromArray(ack_frame->payload.data(),
+                                      static_cast<int>(ack_frame->payload.size())));
+  ASSERT_EQ(send_ack.merkle_leaf_hash().size(), 32U);
+  EXPECT_NE(send_ack.merkle_leaf_hash(), std::string(32, '\0'));
+
+  // M3: Verify Bob receives Alice's Track A message LIVE without polling via TrackAMessagePush.
+  const auto bob_track_a_push = bob_cli.read_frame();
+  ASSERT_TRUE(bob_track_a_push.has_value());
+  EXPECT_EQ(bob_track_a_push->header.track, FrameTrack::TrackA);
+  EXPECT_EQ(bob_track_a_push->header.msg_type, FrameMsgType::TrackAMessagePush);
+  teleneko::proto::track_a::SyncMessageItem pushed_item;
+  ASSERT_TRUE(pushed_item.ParseFromArray(bob_track_a_push->payload.data(),
+                                         static_cast<int>(bob_track_a_push->payload.size())));
+  EXPECT_EQ(pushed_item.chat_id(), chat_a_id);
+  EXPECT_EQ(pushed_item.message_id(), msg_id);
+  EXPECT_EQ(pushed_item.chat_seq(), send_ack.chat_seq());
+  EXPECT_EQ(pushed_item.merkle_leaf_hash(), send_ack.merkle_leaf_hash());
+
   // Alice recalls message over TLS 1.3
   teleneko::proto::track_a::RecallMessageRequest rec_req;
   rec_req.set_chat_id(chat_a_id);
@@ -295,6 +315,12 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
   const auto tomb_frame = alice_cli.read_frame();
   ASSERT_TRUE(tomb_frame.has_value());
   EXPECT_EQ(tomb_frame->header.msg_type, FrameMsgType::TrackARecallTombstone);
+
+  // M3: Bob also receives the live TrackARecallTombstone push immediately.
+  const auto bob_recall_push = bob_cli.read_frame();
+  ASSERT_TRUE(bob_recall_push.has_value());
+  EXPECT_EQ(bob_recall_push->header.track, FrameTrack::TrackA);
+  EXPECT_EQ(bob_recall_push->header.msg_type, FrameMsgType::TrackARecallTombstone);
 
   // Bob syncs over TLS 1.3 and sees ONLY recalled tombstone (empty ciphertext)
   teleneko::proto::track_a::SyncPageRequest sync_req;
@@ -391,6 +417,14 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
   const auto burned_pt = bob_ratchet->read_and_burn(*vid, now + 100);
   ASSERT_TRUE(burned_pt.has_value());
   EXPECT_EQ(std::string(reinterpret_cast<const char*>(burned_pt->data()), burned_pt->size()), secret_text);
+
+  // H4: Verify strict TLS DNS SAN verification succeeds for "localhost" while gateway is live.
+  {
+    TlsBinaryClient dns_cli(ccfg);
+    std::string dns_err;
+    EXPECT_TRUE(dns_cli.connect("localhost", port, &dns_err)) << dns_err;
+    dns_cli.close();
+  }
 
   // --- 3. Server graceful stop() broadcasts TrackBShutdownWipe over TLS 1.3 ---
   asio::post(io_ctx, [&gateway]() { gateway.stop(); });

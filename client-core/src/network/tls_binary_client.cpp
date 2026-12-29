@@ -7,6 +7,7 @@
 #include "teleneko/client/network/tls_binary_client.hpp"
 
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #include <array>
 #include <stdexcept>
@@ -59,7 +60,7 @@ std::vector<uint8_t> serialize_wire_frame(FrameTrack track,
 }
 
 TlsBinaryClient::TlsBinaryClient(const TlsClientConfig& cfg)
-    : ssl_ctx_(create_tls13_client_context(cfg)) {}
+    : ssl_ctx_(create_tls13_client_context(cfg)), verify_peer_(cfg.verify_peer) {}
 
 TlsBinaryClient::~TlsBinaryClient() { close(); }
 
@@ -70,6 +71,23 @@ bool TlsBinaryClient::connect(std::string_view host, uint16_t port, std::string*
     const std::string host_str(host);
     // Set TLS Server Name Indication (SNI) for virtual-hosted or proxied servers.
     SSL_set_tlsext_host_name(stream_->native_handle(), host_str.c_str());
+
+    // Enforce strict server certificate SAN/CN hostname or IP literal verification when verify_peer is enabled.
+    if (verify_peer_) {
+      X509_VERIFY_PARAM* param = SSL_get0_param(stream_->native_handle());
+      asio::error_code ip_ec;
+      (void)asio::ip::make_address(host_str, ip_ec);
+      if (!ip_ec) {
+        if (X509_VERIFY_PARAM_set1_ip_asc(param, host_str.c_str()) != 1) {
+          throw std::runtime_error("failed to configure TLS IP literal verification");
+        }
+      } else {
+        X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (SSL_set1_host(stream_->native_handle(), host_str.c_str()) != 1) {
+          throw std::runtime_error("failed to configure TLS hostname verification");
+        }
+      }
+    }
 
     // Resolve host/port, establish TCP connection, and complete TLS 1.3 handshake.
     asio::ip::tcp::resolver resolver(io_ctx_);

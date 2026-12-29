@@ -38,6 +38,20 @@ Ed25519KeyPair Ed25519KeyPair::generate() {
   return kp;
 }
 
+std::optional<Ed25519KeyPair> Ed25519KeyPair::from_secret_key(
+    std::span<const uint8_t> secret_key) {
+  ensure_sodium();
+  if (secret_key.size() != kSecretKeyBytes) {
+    return std::nullopt;
+  }
+  Ed25519KeyPair kp;
+  kp.secret_key = SecureByteBuffer(secret_key);
+  if (crypto_sign_ed25519_sk_to_pk(kp.public_key.data(), kp.secret_key.data()) != 0) {
+    return std::nullopt;
+  }
+  return kp;
+}
+
 std::optional<std::array<uint8_t, Ed25519KeyPair::kSignatureBytes>> ed25519_sign(
     std::span<const uint8_t> message,
     const SecureByteBuffer& secret_key) {

@@ -29,6 +29,10 @@ TrackIsolationRouter::TrackIsolationRouter(track_a::TrackAChatService& track_a,
                                            track_a::CasMediaStorage* cas_media)
     : track_a_(track_a), track_b_(track_b), cas_media_(cas_media) {}
 
+void TrackIsolationRouter::set_track_a_push_fanout(TrackAPushFanoutFn fn) {
+  track_a_push_fanout_ = std::move(fn);
+}
+
 RoutedFrameResponse TrackIsolationRouter::make_error(ProtocolErrorCode code,
                                                      std::string_view message,
                                                      bool disconnect) {
@@ -205,10 +209,41 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         rec.media_sha256_refs.push_back(sha);
       }
 
-      const auto seq_res = track_a_.send_message(rec, now_ms);
+      const auto seq_res = track_a_.send_message(rec, now_ms, &rec.merkle_leaf_hash);
       if (!seq_res.ok()) {
         return make_error(seq_res.status.code, seq_res.status.message,
                           seq_res.status.code == ProtocolErrorCode::TrackViolation);
+      }
+
+      // Live Track A online push fan-out to other active members/devices in the chat.
+      if (track_a_push_fanout_) {
+        teleneko::proto::track_a::SyncMessageItem push_item;
+        push_item.set_chat_id(rec.chat_id);
+        push_item.set_message_id(rec.message_id);
+        push_item.set_chat_seq(*seq_res.value);
+        push_item.set_sender_id(rec.sender_id);
+        push_item.set_sender_device_id(rec.sender_device_id);
+        push_item.set_epoch(rec.epoch);
+        push_item.set_created_at_ms(rec.created_at_ms);
+        push_item.set_is_recalled(false);
+        auto* penv = push_item.mutable_envelope();
+        penv->set_ciphertext(rec.ciphertext.data(), rec.ciphertext.size());
+        penv->set_content_nonce(rec.content_nonce.data(), rec.content_nonce.size());
+        penv->set_wrapped_dek_group(rec.wrapped_dek_group.data(), rec.wrapped_dek_group.size());
+        penv->set_group_wrap_nonce(rec.group_wrap_nonce.data(), rec.group_wrap_nonce.size());
+        penv->set_wrapped_dek_audit(rec.wrapped_dek_audit.data(), rec.wrapped_dek_audit.size());
+        penv->set_audit_key_version(rec.audit_key_version);
+        for (const auto& sha : rec.media_sha256_refs) {
+          push_item.add_media_sha256_refs(sha);
+        }
+        push_item.set_sig_sender(rec.sig_sender.data(), rec.sig_sender.size());
+        push_item.set_merkle_leaf_hash(rec.merkle_leaf_hash.data(), rec.merkle_leaf_hash.size());
+        std::string push_wire;
+        if (push_item.SerializeToString(&push_wire)) {
+          track_a_push_fanout_(rec.chat_id, principal.principal_id, principal.device_id,
+                               FrameMsgType::TrackAMessagePush,
+                               std::vector<uint8_t>(push_wire.begin(), push_wire.end()));
+        }
       }
 
       teleneko::proto::track_a::SendMessageAck ack;
@@ -316,6 +351,11 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
                              rec_res.value->tombstone_sig.size());
       std::string wire;
       tomb.SerializeToString(&wire);
+      if (track_a_push_fanout_) {
+        track_a_push_fanout_(rec_res.value->chat_id, principal.principal_id, principal.device_id,
+                             FrameMsgType::TrackARecallTombstone,
+                             std::vector<uint8_t>(wire.begin(), wire.end()));
+      }
       return RoutedFrameResponse{
           FrameTrack::TrackA,
           FrameMsgType::TrackARecallTombstone,

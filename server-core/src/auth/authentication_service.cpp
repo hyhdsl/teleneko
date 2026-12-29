@@ -16,7 +16,10 @@ using shared::identity::EntityPrefix;
 using shared::identity::PrefixedUuidV7;
 using shared::protocol::ProtocolErrorCode;
 
-AuthenticationService::AuthenticationService(storage::ITrackAStore& store) : store_(store) {}
+AuthenticationService::AuthenticationService(
+    storage::ITrackAStore& store,
+    std::optional<std::array<uint8_t, 32>> totp_kek)
+    : store_(store), totp_kek_(totp_kek) {}
 
 storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authenticate_user(
     std::string_view username,
@@ -47,8 +50,20 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authentica
       return storage::StorageResult<AuthenticatedPrincipal>::failure(
           ProtocolErrorCode::TotpRequired, "TOTP code required");
     }
-    const auto accepted_step = TotpAuthenticator::verify_code(
-        user.totp_secret_enc, totp_code, now_ms / 1000LL, user.totp_last_step, 1);
+
+    // Decrypt at-rest KEK-encrypted TOTP secret when configured; reject mismatched/tampered blobs.
+    std::optional<int64_t> accepted_step;
+    if (totp_kek_.has_value()) {
+      const auto decrypted = TotpAuthenticator::decrypt_totp_secret(
+          user.totp_secret_enc, *totp_kek_, user.user_id);
+      if (decrypted.has_value()) {
+        accepted_step = TotpAuthenticator::verify_code(
+            decrypted->span(), totp_code, now_ms / 1000LL, user.totp_last_step, 1);
+      }
+    } else if (!TotpAuthenticator::is_encrypted_totp_secret(user.totp_secret_enc)) {
+      accepted_step = TotpAuthenticator::verify_code(
+          user.totp_secret_enc, totp_code, now_ms / 1000LL, user.totp_last_step, 1);
+    }
     if (accepted_step.has_value()) {
       // Advance last_step monotonically so the same 30s TOTP code cannot be replayed.
       (void)store_.update_user_totp_step(user.user_id, *accepted_step);

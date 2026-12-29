@@ -20,6 +20,17 @@ key_pem = "/etc/teleneko/server.key"
 [control_plane]
 bind = "127.0.0.1"
 port = 8443
+# Recommended in production: require Authorization: Bearer <token> on /v1/review/* and /mcp
+bearer_token = ""
+# Optional TLS 1.3 HTTPS for the control plane (leave empty for loopback plain HTTP)
+tls_cert_pem = ""
+tls_key_pem = ""
+
+[keys]
+# Persistent 0600 Ed25519 key for signing Merkle checkpoints & recall tombstones (auto-generated on first boot)
+checkpoint_key_file = "./data/checkpoint_ed25519.key"
+# Persistent 0600 32-byte XChaCha20-Poly1305 KEK for encrypting users.totp_secret_enc at rest
+totp_kek_file = "./data/totp_kek.key"
 
 [logging]
 # "jsonl" (recommended for production log pipelines) or "text" (local dev)

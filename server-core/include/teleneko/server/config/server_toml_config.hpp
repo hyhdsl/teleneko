@@ -40,6 +40,13 @@ struct ServerRuntimeConfig {
   // [control_plane]
   std::string control_bind = "127.0.0.1";  ///< Bind IP address for the HTTP/1.1 control-plane & MCP server.
   uint16_t control_port = 8443;            ///< Listening TCP port for the control-plane HTTP server.
+  std::string control_bearer_token;        ///< Optional static Bearer token required on `/v1/review/*` and `/mcp`.
+  std::string control_tls_cert_pem;        ///< Optional PEM certificate chain for HTTPS (TLS 1.3) control plane.
+  std::string control_tls_key_pem;         ///< Optional PEM private key for HTTPS (TLS 1.3) control plane.
+
+  // [keys]
+  std::string checkpoint_key_path = "./data/checkpoint_ed25519.key";  ///< Persistent 0600 Ed25519 checkpoint signing key file.
+  std::string totp_kek_path = "./data/totp_kek.key";                  ///< Persistent 0600 32-byte KEK file for at-rest TOTP secrets.
 
   // [logging]
   logging::LoggerConfig logging;  ///< Structured JSONL logger sink, level, and rotation settings.

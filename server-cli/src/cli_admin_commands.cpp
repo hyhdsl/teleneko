@@ -118,8 +118,23 @@ CliExitCode run_cmd_user_create(const UserCreateOptions& opts,
   std::string totp_secret_hex;
   if (opts.enable_totp) {
     auto sec = TotpAuthenticator::generate_secret();
-    u.totp_secret_enc.assign(sec.span().begin(), sec.span().end());
     totp_secret_hex = bytes_to_hex(sec.span());
+    if (!opts.conn.totp_kek_file.empty() && std::filesystem::exists(opts.conn.totp_kek_file)) {
+      const auto kek_raw = hex_to_secure_bytes(load_text_file(opts.conn.totp_kek_file));
+      if (!kek_raw.has_value() || kek_raw->size() != TotpAuthenticator::kTotpKekBytes) {
+        err << style.err_tag() << "invalid 32-byte hex TOTP KEK file: "
+            << opts.conn.totp_kek_file.string() << "\n";
+        return CliExitCode::RuntimeError;
+      }
+      const auto enc = TotpAuthenticator::encrypt_totp_secret(sec.span(), kek_raw->span(), u.user_id);
+      if (!enc.has_value()) {
+        err << style.err_tag() << "failed to encrypt TOTP secret with KEK\n";
+        return CliExitCode::RuntimeError;
+      }
+      u.totp_secret_enc = *enc;
+    } else {
+      u.totp_secret_enc.assign(sec.span().begin(), sec.span().end());
+    }
   }
 
   if (auto st = store->create_user(u); !st.ok()) {

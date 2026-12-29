@@ -64,6 +64,9 @@ bool StoreConnectionConfig::apply_config_and_env_defaults(std::string* error_out
     if (mysql_db == "teleneko") {
       if (auto v = parsed.get_string("storage.mysql_db"); v && !v->empty()) mysql_db = *v;
     }
+    if (totp_kek_file.empty()) {
+      if (auto v = parsed.get_string("keys.totp_kek_file"); v && !v->empty()) totp_kek_file = *v;
+    }
   }
   return true;
 }
@@ -94,6 +97,10 @@ void StoreConnectionConfig::apply_env_defaults() {
   }
   if (const auto v = env_or_empty("TELENEKO_MYSQL_DB"); !v.empty() && mysql_db == "teleneko") {
     mysql_db = v;
+  }
+  if (totp_kek_file.empty()) {
+    const auto v = env_or_empty("TELENEKO_TOTP_KEK_FILE");
+    if (!v.empty()) totp_kek_file = v;
   }
 }
 
