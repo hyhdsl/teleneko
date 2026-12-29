@@ -206,6 +206,11 @@ struct AuditKeygenOptions {
   std::filesystem::path priv_out_path;  ///< Target `0600` output path for 32-byte hex `TAK_priv`.
 };
 
+/** @brief Options for `audit policy show` (inspect active single- or multi-auditor policy). */
+struct AuditPolicyShowOptions {
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+};
+
 /** @brief Options for `audit policy set` (configure single / any_of_n / all_of_n multi-auditor policy). */
 struct AuditPolicySetOptions {
   StoreConnectionConfig conn;                 ///< Track A store connection configuration.
@@ -213,6 +218,24 @@ struct AuditPolicySetOptions {
   std::vector<std::string> auditor_specs;     ///< Entries formatted as `"<auditor_id>:<64-hex-x25519-pub>"`.
   std::optional<uint32_t> key_version;        ///< Optional explicit `audit_key_version` (defaults to current + 1).
   std::string operator_id = "cli_operator";   ///< Operator ID recorded in `audit_logs`.
+};
+
+/** @brief Options for `audit decrypt-share` (air-gapped single-auditor DEK share extraction). */
+struct AuditDecryptShareOptions {
+  StoreConnectionConfig conn;                  ///< Track A store connection configuration.
+  std::filesystem::path offline_tak_priv_path; ///< Path to 32-byte hex `TAK_priv` on this auditor's machine.
+  std::string chat_id;                         ///< Track A chat ID (`c_<uuidv7>`); `s_*` rejected.
+  std::string message_id;                      ///< Retained message ID (`m_<uuidv7>`).
+  std::filesystem::path out_share_path;        ///< Optional `0600` JSON output file path for the decrypted share.
+};
+
+/** @brief Options for `audit combine-shares` (combine air-gapped auditor shares to decrypt plaintext). */
+struct AuditCombineSharesOptions {
+  StoreConnectionConfig conn;               ///< Track A store connection configuration.
+  std::string chat_id;                      ///< Track A chat ID (`c_<uuidv7>`); `s_*` rejected.
+  std::string message_id;                   ///< Retained message ID (`m_<uuidv7>`).
+  std::vector<std::string> share_specs;     ///< Repeatable JSON share file paths or `<slot>:<total>:<mode>:<64-hex>` specs.
+  std::string operator_id = "cli_operator"; ///< Operator ID recorded in `audit_logs`.
 };
 
 /** @brief Options for `audit derive-subkey` (hardened HKDF-SHA256 TAK subkey derivation). */
@@ -301,8 +324,14 @@ CliExitCode run_cmd_audit_list(const AuditListOptions& opts, const OutputStyle& 
 CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Generates an independent offline X25519 auditor keypair (no master key) and writes `0600` private key. */
 CliExitCode run_cmd_audit_keygen(const AuditKeygenOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Displays the active single- or multi-auditor policy from `server_policies`. */
+CliExitCode run_cmd_audit_policy_show(const AuditPolicyShowOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Updates the active multi-auditor sealing policy (`single | any_of_n | all_of_n`) in `server_policies`. */
 CliExitCode run_cmd_audit_policy_set(const AuditPolicySetOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Extracts a single auditor's decrypted DEK share offline (private key never leaves this device). */
+CliExitCode run_cmd_audit_decrypt_share(const AuditDecryptShareOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Combines collected offline auditor shares (order-independent) to decrypt a retained Track A message. */
+CliExitCode run_cmd_audit_combine_shares(const AuditCombineSharesOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Derives a hardened HKDF-SHA256 X25519 TAK subkey from an offline master seed and optionally rotates policy. */
 CliExitCode run_cmd_audit_derive_subkey(const AuditDeriveSubkeyOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 

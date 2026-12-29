@@ -650,6 +650,32 @@ int run_cli_argv(int argc,
   cmd_audit_decrypt_sub->add_option("--message-id", audit_decrypt_opts.message_id, "Retained message ID (m_<uuidv7>)")->required();
   cmd_audit_decrypt_sub->add_option("--operator-id", audit_decrypt_opts.operator_id, "Operator ID recorded in audit_logs");
 
+  AuditDecryptShareOptions audit_decrypt_share_opts;
+  auto* cmd_audit_decrypt_share = grp_audit->add_subcommand(
+      "decrypt-share", "Air-gapped single-auditor extraction of one DEK share (private key stays offline)");
+  cmd_audit_decrypt_share->fallthrough(true);
+  cmd_audit_decrypt_share->add_option("--tak-priv", audit_decrypt_share_opts.offline_tak_priv_path,
+                                      "Offline TAK_priv hex file on this auditor's machine")->required();
+  cmd_audit_decrypt_share->add_option("--chat-id", audit_decrypt_share_opts.chat_id,
+                                      "Track A chat ID (c_<uuidv7>)")->required();
+  cmd_audit_decrypt_share->add_option("--message-id", audit_decrypt_share_opts.message_id,
+                                      "Retained message ID (m_<uuidv7>)")->required();
+  cmd_audit_decrypt_share->add_option("--out", audit_decrypt_share_opts.out_share_path,
+                                      "Optional 0600 JSON output file for the decrypted share");
+
+  AuditCombineSharesOptions audit_combine_opts;
+  auto* cmd_audit_combine_shares = grp_audit->add_subcommand(
+      "combine-shares", "Combine collected air-gapped auditor shares (order-independent) to decrypt plaintext");
+  cmd_audit_combine_shares->fallthrough(true);
+  cmd_audit_combine_shares->add_option("--chat-id", audit_combine_opts.chat_id,
+                                       "Track A chat ID (c_<uuidv7>)")->required();
+  cmd_audit_combine_shares->add_option("--message-id", audit_combine_opts.message_id,
+                                       "Retained message ID (m_<uuidv7>)")->required();
+  cmd_audit_combine_shares->add_option("--share", audit_combine_opts.share_specs,
+                                       "Share JSON file path or '<slot>:<total>:<mode>:<64-hex>' (repeatable)")->required();
+  cmd_audit_combine_shares->add_option("--operator-id", audit_combine_opts.operator_id,
+                                       "Operator ID recorded in audit_logs");
+
   AuditKeygenOptions audit_keygen_opts;
   auto* cmd_audit_keygen = grp_audit->add_subcommand(
       "keygen", "Generate an independent offline X25519 auditor keypair (zero master key)");
@@ -661,6 +687,11 @@ int run_cli_argv(int argc,
       "policy", "Manage multi-auditor fair audit policy (single | any_of_n | all_of_n)");
   grp_audit_policy->require_subcommand(1);
   grp_audit_policy->fallthrough(true);
+
+  AuditPolicyShowOptions audit_policy_show_opts;
+  auto* cmd_audit_policy_show = grp_audit_policy->add_subcommand(
+      "show", "Show active single- or multi-auditor policy");
+  cmd_audit_policy_show->fallthrough(true);
 
   AuditPolicySetOptions audit_policy_set_opts;
   auto* cmd_audit_policy_set = grp_audit_policy->add_subcommand(
@@ -886,8 +917,20 @@ int run_cli_argv(int argc,
     audit_decrypt_opts.conn = global_conn;
     return static_cast<int>(run_cmd_audit_decrypt(audit_decrypt_opts, style, out, err));
   }
+  if (cmd_audit_decrypt_share->parsed()) {
+    audit_decrypt_share_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_audit_decrypt_share(audit_decrypt_share_opts, style, out, err));
+  }
+  if (cmd_audit_combine_shares->parsed()) {
+    audit_combine_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_audit_combine_shares(audit_combine_opts, style, out, err));
+  }
   if (cmd_audit_keygen->parsed()) {
     return static_cast<int>(run_cmd_audit_keygen(audit_keygen_opts, style, out, err));
+  }
+  if (cmd_audit_policy_show->parsed()) {
+    audit_policy_show_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_audit_policy_show(audit_policy_show_opts, style, out, err));
   }
   if (cmd_audit_policy_set->parsed()) {
     audit_policy_set_opts.conn = global_conn;
