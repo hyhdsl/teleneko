@@ -312,6 +312,13 @@ StorageStatus MysqlTrackAStore::update_user_status(std::string_view user_id,
                        " WHERE user_id=" + quote_str_unlocked(user_id));
 }
 
+StorageStatus MysqlTrackAStore::update_user_password_hash(std::string_view user_id,
+                                                          std::string_view new_password_hash) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return exec_unlocked("UPDATE users SET password_hash=" + quote_str_unlocked(new_password_hash) +
+                       " WHERE user_id=" + quote_str_unlocked(user_id));
+}
+
 StorageStatus MysqlTrackAStore::update_user_recovery_codes_json(
     std::string_view user_id,
     std::string_view recovery_codes_hash_json) {

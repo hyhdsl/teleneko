@@ -118,6 +118,25 @@ class AuthenticationService {
       std::string_view user_id,
       size_t count = 8);
 
+  /**
+   * @brief Changes an authenticated registered user's password after verifying current credentials.
+   *
+   * Enforces Argon2id verification of @p current_password, minimum new password length (>= 8),
+   * and RFC 6238 TOTP verification when 2FA is enabled on the account.
+   *
+   * @param user_id           Authenticated registered user ID (`u_<uuidv7>`).
+   * @param current_password  Existing plaintext password for verification.
+   * @param new_password      Replacement plaintext password (minimum 8 bytes).
+   * @param totp_code         6-digit TOTP code (required when `totp_enabled == true`).
+   * @param now_ms            Current UTC timestamp in milliseconds.
+   * @return `StorageStatus::success()` on update, or an auth/validation error.
+   */
+  storage::StorageStatus change_user_password(std::string_view user_id,
+                                              std::string_view current_password,
+                                              std::string_view new_password,
+                                              std::string_view totp_code,
+                                              int64_t now_ms);
+
  private:
   storage::ITrackAStore& store_;                     ///< Track A repository for user, device, recovery code, and lease persistence.
   std::optional<std::array<uint8_t, 32>> totp_kek_;  ///< Optional 256-bit KEK for decrypting at-rest TOTP secrets.

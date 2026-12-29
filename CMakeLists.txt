@@ -43,6 +43,7 @@ endif()
 # Protocol buffers generated library
 set(TELENEKO_PROTO_FILES
   "${CMAKE_CURRENT_SOURCE_DIR}/proto/control_frames.proto"
+  "${CMAKE_CURRENT_SOURCE_DIR}/proto/message_content.proto"
   "${CMAKE_CURRENT_SOURCE_DIR}/proto/track_a_frames.proto"
   "${CMAKE_CURRENT_SOURCE_DIR}/proto/track_b_frames.proto"
   "${CMAKE_CURRENT_SOURCE_DIR}/proto/media_frames.proto"

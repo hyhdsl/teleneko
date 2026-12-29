@@ -62,6 +62,8 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageResult<UserRecord> find_user_by_username(std::string_view username) override;
   StorageResult<std::vector<UserRecord>> list_users(uint32_t limit) override;
   StorageStatus update_user_status(std::string_view user_id, std::string_view status) override;
+  StorageStatus update_user_password_hash(std::string_view user_id,
+                                          std::string_view new_password_hash) override;
   StorageStatus update_user_totp_step(std::string_view user_id, int64_t last_step) override;
   StorageStatus update_user_recovery_codes_json(
       std::string_view user_id,

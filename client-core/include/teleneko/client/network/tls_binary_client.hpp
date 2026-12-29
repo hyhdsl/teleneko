@@ -68,7 +68,8 @@ std::vector<uint8_t> serialize_wire_frame(
     shared::protocol::FrameTrack track,
     shared::protocol::FrameMsgType msg_type,
     uint16_t flags,
-    std::span<const uint8_t> payload);
+    std::span<const uint8_t> payload,
+    uint16_t request_id = 0);
 
 /**
  * @brief Cross-platform (x86-64 Windows & Linux) TLS 1.3 binary frame client session.
@@ -119,7 +120,8 @@ class TlsBinaryClient {
   bool send_frame(shared::protocol::FrameTrack track,
                   shared::protocol::FrameMsgType msg_type,
                   std::span<const uint8_t> payload,
-                  uint16_t flags = 0);
+                  uint16_t flags = 0,
+                  uint16_t request_id = 0);
 
   /**
    * @brief Blocks until one validated binary frame is received from the server.

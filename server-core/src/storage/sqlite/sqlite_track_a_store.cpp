@@ -310,6 +310,25 @@ StorageStatus SqliteTrackAStore::update_user_status(std::string_view user_id,
   return StorageStatus::success();
 }
 
+StorageStatus SqliteTrackAStore::update_user_password_hash(std::string_view user_id,
+                                                           std::string_view new_password_hash) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  if (sqlite3_prepare_v2(db_, "UPDATE users SET password_hash = ? WHERE user_id = ?", -1, &g.stmt,
+                         nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, new_password_hash);
+  bind_text(g.stmt, 2, user_id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "user not found");
+  }
+  return StorageStatus::success();
+}
+
 StorageStatus SqliteTrackAStore::update_user_totp_step(std::string_view user_id,
                                                        int64_t last_step) {
   std::lock_guard<std::mutex> lock(mutex_);

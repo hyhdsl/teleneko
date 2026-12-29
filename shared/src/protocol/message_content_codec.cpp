@@ -1,0 +1,198 @@
+/**
+ * @file message_content_codec.cpp
+ * @brief Implementation of MessageContentCodec validation and Protobuf serialization.
+ */
+
+#include "teleneko/shared/protocol/message_content_codec.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+#include "message_content.pb.h"
+#include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "teleneko/shared/media/media_sha256_path.hpp"
+
+namespace teleneko::shared::protocol {
+
+namespace {
+
+bool set_error(std::string* error_out, const char* msg) noexcept {
+  if (error_out != nullptr) {
+    *error_out = msg;
+  }
+  return false;
+}
+
+bool is_safe_filename(const std::string& name) noexcept {
+  if (name.empty() || name.size() > MessageContentCodec::kMaxFilenameBytes) {
+    return false;
+  }
+  if (name == "." || name == "..") {
+    return false;
+  }
+  for (const char ch : name) {
+    const auto u = static_cast<unsigned char>(ch);
+    if (ch == '/' || ch == '\\' || u < 0x20U || u == 0x7FU) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool MessageContentCodec::validate(const StructuredMessageContent& content,
+                                   std::string* error_out) noexcept {
+  if (content.content_version != kCurrentVersion) {
+    return set_error(error_out, "unsupported message content_version");
+  }
+  if (content.kind == MessageContentKind::Unspecified ||
+      static_cast<uint8_t>(content.kind) > static_cast<uint8_t>(MessageContentKind::SystemNotice)) {
+    return set_error(error_out, "invalid message content kind");
+  }
+  if (content.body.size() > kMaxBodyBytes) {
+    return set_error(error_out, "message body exceeds 64 KiB limit");
+  }
+  if (content.kind == MessageContentKind::Media && content.attachments.empty()) {
+    return set_error(error_out, "media message must contain at least one attachment");
+  }
+  if ((content.kind == MessageContentKind::Text ||
+       content.kind == MessageContentKind::Markdown ||
+       content.kind == MessageContentKind::SystemNotice) &&
+      content.body.empty() && content.attachments.empty()) {
+    return set_error(error_out, "message body and attachments cannot both be empty");
+  }
+  if (!content.reply_to_message_id.empty()) {
+    const auto parsed = identity::PrefixedUuidV7::parse(content.reply_to_message_id);
+    if (!parsed.has_value() || parsed->prefix() != identity::EntityPrefix::Message) {
+      return set_error(error_out, "reply_to_message_id must be a valid m_<uuidv7>");
+    }
+  }
+  if (content.client_msg_id.size() > kMaxClientMsgIdBytes) {
+    return set_error(error_out, "client_msg_id exceeds 64 bytes");
+  }
+  if (content.attachments.size() > kMaxAttachments) {
+    return set_error(error_out, "attachment count exceeds maximum of 16");
+  }
+  for (const auto& att : content.attachments) {
+    if (!media::is_valid_sha256_hex(att.sha256_hex)) {
+      return set_error(error_out, "attachment sha256_hex must be 64 lowercase hex characters");
+    }
+    if (!is_safe_filename(att.filename)) {
+      return set_error(error_out, "attachment filename is empty, too long, or contains unsafe characters");
+    }
+    if (att.mime_type.size() > kMaxMimeTypeBytes) {
+      return set_error(error_out, "attachment mime_type exceeds 128 bytes");
+    }
+  }
+  if (content.mentions.size() > kMaxMentions) {
+    return set_error(error_out, "mention count exceeds maximum of 64");
+  }
+  for (const auto& mention : content.mentions) {
+    const auto parsed = identity::PrefixedUuidV7::parse(mention.principal_id);
+    if (!parsed.has_value() ||
+        (parsed->prefix() != identity::EntityPrefix::User &&
+         parsed->prefix() != identity::EntityPrefix::Guest)) {
+      return set_error(error_out, "mention principal_id must be a valid u_<uuidv7> or g_<uuidv7>");
+    }
+    if (mention.display_label.size() > 128U) {
+      return set_error(error_out, "mention display_label exceeds 128 bytes");
+    }
+  }
+  return true;
+}
+
+std::optional<std::vector<uint8_t>> MessageContentCodec::encode(
+    const StructuredMessageContent& content,
+    std::string* error_out) {
+  if (!validate(content, error_out)) {
+    return std::nullopt;
+  }
+
+  teleneko::proto::content::MessageContentPayload pb;
+  pb.set_content_version(content.content_version);
+  pb.set_kind(static_cast<teleneko::proto::content::MessageContentKind>(content.kind));
+  pb.set_body(content.body);
+  pb.set_reply_to_message_id(content.reply_to_message_id);
+  pb.set_client_msg_id(content.client_msg_id);
+  pb.set_client_sent_at_ms(content.client_sent_at_ms);
+
+  for (const auto& att : content.attachments) {
+    auto* out_att = pb.add_attachments();
+    out_att->set_sha256_hex(att.sha256_hex);
+    out_att->set_file_key(att.file_key.data(), att.file_key.size());
+    out_att->set_file_nonce(att.file_nonce.data(), att.file_nonce.size());
+    out_att->set_filename(att.filename);
+    out_att->set_mime_type(att.mime_type);
+    out_att->set_size_bytes(att.size_bytes);
+    out_att->set_width(att.width);
+    out_att->set_height(att.height);
+  }
+  for (const auto& mention : content.mentions) {
+    auto* out_m = pb.add_mentions();
+    out_m->set_principal_id(mention.principal_id);
+    out_m->set_display_label(mention.display_label);
+  }
+
+  std::string serialized;
+  if (!pb.SerializeToString(&serialized)) {
+    set_error(error_out, "failed to serialize MessageContentPayload protobuf");
+    return std::nullopt;
+  }
+  return std::vector<uint8_t>(serialized.begin(), serialized.end());
+}
+
+std::optional<StructuredMessageContent> MessageContentCodec::decode(
+    std::span<const uint8_t> bytes,
+    std::string* error_out) {
+  teleneko::proto::content::MessageContentPayload pb;
+  if (bytes.size() > static_cast<size_t>(1024U * 1024U)) {
+    set_error(error_out, "encoded MessageContentPayload exceeds 1 MiB safety cap");
+    return std::nullopt;
+  }
+  if (!pb.ParseFromArray(bytes.data(), static_cast<int>(bytes.size()))) {
+    set_error(error_out, "failed to parse MessageContentPayload protobuf");
+    return std::nullopt;
+  }
+
+  StructuredMessageContent out;
+  out.content_version = pb.content_version();
+  out.kind = static_cast<MessageContentKind>(pb.kind());
+  out.body = pb.body();
+  out.reply_to_message_id = pb.reply_to_message_id();
+  out.client_msg_id = pb.client_msg_id();
+  out.client_sent_at_ms = pb.client_sent_at_ms();
+
+  out.attachments.reserve(static_cast<size_t>(pb.attachments_size()));
+  for (const auto& att : pb.attachments()) {
+    if (att.file_key().size() != 32U || att.file_nonce().size() != 24U) {
+      set_error(error_out, "attachment file_key must be 32 bytes and file_nonce must be 24 bytes");
+      return std::nullopt;
+    }
+    MediaAttachment item;
+    item.sha256_hex = att.sha256_hex();
+    std::memcpy(item.file_key.data(), att.file_key().data(), 32U);
+    std::memcpy(item.file_nonce.data(), att.file_nonce().data(), 24U);
+    item.filename = att.filename();
+    item.mime_type = att.mime_type();
+    item.size_bytes = att.size_bytes();
+    item.width = att.width();
+    item.height = att.height();
+    out.attachments.push_back(std::move(item));
+  }
+
+  out.mentions.reserve(static_cast<size_t>(pb.mentions_size()));
+  for (const auto& mention : pb.mentions()) {
+    out.mentions.push_back(MessageMentionInfo{
+        .principal_id = mention.principal_id(),
+        .display_label = mention.display_label(),
+    });
+  }
+
+  if (!validate(out, error_out)) {
+    return std::nullopt;
+  }
+  return out;
+}
+
+}  // namespace teleneko::shared::protocol

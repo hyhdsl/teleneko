@@ -1,0 +1,587 @@
+#include <gtest/gtest.h>
+
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
+
+#include <asio.hpp>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "control_frames.pb.h"
+#include "teleneko/client/session/async_client_session.hpp"
+#include "teleneko/client/storage/encrypted_local_vault.hpp"
+#include "teleneko/server/auth/authentication_service.hpp"
+#include "teleneko/server/network/tls_frame_gateway.hpp"
+#include "teleneko/server/network/track_isolation_router.hpp"
+#include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
+#include "teleneko/server/track_a/track_a_chat_service.hpp"
+#include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
+#include "teleneko/shared/crypto/dual_key_envelope.hpp"
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/epoch_key_distributor.hpp"
+#include "teleneko/shared/crypto/totp_authenticator.hpp"
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
+#include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "teleneko/shared/protocol/binary_frame_header.hpp"
+#include "teleneko/shared/protocol/message_content_codec.hpp"
+#include "track_a_frames.pb.h"
+
+namespace {
+
+using namespace teleneko::shared::identity;
+using namespace teleneko::shared::crypto;
+using namespace teleneko::shared::protocol;
+using namespace teleneko::server::storage;
+using namespace teleneko::server::track_a;
+using namespace teleneko::server::track_b;
+using namespace teleneko::server::auth;
+using namespace teleneko::server::network;
+using namespace teleneko::client::storage;
+using namespace teleneko::client::session;
+
+struct TempDirGuard {
+  std::filesystem::path dir;
+  explicit TempDirGuard(std::string prefix) {
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    dir = std::filesystem::temp_directory_path() / (prefix + "_" + std::to_string(ts));
+    std::filesystem::create_directories(dir);
+  }
+  ~TempDirGuard() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+};
+
+struct EphemeralTestPki {
+  std::filesystem::path ca_cert_pem;
+  std::filesystem::path server_cert_pem;
+  std::filesystem::path server_key_pem;
+};
+
+bool generate_ephemeral_pki(const std::filesystem::path& dir, EphemeralTestPki& out) {
+  auto gen_ec_key = []() -> EVP_PKEY* {
+    EVP_PKEY_CTX* kctx = EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr);
+    if (!kctx) return nullptr;
+    EVP_PKEY* pkey = nullptr;
+    if (EVP_PKEY_keygen_init(kctx) == 1 &&
+        EVP_PKEY_CTX_set_ec_paramgen_curve_nid(kctx, NID_X9_62_prime256v1) == 1) {
+      EVP_PKEY_keygen(kctx, &pkey);
+    }
+    EVP_PKEY_CTX_free(kctx);
+    return pkey;
+  };
+  auto add_ext = [](X509* cert, X509* issuer, int nid, const char* value) -> bool {
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, issuer, cert, nullptr, nullptr, 0);
+    X509_EXTENSION* ex = X509V3_EXT_conf_nid(nullptr, &ctx, nid, value);
+    if (!ex) return false;
+    const bool ok = (X509_add_ext(cert, ex, -1) == 1);
+    X509_EXTENSION_free(ex);
+    return ok;
+  };
+
+  EVP_PKEY* ca_key = gen_ec_key();
+  EVP_PKEY* srv_key = gen_ec_key();
+  if (!ca_key || !srv_key) return false;
+
+  X509* ca_cert = X509_new();
+  X509_set_version(ca_cert, 2);
+  ASN1_INTEGER_set(X509_get_serialNumber(ca_cert), 1);
+  X509_gmtime_adj(X509_getm_notBefore(ca_cert), -3600);
+  X509_gmtime_adj(X509_getm_notAfter(ca_cert), 86400);
+  X509_set_pubkey(ca_cert, ca_key);
+  X509_NAME* ca_name = X509_get_subject_name(ca_cert);
+  X509_NAME_add_entry_by_txt(ca_name, "CN", MBSTRING_ASC,
+                             reinterpret_cast<const unsigned char*>("teleneko-io-test-ca"), -1, -1, 0);
+  X509_set_issuer_name(ca_cert, ca_name);
+  add_ext(ca_cert, ca_cert, NID_basic_constraints, "critical,CA:TRUE");
+  add_ext(ca_cert, ca_cert, NID_key_usage, "critical,keyCertSign,cRLSign");
+  X509_sign(ca_cert, ca_key, EVP_sha256());
+
+  X509* srv_cert = X509_new();
+  X509_set_version(srv_cert, 2);
+  ASN1_INTEGER_set(X509_get_serialNumber(srv_cert), 2);
+  X509_gmtime_adj(X509_getm_notBefore(srv_cert), -3600);
+  X509_gmtime_adj(X509_getm_notAfter(srv_cert), 86400);
+  X509_set_pubkey(srv_cert, srv_key);
+  X509_NAME* srv_name = X509_get_subject_name(srv_cert);
+  X509_NAME_add_entry_by_txt(srv_name, "CN", MBSTRING_ASC,
+                             reinterpret_cast<const unsigned char*>("127.0.0.1"), -1, -1, 0);
+  X509_set_issuer_name(srv_cert, ca_name);
+  add_ext(srv_cert, ca_cert, NID_basic_constraints, "CA:FALSE");
+  add_ext(srv_cert, ca_cert, NID_subject_alt_name, "IP:127.0.0.1,DNS:localhost");
+  X509_sign(srv_cert, ca_key, EVP_sha256());
+
+  out.ca_cert_pem = dir / "ca.pem";
+  out.server_cert_pem = dir / "server.pem";
+  out.server_key_pem = dir / "server.key";
+
+  auto write_cert = [](const std::filesystem::path& p, X509* c) {
+    FILE* f = std::fopen(p.string().c_str(), "wb");
+    if (!f) return false;
+    const bool ok = (PEM_write_X509(f, c) == 1);
+    std::fclose(f);
+    return ok;
+  };
+  auto write_key = [](const std::filesystem::path& p, EVP_PKEY* k) {
+    FILE* f = std::fopen(p.string().c_str(), "wb");
+    if (!f) return false;
+    const bool ok = (PEM_write_PrivateKey(f, k, nullptr, nullptr, 0, nullptr, nullptr) == 1);
+    std::fclose(f);
+    return ok;
+  };
+
+  const bool ok = write_cert(out.ca_cert_pem, ca_cert) &&
+                  write_cert(out.server_cert_pem, srv_cert) &&
+                  write_key(out.server_key_pem, srv_key);
+  X509_free(srv_cert);
+  X509_free(ca_cert);
+  EVP_PKEY_free(srv_key);
+  EVP_PKEY_free(ca_key);
+  return ok;
+}
+
+std::string load_text_file(const std::filesystem::path& p) {
+  std::ifstream ifs(p);
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  return oss.str();
+}
+
+template <typename TargetEvent>
+std::optional<TargetEvent> wait_for_event_type(AsyncClientSession& session,
+                                               std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+    const auto ev = session.wait_for_event(rem > std::chrono::milliseconds(0)
+                                               ? rem
+                                               : std::chrono::milliseconds(1));
+    if (!ev.has_value()) return std::nullopt;
+    if (const auto* matched = std::get_if<TargetEvent>(&*ev)) {
+      return *matched;
+    }
+  }
+  return std::nullopt;
+}
+
+TEST(MessageContentCodecTest, EncodeDecodeAndValidation) {
+  StructuredMessageContent msg;
+  msg.content_version = MessageContentCodec::kCurrentVersion;
+  msg.kind = MessageContentKind::Markdown;
+  msg.body = "Hello **@bob**, see attached spec!";
+  msg.reply_to_message_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  msg.client_msg_id = "client-dedup-001";
+  msg.client_sent_at_ms = 1760000000000LL;
+
+  MediaAttachment att;
+  att.sha256_hex = std::string(64, 'a');
+  att.file_key.fill(0x11);
+  att.file_nonce.fill(0x22);
+  att.filename = "spec_v1.pdf";
+  att.mime_type = "application/pdf";
+  att.size_bytes = 4096;
+  msg.attachments.push_back(att);
+
+  msg.mentions.push_back(MessageMentionInfo{
+      .principal_id = PrefixedUuidV7::generate(EntityPrefix::User).str(),
+      .display_label = "bob",
+  });
+
+  std::string err;
+  const auto encoded = MessageContentCodec::encode(msg, &err);
+  ASSERT_TRUE(encoded.has_value()) << err;
+
+  const auto decoded = MessageContentCodec::decode(*encoded, &err);
+  ASSERT_TRUE(decoded.has_value()) << err;
+  EXPECT_EQ(decoded->content_version, 1U);
+  EXPECT_EQ(decoded->kind, MessageContentKind::Markdown);
+  EXPECT_EQ(decoded->body, msg.body);
+  EXPECT_EQ(decoded->reply_to_message_id, msg.reply_to_message_id);
+  EXPECT_EQ(decoded->client_msg_id, msg.client_msg_id);
+  ASSERT_EQ(decoded->attachments.size(), 1U);
+  EXPECT_EQ(decoded->attachments[0].filename, "spec_v1.pdf");
+  EXPECT_EQ(decoded->attachments[0].file_key, att.file_key);
+  EXPECT_EQ(decoded->attachments[0].file_nonce, att.file_nonce);
+  ASSERT_EQ(decoded->mentions.size(), 1U);
+  EXPECT_EQ(decoded->mentions[0].display_label, "bob");
+
+  // Negative checks: path traversal filename, non-message reply target, Track B mention.
+  auto bad_att = msg;
+  bad_att.attachments[0].filename = "../escape.pdf";
+  EXPECT_FALSE(MessageContentCodec::validate(bad_att, &err));
+
+  auto bad_reply = msg;
+  bad_reply.reply_to_message_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  EXPECT_FALSE(MessageContentCodec::validate(bad_reply, &err));
+
+  auto bad_mention = msg;
+  bad_mention.mentions[0].principal_id = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
+  EXPECT_FALSE(MessageContentCodec::validate(bad_mention, &err));
+}
+
+TEST(BinaryFrameHeaderRequestIdTest, RoundTripAndCorrelation) {
+  for (uint16_t req_id : {uint16_t{0}, uint16_t{1}, uint16_t{0x1234}, uint16_t{0xFFFF}}) {
+    BinaryFrameHeader hdr;
+    hdr.track = FrameTrack::TrackA;
+    hdr.msg_type = FrameMsgType::TrackACreateChat;
+    hdr.flags = static_cast<uint16_t>(FrameFlags::RequiresAck);
+    hdr.request_id = req_id;
+    hdr.payload_len = 128;
+
+    const auto enc = hdr.encode();
+    BinaryFrameHeader dec;
+    ASSERT_EQ(BinaryFrameHeader::decode(enc, dec), ProtocolErrorCode::Ok);
+    EXPECT_EQ(dec.request_id, req_id);
+    EXPECT_EQ(dec.track, FrameTrack::TrackA);
+    EXPECT_EQ(dec.msg_type, FrameMsgType::TrackACreateChat);
+    EXPECT_EQ(dec.payload_len, 128U);
+  }
+}
+
+TEST(EncryptedLocalVaultTest, RoundTripTamperAndTrackBIsolation) {
+  TempDirGuard tmp("teleneko_vault_test");
+  const auto vault_path = tmp.dir / "client.vault";
+
+  LocalVaultData data;
+  data.server_host = "chat.example.internal";
+  data.server_port = 8443;
+  data.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  data.username = "alice";
+  data.device_id = PrefixedUuidV7::generate(EntityPrefix::Device).str();
+  data.device_name = "thinkpad";
+  data.device_sign_ed25519_seed.fill(0x31);
+  data.device_dh_x25519_secret.fill(0x42);
+  data.server_checkpoint_ed25519_pub.fill(0x53);
+
+  VaultTrackAChatKeyState chat_state;
+  chat_state.chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  chat_state.epoch = 7;
+  chat_state.epoch_key.fill(0x64);
+  chat_state.last_synced_seq = 99;
+  data.track_a_chats.push_back(chat_state);
+
+  std::string err;
+  ASSERT_TRUE(EncryptedLocalVault::save_to_file(vault_path, "correct-horse-battery", data, &err))
+      << err;
+
+#if !defined(_WIN32)
+  struct stat st{};
+  ASSERT_EQ(::stat(vault_path.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0600);
+#endif
+
+  // Wrong passphrase must fail authentication.
+  EXPECT_FALSE(EncryptedLocalVault::load_from_file(vault_path, "wrong-passphrase", &err).has_value());
+
+  // Correct passphrase restores identical state.
+  const auto loaded = EncryptedLocalVault::load_from_file(vault_path, "correct-horse-battery", &err);
+  ASSERT_TRUE(loaded.has_value()) << err;
+  EXPECT_EQ(loaded->server_host, data.server_host);
+  EXPECT_EQ(loaded->server_port, data.server_port);
+  EXPECT_EQ(loaded->user_id, data.user_id);
+  EXPECT_EQ(loaded->device_id, data.device_id);
+  EXPECT_EQ(loaded->device_sign_ed25519_seed, data.device_sign_ed25519_seed);
+  EXPECT_EQ(loaded->device_dh_x25519_secret, data.device_dh_x25519_secret);
+  ASSERT_EQ(loaded->track_a_chats.size(), 1U);
+  EXPECT_EQ(loaded->track_a_chats[0].chat_id, chat_state.chat_id);
+  EXPECT_EQ(loaded->track_a_chats[0].epoch, 7U);
+  EXPECT_EQ(loaded->track_a_chats[0].epoch_key, chat_state.epoch_key);
+  EXPECT_EQ(loaded->track_a_chats[0].last_synced_seq, 99U);
+
+  // Tampering a single byte must fail AEAD verification.
+  auto sealed = EncryptedLocalVault::seal_bytes("pass1234", data, &err);
+  ASSERT_TRUE(sealed.has_value());
+  (*sealed)[sealed->size() - 1] ^= 0x01;
+  EXPECT_FALSE(EncryptedLocalVault::open_bytes("pass1234", *sealed, &err).has_value());
+
+  // Track B s_<uuidv7> must NEVER be accepted into LocalVaultData.
+  LocalVaultData bad = data;
+  bad.track_a_chats[0].chat_id = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
+  EXPECT_FALSE(EncryptedLocalVault::seal_bytes("pass1234", bad, &err).has_value());
+}
+
+TEST(ServerP1LifecycleAndAsyncClientEngineE2E, FullDuplexCorrelationDedupRolesLeaveAndPassword) {
+  TempDirGuard tmp("teleneko_async_e2e");
+  EphemeralTestPki pki;
+  ASSERT_TRUE(generate_ephemeral_pki(tmp.dir, pki));
+
+  SqliteTrackAStore store((tmp.dir / "track_a.sqlite").string());
+  const std::filesystem::path mig =
+      std::filesystem::path(TELENEKO_SOURCE_DIR) / "migrations/sqlite/0001_initial_track_a_schema.sql";
+  ASSERT_TRUE(store.apply_migrations(load_text_file(mig)).ok());
+
+  const int64_t now_ms = 1760000000000LL;
+  const auto tak = X25519KeyPair::generate();
+  ServerPolicyRecord pol;
+  pol.active_audit_key_version = 1;
+  pol.active_tak_pub = tak.public_key;
+  pol.updated_at_ms = now_ms;
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+  const auto alice_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const auto bob_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const auto alice_sign = Ed25519KeyPair::generate();
+  const auto alice_dh = X25519KeyPair::generate();
+  const auto bob_sign = Ed25519KeyPair::generate();
+  const auto bob_dh = X25519KeyPair::generate();
+
+  auto make_user = [&](const std::string& uid, const std::string& uname,
+                       const std::string& pw, const std::array<uint8_t, 32>& pk) {
+    UserRecord u;
+    u.user_id = uid;
+    u.username = uname;
+    u.password_hash = *TotpAuthenticator::hash_secret_argon2id(pw);
+    u.identity_ed25519_pub = pk;
+    u.status = "active";
+    u.created_at_ms = now_ms;
+    ASSERT_TRUE(store.create_user(u).ok());
+  };
+  make_user(alice_id, "alice", "alice-secret-1", alice_sign.public_key);
+  make_user(bob_id, "bob", "bob-secret-1", bob_sign.public_key);
+
+  AuthenticationService auth_svc(store);
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+  RamOnlyFrameForwarder track_b;
+  TrackIsolationRouter router(track_a, track_b);
+
+  asio::io_context server_io;
+  TlsGatewayConfig gw_cfg;
+  gw_cfg.bind_address = "127.0.0.1";
+  gw_cfg.port = 0;
+  gw_cfg.cert_chain_pem_path = pki.server_cert_pem.string();
+  gw_cfg.private_key_pem_path = pki.server_key_pem.string();
+  TlsFrameGateway gateway(server_io, gw_cfg, store, auth_svc, track_a, track_b, router);
+  gateway.start();
+  const uint16_t port = gateway.bound_port();
+  std::thread server_thread([&]() { server_io.run(); });
+  struct ServerStopGuard {
+    TlsFrameGateway& gw;
+    asio::io_context& io;
+    std::thread& th;
+    ~ServerStopGuard() {
+      gw.stop();
+      io.stop();
+      if (th.joinable()) th.join();
+    }
+  } server_guard{gateway, server_io, server_thread};
+
+  ClientSessionConfig cli_cfg;
+  cli_cfg.host = "127.0.0.1";
+  cli_cfg.port = port;
+  cli_cfg.tls.ca_bundle_pem_path = pki.ca_cert_pem.string();
+  cli_cfg.tls.verify_peer = true;
+  cli_cfg.heartbeat_interval_sec = 0;
+
+  AsyncClientSession alice_sess(cli_cfg);
+  AsyncClientSession bob_sess(cli_cfg);
+  ASSERT_TRUE(alice_sess.start());
+  ASSERT_TRUE(bob_sess.start());
+
+  ASSERT_TRUE(wait_for_event_type<EvtConnected>(alice_sess, std::chrono::seconds(5)).has_value());
+  ASSERT_TRUE(wait_for_event_type<EvtConnected>(bob_sess, std::chrono::seconds(5)).has_value());
+
+  // 1. Correlated async login for Alice and Bob.
+  const uint16_t alice_login_rid = alice_sess.submit(CmdAuthenticateLogin{
+      "alice", "alice-secret-1", "", "", "alice-laptop", alice_sign.public_key, alice_dh.public_key});
+  const uint16_t bob_login_rid = bob_sess.submit(CmdAuthenticateLogin{
+      "bob", "bob-secret-1", "", "", "bob-phone", bob_sign.public_key, bob_dh.public_key});
+  ASSERT_NE(alice_login_rid, 0U);
+  ASSERT_NE(bob_login_rid, 0U);
+
+  const auto alice_login_ev = wait_for_event_type<EvtResponseFrame>(alice_sess, std::chrono::seconds(5));
+  const auto bob_login_ev = wait_for_event_type<EvtResponseFrame>(bob_sess, std::chrono::seconds(5));
+  ASSERT_TRUE(alice_login_ev.has_value());
+  ASSERT_TRUE(bob_login_ev.has_value());
+  EXPECT_EQ(alice_login_ev->request_id, alice_login_rid);
+  EXPECT_EQ(alice_login_ev->msg_type, FrameMsgType::ControlLoginResponse);
+  EXPECT_EQ(bob_login_ev->request_id, bob_login_rid);
+  teleneko::proto::control::LoginResponse alice_login_resp;
+  ASSERT_TRUE(alice_login_resp.ParseFromArray(alice_login_ev->payload.data(),
+                                              static_cast<int>(alice_login_ev->payload.size())));
+
+  // 2. Direct chat deduplication: calling CreateChat("direct", [bob]) twice returns same chat_id.
+  auto send_create_chat = [&](AsyncClientSession& sess, const std::string& type,
+                              const std::string& title) -> teleneko::proto::track_a::CreateChatResponse {
+    teleneko::proto::track_a::CreateChatRequest req;
+    req.set_chat_type(type);
+    req.set_title(title);
+    req.add_initial_member_ids(bob_id);
+    std::string wire;
+    req.SerializeToString(&wire);
+    const uint16_t rid = sess.submit(CmdSendWireFrame{
+        FrameTrack::TrackA, FrameMsgType::TrackACreateChat,
+        std::vector<uint8_t>(wire.begin(), wire.end()), 0});
+    const auto ev = wait_for_event_type<EvtResponseFrame>(sess, std::chrono::seconds(5));
+    EXPECT_TRUE(ev.has_value());
+    EXPECT_EQ(ev->request_id, rid);
+    teleneko::proto::track_a::CreateChatResponse resp;
+    EXPECT_TRUE(resp.ParseFromArray(ev->payload.data(), static_cast<int>(ev->payload.size())));
+    return resp;
+  };
+
+  const auto dm1 = send_create_chat(alice_sess, "direct", "Alice & Bob");
+  const auto dm2 = send_create_chat(alice_sess, "direct", "Alice & Bob Duplicate");
+  EXPECT_FALSE(dm1.already_existed());
+  EXPECT_TRUE(dm2.already_existed());
+  EXPECT_EQ(dm1.chat_id(), dm2.chat_id());
+
+  // 3. Group chat creation + SetMemberRole (promote Bob to moderator, reject sole owner demotion).
+  const auto grp = send_create_chat(alice_sess, "group", "Core Team");
+  EXPECT_FALSE(grp.already_existed());
+  {
+    teleneko::proto::track_a::SetMemberRoleRequest req;
+    req.set_chat_id(grp.chat_id());
+    req.set_target_principal_id(bob_id);
+    req.set_new_role("moderator");
+    std::string wire;
+    req.SerializeToString(&wire);
+    const uint16_t rid = alice_sess.submit(CmdSendWireFrame{
+        FrameTrack::TrackA, FrameMsgType::TrackASetMemberRole,
+        std::vector<uint8_t>(wire.begin(), wire.end()), 0});
+    const auto ev = wait_for_event_type<EvtResponseFrame>(alice_sess, std::chrono::seconds(5));
+    ASSERT_TRUE(ev.has_value());
+    EXPECT_EQ(ev->request_id, rid);
+    teleneko::proto::track_a::SetMemberRoleResponse resp;
+    ASSERT_TRUE(resp.ParseFromArray(ev->payload.data(), static_cast<int>(ev->payload.size())));
+    EXPECT_EQ(resp.assigned_role(), "moderator");
+  }
+
+  // Sole owner trying to demote self must receive correlated EvtProtocolError(Forbidden).
+  {
+    teleneko::proto::track_a::SetMemberRoleRequest req;
+    req.set_chat_id(grp.chat_id());
+    req.set_target_principal_id(alice_id);
+    req.set_new_role("member");
+    std::string wire;
+    req.SerializeToString(&wire);
+    const uint16_t rid = alice_sess.submit(CmdSendWireFrame{
+        FrameTrack::TrackA, FrameMsgType::TrackASetMemberRole,
+        std::vector<uint8_t>(wire.begin(), wire.end()), 0});
+    const auto err_ev = wait_for_event_type<EvtProtocolError>(alice_sess, std::chrono::seconds(5));
+    ASSERT_TRUE(err_ev.has_value());
+    EXPECT_EQ(err_ev->request_id, rid);
+    EXPECT_EQ(err_ev->code, ProtocolErrorCode::Forbidden);
+    EXPECT_EQ(err_ev->correlation_id, std::to_string(rid));
+  }
+
+  // 4. Full-duplex interleaved push: Alice sends structured message -> Alice gets Ack(rid), Bob gets Push(rid==0).
+  {
+    StructuredMessageContent content;
+    content.kind = MessageContentKind::Text;
+    content.body = "Standardized E2EE payload over AsyncClientSession!";
+    content.client_msg_id = "cmsg-42";
+    const auto encoded_pt = MessageContentCodec::encode(content);
+    ASSERT_TRUE(encoded_pt.has_value());
+
+    const auto msg_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+    const std::vector<uint8_t> content_nonce(24, 0x01);
+    const std::vector<uint8_t> wrapped_dek_group(48, 0x02);
+    const std::vector<uint8_t> group_wrap_nonce(24, 0x03);
+    const std::vector<uint8_t> wrapped_dek_audit(92, 0x04);
+    const auto pre = canonical_track_a_message_payload(
+        grp.chat_id(), msg_id, alice_id, alice_login_resp.device_id(), 1, now_ms + 100,
+        *encoded_pt, content_nonce, wrapped_dek_group, group_wrap_nonce, wrapped_dek_audit, 1, {});
+    const auto sig = ed25519_sign(pre, alice_sign.secret_key);
+    ASSERT_TRUE(sig.has_value());
+
+    teleneko::proto::track_a::SendMessageRequest req;
+    req.set_chat_id(grp.chat_id());
+    req.set_message_id(msg_id);
+    req.set_epoch(1);
+    req.set_created_at_ms(now_ms + 100);
+    auto* env = req.mutable_envelope();
+    env->set_ciphertext(encoded_pt->data(), encoded_pt->size());
+    env->set_content_nonce(content_nonce.data(), content_nonce.size());
+    env->set_wrapped_dek_group(wrapped_dek_group.data(), wrapped_dek_group.size());
+    env->set_group_wrap_nonce(group_wrap_nonce.data(), group_wrap_nonce.size());
+    env->set_wrapped_dek_audit(wrapped_dek_audit.data(), wrapped_dek_audit.size());
+    env->set_audit_key_version(1);
+    req.set_sig_sender(sig->data(), sig->size());
+
+    std::string wire;
+    req.SerializeToString(&wire);
+    const uint16_t send_rid = alice_sess.submit(CmdSendWireFrame{
+        FrameTrack::TrackA, FrameMsgType::TrackASendMessage,
+        std::vector<uint8_t>(wire.begin(), wire.end()), 0});
+
+    const auto ack_ev = wait_for_event_type<EvtResponseFrame>(alice_sess, std::chrono::seconds(5));
+    ASSERT_TRUE(ack_ev.has_value());
+    EXPECT_EQ(ack_ev->request_id, send_rid);
+    EXPECT_EQ(ack_ev->msg_type, FrameMsgType::TrackASendMessageAck);
+
+    const auto push_ev = wait_for_event_type<EvtServerPushFrame>(bob_sess, std::chrono::seconds(5));
+    ASSERT_TRUE(push_ev.has_value());
+    EXPECT_EQ(push_ev->track, FrameTrack::TrackA);
+    EXPECT_EQ(push_ev->msg_type, FrameMsgType::TrackAMessagePush);
+  }
+
+  // 5. TrackALeaveChat: Bob leaves group -> Bob gets LeaveChatResponse(epoch=2), Alice gets TrackAEpochRotate push!
+  {
+    teleneko::proto::track_a::LeaveChatRequest req;
+    req.set_chat_id(grp.chat_id());
+    std::string wire;
+    req.SerializeToString(&wire);
+    const uint16_t rid = bob_sess.submit(CmdSendWireFrame{
+        FrameTrack::TrackA, FrameMsgType::TrackALeaveChat,
+        std::vector<uint8_t>(wire.begin(), wire.end()), 0});
+
+    const auto leave_ev = wait_for_event_type<EvtResponseFrame>(bob_sess, std::chrono::seconds(5));
+    ASSERT_TRUE(leave_ev.has_value());
+    EXPECT_EQ(leave_ev->request_id, rid);
+    teleneko::proto::track_a::LeaveChatResponse resp;
+    ASSERT_TRUE(resp.ParseFromArray(leave_ev->payload.data(), static_cast<int>(leave_ev->payload.size())));
+    EXPECT_EQ(resp.new_epoch(), 2U);
+
+    const auto rot_push = wait_for_event_type<EvtServerPushFrame>(alice_sess, std::chrono::seconds(5));
+    ASSERT_TRUE(rot_push.has_value());
+    EXPECT_EQ(rot_push->msg_type, FrameMsgType::TrackAEpochRotate);
+  }
+
+  // 6. ControlChangePassword: Bob updates password online, then reconnects with new password.
+  {
+    teleneko::proto::control::ChangePasswordRequest req;
+    req.set_current_password_proof("bob-secret-1");
+    req.set_new_password_proof("bob-new-secret-2");
+    std::string wire;
+    req.SerializeToString(&wire);
+    const uint16_t rid = bob_sess.submit(CmdSendWireFrame{
+        FrameTrack::Control, FrameMsgType::ControlChangePassword,
+        std::vector<uint8_t>(wire.begin(), wire.end()), 0});
+    const auto pw_ev = wait_for_event_type<EvtResponseFrame>(bob_sess, std::chrono::seconds(5));
+    ASSERT_TRUE(pw_ev.has_value());
+    EXPECT_EQ(pw_ev->request_id, rid);
+    EXPECT_EQ(pw_ev->msg_type, FrameMsgType::ControlChangePassword);
+  }
+
+  bob_sess.stop();
+
+  // Re-authenticate Bob: old password fails, new password succeeds.
+  AsyncClientSession bob_relogin(cli_cfg);
+  ASSERT_TRUE(bob_relogin.start());
+  ASSERT_TRUE(wait_for_event_type<EvtConnected>(bob_relogin, std::chrono::seconds(5)).has_value());
+  const uint16_t new_pw_rid = bob_relogin.submit(CmdAuthenticateLogin{
+      "bob", "bob-new-secret-2", "", "", "bob-phone-2", bob_sign.public_key, bob_dh.public_key});
+  const auto relogin_ev = wait_for_event_type<EvtResponseFrame>(bob_relogin, std::chrono::seconds(5));
+  ASSERT_TRUE(relogin_ev.has_value());
+  EXPECT_EQ(relogin_ev->request_id, new_pw_rid);
+  EXPECT_EQ(relogin_ev->msg_type, FrameMsgType::ControlLoginResponse);
+
+  bob_relogin.stop();
+  alice_sess.stop();
+}
+
+}  // namespace

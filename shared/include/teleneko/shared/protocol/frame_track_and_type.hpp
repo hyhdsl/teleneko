@@ -39,6 +39,7 @@ enum class FrameMsgType : uint16_t {
   ControlDeviceRevoke = 0x0006,        ///< Explicit device revocation command/notification.
   ControlHeartbeat = 0x0007,           ///< Keepalive ping/pong frame.
   ControlLookupUserDevices = 0x0008,   ///< Lookup active device public keys for a registered user.
+  ControlChangePassword = 0x0009,      ///< Authenticated registered user self-service password change.
 
   // Track A (0x0100..0x01FF)
   TrackASendMessage = 0x0100,          ///< Submit an encrypted Track A message.
@@ -62,6 +63,8 @@ enum class FrameMsgType : uint16_t {
   TrackAInviteMember = 0x0112,         ///< Invite/add a principal to a Track A chat.
   TrackAKickMember = 0x0113,           ///< Kick a member, rotate epoch, and push TrackAEpochRotate.
   TrackAReadCursorUpdate = 0x0114,     ///< Monotonically advance caller's `last_read_seq` in a chat.
+  TrackALeaveChat = 0x0115,            ///< Voluntary member departure from a Track A chat (rotates epoch).
+  TrackASetMemberRole = 0x0116,        ///< Promote or demote a Track A chat member's RBAC role.
 
   // Track B (0x0200..0x02FF)
   TrackBSessionOffer = 0x0200,         ///< Initiate 1:1 online Track B ephemeral session.

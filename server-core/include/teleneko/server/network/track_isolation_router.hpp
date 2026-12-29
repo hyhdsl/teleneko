@@ -109,7 +109,8 @@ class TrackIsolationRouter {
    */
   static RoutedFrameResponse make_error(shared::protocol::ProtocolErrorCode code,
                                         std::string_view message,
-                                        bool disconnect = false);
+                                        bool disconnect = false,
+                                        uint16_t request_id = 0);
 
   /**
    * @brief Registers a Track A online fan-out callback (wired by `TlsFrameGateway`).

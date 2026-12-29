@@ -39,15 +39,17 @@ int64_t now_utc_ms() {
       .count();
 }
 
-// Serializes a 12-byte BinaryFrameHeader followed immediately by its protobuf payload.
+// Serializes a 16-byte BinaryFrameHeader followed immediately by its protobuf payload.
 std::vector<uint8_t> pack_wire_frame(FrameTrack track,
                                      FrameMsgType msg_type,
                                      uint16_t flags,
-                                     const std::vector<uint8_t>& payload) {
+                                     const std::vector<uint8_t>& payload,
+                                     uint16_t request_id = 0) {
   BinaryFrameHeader hdr;
   hdr.track = track;
   hdr.msg_type = msg_type;
   hdr.flags = flags;
+  hdr.request_id = request_id;
   hdr.payload_len = static_cast<uint32_t>(payload.size());
   const auto enc = hdr.encode();
   std::vector<uint8_t> frame;
@@ -328,8 +330,10 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       if (rate_limiter_ &&
           (rate_limiter_->is_blocked(ip_key, now) || rate_limiter_->is_blocked(user_key, now))) {
         const auto err = TrackIsolationRouter::make_error(
-            ProtocolErrorCode::RateLimited, "too many failed authentication attempts", true);
-        queue_write_on_strand(pack_wire_frame(err.track, err.msg_type, 0, err.payload));
+            ProtocolErrorCode::RateLimited, "too many failed authentication attempts", true,
+            hdr.request_id);
+        queue_write_on_strand(
+            pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
         co_return false;
       }
 
@@ -341,8 +345,10 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
           rate_limiter_->record_failure(ip_key, now);
           rate_limiter_->record_failure(user_key, now);
         }
-        const auto err = TrackIsolationRouter::make_error(auth_res.status.code, auth_res.status.message, true);
-        queue_write_on_strand(pack_wire_frame(err.track, err.msg_type, 0, err.payload));
+        const auto err = TrackIsolationRouter::make_error(
+            auth_res.status.code, auth_res.status.message, true, hdr.request_id);
+        queue_write_on_strand(
+            pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
         co_return false;
       }
       if (rate_limiter_) {
@@ -365,7 +371,8 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       std::string wire;
       resp.SerializeToString(&wire);
       queue_write_on_strand(pack_wire_frame(FrameTrack::Control, FrameMsgType::ControlLoginResponse,
-                                            0, std::vector<uint8_t>(wire.begin(), wire.end())));
+                                            0, std::vector<uint8_t>(wire.begin(), wire.end()),
+                                            hdr.request_id));
 
       // Register online device in RAM-only Track B relay with live push callback.
       std::weak_ptr<TlsClientSession> weak_self = shared_from_this();
@@ -419,7 +426,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       resp.SerializeToString(&wire);
       queue_write_on_strand(
           pack_wire_frame(FrameTrack::Control, FrameMsgType::ControlGuestLeaseResponse, 0,
-                          std::vector<uint8_t>(wire.begin(), wire.end())));
+                          std::vector<uint8_t>(wire.begin(), wire.end()), hdr.request_id));
       if (registry_) {
         registry_->add(principal_.principal_id, principal_.device_id, shared_from_this());
         registered_in_online_registry_ = true;
@@ -457,7 +464,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         const auto resp = router_.dispatch(principal_, hdr, payload, now_utc_ms());
         if (resp.has_response) {
           queue_write_on_strand(
-              pack_wire_frame(resp.track, resp.msg_type, 0, resp.payload));
+              pack_wire_frame(resp.track, resp.msg_type, 0, resp.payload, hdr.request_id));
         }
         if (resp.should_disconnect) {
           break;
