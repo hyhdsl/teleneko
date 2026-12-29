@@ -154,7 +154,8 @@ StorageResult<ServerPolicyRecord> MysqlTrackAStore::get_policy() {
   }
   const std::string sql =
       "SELECT guest_enabled, guest_ttl_sec, default_retention_days, max_retention_days, "
-      "active_audit_key_version, active_tak_pub, updated_at_ms FROM server_policies WHERE policy_id=1";
+      "active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit "
+      "FROM server_policies WHERE policy_id=1";
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<ServerPolicyRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
   }
@@ -172,6 +173,7 @@ StorageResult<ServerPolicyRecord> MysqlTrackAStore::get_policy() {
   p.active_audit_key_version = static_cast<uint32_t>(field_u64(row, 4));
   p.active_tak_pub = field_fixed<32>(row, lens, 5);
   p.updated_at_ms = field_i64(row, 6);
+  p.mention_all_daily_limit = static_cast<uint32_t>(field_u64(row, 7));
   return StorageResult<ServerPolicyRecord>::success(std::move(p));
 }
 
@@ -179,16 +181,16 @@ StorageStatus MysqlTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::string sql =
       "INSERT INTO server_policies (policy_id, guest_enabled, guest_ttl_sec, default_retention_days, "
-      "max_retention_days, active_audit_key_version, active_tak_pub, updated_at_ms) VALUES (1," +
+      "max_retention_days, active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit) VALUES (1," +
       std::to_string(p.guest_enabled ? 1 : 0) + "," + std::to_string(p.guest_ttl_sec) + "," +
       std::to_string(p.default_retention_days) + "," + std::to_string(p.max_retention_days) + "," +
       std::to_string(p.active_audit_key_version) + "," +
       quote_blob(p.active_tak_pub.data(), p.active_tak_pub.size()) + "," +
-      std::to_string(p.updated_at_ms) +
+      std::to_string(p.updated_at_ms) + "," + std::to_string(p.mention_all_daily_limit) +
       ") ON DUPLICATE KEY UPDATE guest_enabled=VALUES(guest_enabled), guest_ttl_sec=VALUES(guest_ttl_sec), "
       "default_retention_days=VALUES(default_retention_days), max_retention_days=VALUES(max_retention_days), "
       "active_audit_key_version=VALUES(active_audit_key_version), active_tak_pub=VALUES(active_tak_pub), "
-      "updated_at_ms=VALUES(updated_at_ms)";
+      "updated_at_ms=VALUES(updated_at_ms), mention_all_daily_limit=VALUES(mention_all_daily_limit)";
   return exec_unlocked(sql);
 }
 
@@ -740,10 +742,20 @@ StorageResult<uint64_t> MysqlTrackAStore::append_message(const TrackAMessageReco
       next_seq = field_u64(row, 0);
     }
   }
+  std::string mentions_json = "[";
+  for (size_t i = 0; i < msg.mentioned_principal_ids.size(); ++i) {
+    if (i > 0) mentions_json.push_back(',');
+    mentions_json.push_back('"');
+    mentions_json.append(msg.mentioned_principal_ids[i]);
+    mentions_json.push_back('"');
+  }
+  mentions_json.push_back(']');
+
   const std::string ins =
       "INSERT INTO messages (message_id, chat_id, chat_seq, sender_id, sender_device_id, epoch, "
       "created_at_ms, is_recalled, ciphertext, content_nonce, wrapped_dek_group, group_wrap_nonce, "
-      "wrapped_dek_audit, audit_key_version, sig_sender, merkle_leaf_hash) VALUES (" +
+      "wrapped_dek_audit, audit_key_version, sig_sender, merkle_leaf_hash, "
+      "reply_to_message_id, mentioned_principal_ids_json, mention_all) VALUES (" +
       quote_str_unlocked(msg.message_id) + "," + quote_str_unlocked(msg.chat_id) + "," +
       std::to_string(next_seq) + "," + quote_str_unlocked(msg.sender_id) + "," +
       (msg.sender_device_id.empty() ? "NULL" : quote_str_unlocked(msg.sender_device_id)) + "," +
@@ -755,13 +767,56 @@ StorageResult<uint64_t> MysqlTrackAStore::append_message(const TrackAMessageReco
       quote_blob(msg.wrapped_dek_audit.data(), msg.wrapped_dek_audit.size()) + "," +
       std::to_string(msg.audit_key_version) + "," +
       quote_blob(msg.sig_sender.data(), msg.sig_sender.size()) + "," +
-      quote_blob(msg.merkle_leaf_hash.data(), msg.merkle_leaf_hash.size()) + ")";
+      quote_blob(msg.merkle_leaf_hash.data(), msg.merkle_leaf_hash.size()) + "," +
+      ((msg.reply_to_message_id && !msg.reply_to_message_id->empty())
+           ? quote_str_unlocked(*msg.reply_to_message_id)
+           : "NULL") + "," +
+      quote_str_unlocked(mentions_json) + "," +
+      std::to_string(msg.mention_all ? 1 : 0) + ")";
   if (auto st = exec_unlocked(ins); !st.ok()) {
     (void)exec_unlocked("ROLLBACK");
     return StorageResult<uint64_t>::failure(st.code, st.message);
   }
   (void)exec_unlocked("COMMIT");
   return StorageResult<uint64_t>::success(next_seq);
+}
+
+StorageStatus MysqlTrackAStore::consume_mention_all_quota_atomic(
+    std::string_view chat_id,
+    std::string_view sender_id,
+    int64_t utc_day_index,
+    uint32_t daily_limit,
+    int64_t now_ms) {
+  if (daily_limit == 0) {
+    return StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                "@all mentions are disabled by server policy");
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (conn_ == nullptr) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string ins =
+      "INSERT IGNORE INTO mention_all_daily_usage "
+      "(chat_id, sender_id, utc_day_index, used_count, updated_at_ms) VALUES (" +
+      quote_str_unlocked(chat_id) + "," + quote_str_unlocked(sender_id) + "," +
+      std::to_string(utc_day_index) + ",0," + std::to_string(now_ms) + ")";
+  if (auto st = exec_unlocked(ins); !st.ok()) {
+    return st;
+  }
+  const std::string upd =
+      "UPDATE mention_all_daily_usage SET used_count = used_count + 1, updated_at_ms=" +
+      std::to_string(now_ms) + " WHERE chat_id=" + quote_str_unlocked(chat_id) +
+      " AND sender_id=" + quote_str_unlocked(sender_id) +
+      " AND utc_day_index=" + std::to_string(utc_day_index) +
+      " AND used_count < " + std::to_string(daily_limit);
+  if (mysql_real_query(conn_, upd.data(), static_cast<unsigned long>(upd.size())) != 0) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  if (mysql_affected_rows(conn_) != 1) {
+    return StorageStatus::error(ProtocolErrorCode::RateLimited,
+                                "daily @all mention limit exceeded for this group");
+  }
+  return StorageStatus::success();
 }
 
 StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view chat_id,
@@ -793,7 +848,8 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
       "SELECT m.message_id, m.chat_id, m.chat_seq, m.sender_id, m.sender_device_id, m.epoch, "
       "m.created_at_ms, m.is_recalled, m.ciphertext, m.content_nonce, m.wrapped_dek_group, "
       "m.group_wrap_nonce, m.wrapped_dek_audit, m.audit_key_version, m.sig_sender, m.merkle_leaf_hash, "
-      "r.recall_event_id, r.actor_id, r.actor_role, r.reason_code, r.recalled_at_ms, r.tombstone_sig, r.tombstone_leaf_hash "
+      "r.recall_event_id, r.actor_id, r.actor_role, r.reason_code, r.recalled_at_ms, r.tombstone_sig, r.tombstone_leaf_hash, "
+      "m.reply_to_message_id, m.mentioned_principal_ids_json, m.mention_all "
       "FROM messages m LEFT JOIN recall_events r ON r.target_message_id=m.message_id "
       "WHERE m.chat_id=" + quote_str_unlocked(chat_id) + " AND m.chat_seq > " +
       std::to_string(after_chat_seq) + " AND m.created_at_ms >= " +
@@ -825,6 +881,22 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
     m.audit_key_version = static_cast<uint32_t>(field_u64(row, 13));
     m.sig_sender = field_fixed<64>(row, lens, 14);
     m.merkle_leaf_hash = field_fixed<32>(row, lens, 15);
+    if (row[23] != nullptr) {
+      m.reply_to_message_id = field_str(row, lens, 23);
+    }
+    if (row[24] != nullptr) {
+      const std::string mj = field_str(row, lens, 24);
+      size_t pos = 0;
+      while ((pos = mj.find('"', pos)) != std::string::npos) {
+        const size_t end = mj.find('"', pos + 1U);
+        if (end == std::string::npos) break;
+        if (end > pos + 1U) {
+          m.mentioned_principal_ids.push_back(mj.substr(pos + 1U, end - pos - 1U));
+        }
+        pos = end + 1U;
+      }
+    }
+    m.mention_all = field_i64(row, 25) != 0;
     if (!m.is_recalled) {
       m.ciphertext = field_blob(row, lens, 8);
       m.content_nonce = field_blob(row, lens, 9);

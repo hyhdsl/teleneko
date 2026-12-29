@@ -73,6 +73,7 @@ struct ServerPolicyRecord {
   uint32_t active_audit_key_version = 1;     ///< Version tag of the active Tenant Audit Public Key (`TAK_pub`).
   std::array<uint8_t, 32> active_tak_pub{};  ///< 32-byte X25519 `TAK_pub` used by clients to seal audit DEKs.
   int64_t updated_at_ms = 0;                 ///< Last policy update timestamp (UTC epoch ms).
+  uint32_t mention_all_daily_limit = 3;      ///< Max `@all` mentions per user per group per UTC day (`0` = disabled).
 };
 
 /**
@@ -195,6 +196,9 @@ struct TrackAMessageRecord {
   std::array<uint8_t, 64> sig_sender{};   ///< Sender Ed25519 signature authenticating the message envelope.
   std::array<uint8_t, 32> merkle_leaf_hash{}; ///< SHA-256 leaf hash committed into Track A Merkle checkpoints.
   std::vector<std::string> media_sha256_refs; ///< SHA-256 hex digests of CAS media blobs attached to this message.
+  std::optional<std::string> reply_to_message_id;     ///< Optional quoted/replied-to `m_<uuidv7>` in the same chat.
+  std::vector<std::string> mentioned_principal_ids;   ///< Optional `@` mentioned principals (group chats only).
+  bool mention_all = false;                           ///< True for `@all` / `@全体成员` (group chats only).
 };
 
 /**
@@ -405,12 +409,18 @@ class ITrackAStore {
   // Messages, retention cutoff (410 Gone), atomic recall -> messages_retained, pins
   // ---------------------------------------------------------------------------
 
-  /**
-   * @brief Atomically allocates the next per-chat `chat_seq` and inserts a Track A message.
-   * @param msg  Message record to persist (caller-supplied `chat_seq` is ignored/assigned by store).
-   * @return Newly assigned monotonic `chat_seq` on success.
-   */
+  /// @brief Atomically allocates the next per-chat `chat_seq` and inserts a Track A message.
+  /// @param msg  Message record to persist (caller-supplied `chat_seq` is ignored/assigned by store).
+  /// @return Newly assigned monotonic `chat_seq` on success.
   virtual StorageResult<uint64_t> append_message(const TrackAMessageRecord& msg) = 0;
+
+  /// @brief Atomically consumes one `@all` daily quota slot for `(chat_id, sender_id, utc_day_index)`.
+  /// @return `Ok` if within `daily_limit`, or `RateLimited` (429) when exhausted.
+  virtual StorageStatus consume_mention_all_quota_atomic(std::string_view chat_id,
+                                                         std::string_view sender_id,
+                                                         int64_t utc_day_index,
+                                                         uint32_t daily_limit,
+                                                         int64_t now_ms) = 0;
 
   /**
    * @brief Fetches a paginated slice of unexpired Track A messages and recall tombstones.

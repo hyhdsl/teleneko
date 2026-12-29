@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS server_policies (
   active_audit_key_version INT UNSIGNED NOT NULL DEFAULT 1,
   active_tak_pub VARBINARY(64) NOT NULL,
   updated_at_ms BIGINT NOT NULL,
+  mention_all_daily_limit INT UNSIGNED NOT NULL DEFAULT 3,
   CHECK (max_retention_days >= default_retention_days)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
@@ -94,9 +95,22 @@ CREATE TABLE IF NOT EXISTS messages (
   audit_key_version INT UNSIGNED NOT NULL,
   sig_sender VARBINARY(64) NOT NULL,
   merkle_leaf_hash VARBINARY(32) NOT NULL,
+  reply_to_message_id VARCHAR(40) NULL,
+  mentioned_principal_ids_json VARCHAR(4096) NOT NULL DEFAULT '[]',
+  mention_all TINYINT(1) NOT NULL DEFAULT 0,
   UNIQUE KEY uq_messages_chat_seq (chat_id, chat_seq),
   INDEX idx_messages_chat_created (chat_id, created_at_ms),
   CONSTRAINT fk_messages_chat FOREIGN KEY (chat_id) REFERENCES chats(chat_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS mention_all_daily_usage (
+  chat_id VARCHAR(40) NOT NULL,
+  sender_id VARCHAR(40) NOT NULL CHECK (sender_id LIKE 'u_%'),
+  utc_day_index BIGINT NOT NULL,
+  used_count INT UNSIGNED NOT NULL DEFAULT 0,
+  updated_at_ms BIGINT NOT NULL,
+  PRIMARY KEY (chat_id, sender_id, utc_day_index),
+  CONSTRAINT fk_mention_all_chat FOREIGN KEY (chat_id) REFERENCES chats(chat_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS recall_events (

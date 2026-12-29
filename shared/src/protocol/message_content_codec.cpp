@@ -99,6 +99,26 @@ bool MessageContentCodec::validate(const StructuredMessageContent& content,
       return set_error(error_out, "mention display_label exceeds 128 bytes");
     }
   }
+  if (content.reply_quote.has_value()) {
+    const auto& rq = *content.reply_quote;
+    const auto parsed_msg = identity::PrefixedUuidV7::parse(rq.target_message_id);
+    if (!parsed_msg.has_value() || parsed_msg->prefix() != identity::EntityPrefix::Message) {
+      return set_error(error_out, "reply_quote.target_message_id must be a valid m_<uuidv7>");
+    }
+    if (!content.reply_to_message_id.empty() &&
+        content.reply_to_message_id != rq.target_message_id) {
+      return set_error(error_out, "reply_quote.target_message_id must match reply_to_message_id");
+    }
+    const auto parsed_sender = identity::PrefixedUuidV7::parse(rq.target_sender_id);
+    if (!parsed_sender.has_value() ||
+        (parsed_sender->prefix() != identity::EntityPrefix::User &&
+         parsed_sender->prefix() != identity::EntityPrefix::Guest)) {
+      return set_error(error_out, "reply_quote.target_sender_id must be a valid u_<uuidv7> or g_<uuidv7>");
+    }
+    if (rq.snippet.size() > kMaxQuoteSnippetBytes) {
+      return set_error(error_out, "reply_quote.snippet exceeds 256 bytes");
+    }
+  }
   return true;
 }
 
@@ -116,6 +136,13 @@ std::optional<std::vector<uint8_t>> MessageContentCodec::encode(
   pb.set_reply_to_message_id(content.reply_to_message_id);
   pb.set_client_msg_id(content.client_msg_id);
   pb.set_client_sent_at_ms(content.client_sent_at_ms);
+  pb.set_mention_all(content.mention_all);
+  if (content.reply_quote.has_value()) {
+    auto* rq = pb.mutable_reply_quote();
+    rq->set_target_message_id(content.reply_quote->target_message_id);
+    rq->set_target_sender_id(content.reply_quote->target_sender_id);
+    rq->set_snippet(content.reply_quote->snippet);
+  }
 
   for (const auto& att : content.attachments) {
     auto* out_att = pb.add_attachments();
@@ -162,6 +189,14 @@ std::optional<StructuredMessageContent> MessageContentCodec::decode(
   out.reply_to_message_id = pb.reply_to_message_id();
   out.client_msg_id = pb.client_msg_id();
   out.client_sent_at_ms = pb.client_sent_at_ms();
+  out.mention_all = pb.mention_all();
+  if (pb.has_reply_quote()) {
+    out.reply_quote = ReplyQuoteInfo{
+        .target_message_id = pb.reply_quote().target_message_id(),
+        .target_sender_id = pb.reply_quote().target_sender_id(),
+        .snippet = pb.reply_quote().snippet(),
+    };
+  }
 
   out.attachments.reserve(static_cast<size_t>(pb.attachments_size()));
   for (const auto& att : pb.attachments()) {

@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS server_policies (
   max_retention_days INTEGER NOT NULL DEFAULT 365 CHECK (max_retention_days >= default_retention_days),
   active_audit_key_version INTEGER NOT NULL DEFAULT 1 CHECK (active_audit_key_version >= 1),
   active_tak_pub BLOB NOT NULL,
-  updated_at_ms INTEGER NOT NULL
+  updated_at_ms INTEGER NOT NULL,
+  mention_all_daily_limit INTEGER NOT NULL DEFAULT 3 CHECK (mention_all_daily_limit >= 0)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS users (
@@ -94,7 +95,19 @@ CREATE TABLE IF NOT EXISTS messages (
   audit_key_version INTEGER NOT NULL,
   sig_sender BLOB NOT NULL,
   merkle_leaf_hash BLOB NOT NULL,
+  reply_to_message_id TEXT,
+  mentioned_principal_ids_json TEXT NOT NULL DEFAULT '[]',
+  mention_all INTEGER NOT NULL DEFAULT 0 CHECK (mention_all IN (0, 1)),
   UNIQUE (chat_id, chat_seq)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS mention_all_daily_usage (
+  chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+  sender_id TEXT NOT NULL CHECK (sender_id LIKE 'u_%'),
+  utc_day_index INTEGER NOT NULL,
+  used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, sender_id, utc_day_index)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_messages_chat_seq ON messages(chat_id, chat_seq);
 CREATE INDEX IF NOT EXISTS idx_messages_chat_created ON messages(chat_id, created_at_ms);
