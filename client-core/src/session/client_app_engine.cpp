@@ -551,6 +551,7 @@ EngineResult<std::vector<ChatSummaryView>> ClientAppEngine::refresh_chats(
   list.reserve(static_cast<size_t>(resp.chats_size()));
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    auto old_chats = std::move(chats_);
     chats_.clear();
     for (const auto& c : resp.chats()) {
       if (!c.wrapped_epoch_key_for_devices().empty()) {
@@ -562,6 +563,10 @@ EngineResult<std::vector<ChatSummaryView>> ClientAppEngine::refresh_chats(
       }
       ChatSummaryView view;
       view.chat_id = c.chat_id();
+      if (const auto old_it = old_chats.find(view.chat_id); old_it != old_chats.end()) {
+        view.latest_announcement_id = old_it->second.latest_announcement_id;
+        view.latest_announcement_blob = old_it->second.latest_announcement_blob;
+      }
       view.chat_type = c.chat_type();
       view.title = c.title();
       view.current_epoch = c.current_epoch();
@@ -1301,6 +1306,9 @@ ClientUiSnapshot ClientAppEngine::snapshot() const {
     for (const auto& n : entry.unread_notices) {
       snap.track_b_unread_notices.push_back(n);
     }
+    for (const auto& ack : entry.burn_acks) {
+      snap.track_b_burn_acks.push_back(ack);
+    }
   }
   for (const auto& [sid, offer] : track_b_incoming_offers_) {
     TrackBSessionSummaryView sv;
@@ -1373,6 +1381,7 @@ void ClientAppEngine::on_session_event(const ClientEvent& ev) {
       for (auto& [sid, entry] : track_b_sessions_) {
         entry.ratchet.emergency_shutdown_wipe();
         entry.unread_notices.clear();
+        entry.burn_acks.clear();
       }
       track_b_sessions_.clear();
       track_b_pending_offers_.clear();
@@ -1519,6 +1528,67 @@ void ClientAppEngine::handle_server_push(const EvtServerPushFrame& push) {
             lookup_epoch_key_locked(ev.chat_id(), it->second.current_epoch).has_value();
       }
       last_status_message_ = "epoch rotated for " + ev.chat_id();
+    }
+    notify_ui();
+  } else if (push.track == FrameTrack::TrackA &&
+             push.msg_type == FrameMsgType::TrackAPinToggle) {
+    teleneko::proto::track_a::PinToggleRequest ev;
+    if (!parse_proto(push.payload, ev)) return;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      auto it = chats_.find(ev.chat_id());
+      if (it != chats_.end()) {
+        auto& pins = it->second.pinned_message_ids;
+        if (ev.pinned()) {
+          if (std::find(pins.begin(), pins.end(), ev.message_id()) == pins.end()) {
+            pins.push_back(ev.message_id());
+          }
+        } else {
+          pins.erase(std::remove(pins.begin(), pins.end(), ev.message_id()), pins.end());
+        }
+      }
+    }
+    notify_ui();
+  } else if (push.track == FrameTrack::TrackA &&
+             push.msg_type == FrameMsgType::TrackAAnnouncementSet) {
+    teleneko::proto::track_a::AnnouncementSetRequest ev;
+    if (!parse_proto(push.payload, ev)) return;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      auto it = chats_.find(ev.chat_id());
+      if (it != chats_.end()) {
+        it->second.latest_announcement_id = ev.announcement_id();
+        it->second.latest_announcement_blob.assign(ev.announcement_blob().begin(),
+                                                   ev.announcement_blob().end());
+      }
+    }
+    notify_ui();
+  } else if (push.track == FrameTrack::TrackA &&
+             push.msg_type == FrameMsgType::TrackARenameChat) {
+    teleneko::proto::track_a::RenameChatResponse ev;
+    if (!parse_proto(push.payload, ev)) return;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      auto it = chats_.find(ev.chat_id());
+      if (it != chats_.end()) {
+        it->second.title = ev.new_title();
+      }
+    }
+    notify_ui();
+  } else if (push.track == FrameTrack::TrackA &&
+             push.msg_type == FrameMsgType::TrackATransferOwnership) {
+    teleneko::proto::track_a::TransferOwnershipResponse ev;
+    if (!parse_proto(push.payload, ev)) return;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      auto it = chats_.find(ev.chat_id());
+      if (it != chats_.end()) {
+        if (user_id_ == ev.new_owner_id()) {
+          it->second.my_role = "owner";
+        } else if (user_id_ == ev.previous_owner_id()) {
+          it->second.my_role = "admin";
+        }
+      }
     }
     notify_ui();
   } else if (push.track == FrameTrack::TrackB) {

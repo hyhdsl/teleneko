@@ -95,6 +95,8 @@ struct ChatSummaryView {
   std::string my_role;
   uint64_t my_permission_mask = 0;
   std::vector<std::string> pinned_message_ids;
+  std::string latest_announcement_id;
+  std::vector<uint8_t> latest_announcement_blob;
   int64_t notifications_muted_until_ms = 0;
   int64_t my_muted_until_ms = 0;
   uint32_t slow_mode_max_msgs_per_min = 0;
@@ -257,6 +259,15 @@ struct TrackBVolatileNotice {
 };
 
 /**
+ * @brief RAM-only read-and-burn receipt pushed by the bound Track B peer (`TrackBBurnAck`).
+ */
+struct TrackBBurnAckNotice {
+  std::string session_id;
+  uint32_t msg_num = 0;
+  int64_t burned_at_ms = 0;
+};
+
+/**
  * @brief Thread-safe point-in-time UI state snapshot consumed by FTXUI renderers.
  */
 struct ClientUiSnapshot {
@@ -278,6 +289,8 @@ struct ClientUiSnapshot {
   std::vector<TrackBSessionSummaryView> track_b_sessions;
   /// Unread Track B burn-after-read handles awaiting `read_and_burn_track_b_message()`.
   std::vector<TrackBVolatileNotice> track_b_unread_notices;
+  /// RAM-only read-and-burn acknowledgements received from Track B peers (`TrackBBurnAck`).
+  std::vector<TrackBBurnAckNotice> track_b_burn_acks;
 };
 
 /**
@@ -787,6 +800,7 @@ class ClientAppEngine {
     bool is_initiator = false;
     crypto::TrackBDoubleRatchetSession ratchet;
     std::vector<TrackBVolatileNotice> unread_notices;
+    std::vector<TrackBBurnAckNotice> burn_acks;
   };
 
   void on_session_event(const ClientEvent& ev);

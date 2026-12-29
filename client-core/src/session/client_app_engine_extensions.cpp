@@ -335,9 +335,10 @@ EngineResult<EmptyOk> ClientAppEngine::set_announcement(
     const std::vector<uint8_t>& announcement_blob,
     const std::vector<uint8_t>& announcement_sig,
     std::chrono::milliseconds timeout) {
+  const std::string ann_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
   teleneko::proto::track_a::AnnouncementSetRequest req;
   req.set_chat_id(chat_id);
-  req.set_announcement_id(PrefixedUuidV7::generate(EntityPrefix::Message).str());
+  req.set_announcement_id(ann_id);
   req.set_announcement_blob(announcement_blob.data(), announcement_blob.size());
   if (!announcement_sig.empty()) {
     req.set_announcement_sig(announcement_sig.data(), announcement_sig.size());
@@ -345,6 +346,15 @@ EngineResult<EmptyOk> ClientAppEngine::set_announcement(
   const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAAnnouncementSet,
                                   serialize_proto(req), timeout);
   if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto it = chats_.find(chat_id);
+    if (it != chats_.end()) {
+      it->second.latest_announcement_id = ann_id;
+      it->second.latest_announcement_blob = announcement_blob;
+    }
+  }
+  notify_ui();
   return EngineResult<EmptyOk>::success(EmptyOk{});
 }
 
@@ -827,6 +837,7 @@ void ClientAppEngine::wipe_all_track_b_sessions() {
     for (auto& [sid, entry] : track_b_sessions_) {
       entry.ratchet.emergency_shutdown_wipe();
       entry.unread_notices.clear();
+      entry.burn_acks.clear();
     }
     track_b_sessions_.clear();
     track_b_pending_offers_.clear();
@@ -910,6 +921,17 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
       if (!vid.has_value()) return;
       it->second.unread_notices.push_back(
           TrackBVolatileNotice{pkt.session_id, *vid, pkt.msg_num, pkt.burn_after_read_sec, now_ms});
+    }
+    notify_ui();
+  } else if (push.msg_type == FrameMsgType::TrackBBurnAck) {
+    teleneko::proto::track_b::BurnAckFrame ack;
+    if (!parse_proto(push.payload, ack)) return;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      auto it = track_b_sessions_.find(ack.session_id());
+      if (it == track_b_sessions_.end()) return;
+      it->second.burn_acks.push_back(
+          TrackBBurnAckNotice{ack.session_id(), ack.msg_num(), ack.burned_at_ms()});
     }
     notify_ui();
   } else if (push.msg_type == FrameMsgType::TrackBShutdownWipe) {
