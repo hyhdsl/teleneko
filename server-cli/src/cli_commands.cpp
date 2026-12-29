@@ -520,6 +520,15 @@ int run_cli_argv(int argc,
   auto* opt_chat_mute_until = cmd_chat_mute->add_option("--until-ms", chat_mute_until_val, "Absolute mute expiry (UTC epoch ms)");
   cmd_chat_mute->add_flag("--unmute", chat_mute_opts.unmute, "Clear active mute on target member");
 
+  ChatSetSlowModeOptions chat_slow_opts;
+  auto* cmd_chat_slow = grp_chat->add_subcommand(
+      "set-slow-mode", "Configure per-chat slow mode (max messages per minute per normal member)");
+  cmd_chat_slow->fallthrough(true);
+  cmd_chat_slow->add_option("--chat-id", chat_slow_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+  cmd_chat_slow->add_option("--actor", chat_slow_opts.actor_user_id, "Acting Admin/Owner user ID")->required();
+  cmd_chat_slow->add_option("--max-per-min", chat_slow_opts.max_msgs_per_min,
+                            "Max messages per member per minute (0 disables)")->required();
+
   // --- policy command tree ---
   auto* grp_policy = app.add_subcommand("policy", "Inspect and update global server policies");
   grp_policy->require_subcommand(1);
@@ -722,6 +731,10 @@ int run_cli_argv(int argc,
     if (opt_chat_mute_dur->count() > 0) chat_mute_opts.duration_sec = chat_mute_dur_val;
     if (opt_chat_mute_until->count() > 0) chat_mute_opts.until_ms = chat_mute_until_val;
     return static_cast<int>(run_cmd_chat_mute_member(chat_mute_opts, style, out, err));
+  }
+  if (cmd_chat_slow->parsed()) {
+    chat_slow_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_chat_set_slow_mode(chat_slow_opts, style, out, err));
   }
   if (cmd_policy_show->parsed()) {
     return static_cast<int>(run_cmd_policy_show(PolicyShowOptions{global_conn}, style, out, err));

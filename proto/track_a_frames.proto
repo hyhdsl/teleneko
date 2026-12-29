@@ -127,6 +127,7 @@ message ChatSummaryItem {
   bytes announcement_blob = 12;
   int64 notifications_muted_until_ms = 13; // Caller's own notification mute expiry (0 = unmuted)
   int64 my_muted_until_ms = 14;            // Administrative chat mute expiry on caller (0 = not muted)
+  uint32 slow_mode_max_msgs_per_min = 15;  // Group slow mode per-member messages/min cap (0 = disabled)
 }
 
 message ListChatsResponse {
@@ -298,4 +299,15 @@ message SetChatMuteRequest {
 message SetChatMuteResponse {
   string chat_id = 1;            // c_<uuidv7>
   int64 muted_until_ms = 2;
+}
+
+// Configure per-chat slow mode (Admin/Owner; forbidden on direct chats).
+message SetSlowModeRequest {
+  string chat_id = 1;                // c_<uuidv7>
+  uint32 max_msgs_per_min = 2;       // 0 = disable slow mode; >0 = max messages per member per 60s
+}
+
+message SetSlowModeResponse {
+  string chat_id = 1;                // c_<uuidv7>
+  uint32 max_msgs_per_min = 2;
 }

@@ -639,6 +639,10 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
   ASSERT_TRUE(store.set_user_block(admin_id, peer_id, true, now + 550).ok());
   EXPECT_TRUE(store.is_user_blocked(admin_id, peer_id).value.value_or(false));
   ASSERT_TRUE(store.set_user_block(admin_id, peer_id, false, now + 560).ok());
+  ASSERT_TRUE(svc.set_chat_slow_mode(chat_id, admin_id, 3, now + 580).ok());
+  const auto sm_reloaded = store.find_chat(chat_id);
+  ASSERT_TRUE(sm_reloaded.ok());
+  EXPECT_EQ(sm_reloaded.value->slow_mode_max_msgs_per_min, 3U);
   ASSERT_TRUE(svc.transfer_ownership(chat_id, admin_id, peer_id, now + 600).ok());
 }
 

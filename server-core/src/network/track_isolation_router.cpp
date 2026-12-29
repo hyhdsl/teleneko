@@ -584,6 +584,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         }
         item->set_notifications_muted_until_ms(s.membership.notifications_muted_until_ms);
         item->set_my_muted_until_ms(s.membership.muted_until_ms);
+        item->set_slow_mode_max_msgs_per_min(s.chat.slow_mode_max_msgs_per_min);
       }
       std::string wire;
       resp.SerializeToString(&wire);
@@ -1034,6 +1035,30 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       return RoutedFrameResponse{
           FrameTrack::TrackA,
           FrameMsgType::TrackASetChatMute,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackASetSlowMode) {
+      teleneko::proto::track_a::SetSlowModeRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed SetSlowModeRequest");
+      }
+      const auto st = track_a_.set_chat_slow_mode(
+          req.chat_id(), principal.principal_id, req.max_msgs_per_min(), now_ms);
+      if (!st.ok()) {
+        return make_error(st.code, st.message, st.code == ProtocolErrorCode::TrackViolation);
+      }
+      teleneko::proto::track_a::SetSlowModeResponse resp;
+      resp.set_chat_id(req.chat_id());
+      resp.set_max_msgs_per_min(req.max_msgs_per_min());
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackASetSlowMode,
           std::vector<uint8_t>(wire.begin(), wire.end()),
           false,
           true,

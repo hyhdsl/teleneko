@@ -68,9 +68,22 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
         ProtocolErrorCode::Forbidden, "member is currently muted in this chat");
   }
 
-  // Enforce user-block isolation on 1:1 direct chats (neither peer may message while blocked).
+  // Enforce user-block isolation on 1:1 direct chats and per-chat slow mode on groups.
   {
     const auto chat_meta = store_.find_chat(msg.chat_id);
+    if (chat_meta.ok() && chat_meta.value->chat_type != "direct" &&
+        chat_meta.value->slow_mode_max_msgs_per_min > 0 &&
+        !has_permission(member.value->permission_mask, PermissionBit::KickMembers)) {
+      const auto recent = store_.count_recent_messages_by_sender(
+          msg.chat_id, msg.sender_id, now_ms - 60'000LL);
+      if (!recent.ok()) {
+        return storage::StorageResult<uint64_t>::failure(recent.status.code, recent.status.message);
+      }
+      if (*recent.value >= chat_meta.value->slow_mode_max_msgs_per_min) {
+        return storage::StorageResult<uint64_t>::failure(
+            ProtocolErrorCode::RateLimited, "chat slow mode rate limit exceeded");
+      }
+    }
     if (chat_meta.ok() && chat_meta.value->chat_type == "direct") {
       const auto members = store_.list_active_chat_members(msg.chat_id);
       if (members.ok()) {
@@ -1182,6 +1195,39 @@ storage::StorageStatus TrackAChatService::set_chat_notifications_mute(
   }
   return store_.set_member_notifications_muted_until(
       chat_id, principal_id, muted_until_ms < 0 ? 0 : muted_until_ms, now_ms);
+}
+
+storage::StorageStatus TrackAChatService::set_chat_slow_mode(std::string_view chat_id,
+                                                             std::string_view actor_user_id,
+                                                             uint32_t max_msgs_per_min,
+                                                             int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
+                                         "set_chat_slow_mode requires c_<uuidv7>");
+  }
+  const auto chat = store_.find_chat(chat_id);
+  if (!chat.ok()) {
+    return chat.status;
+  }
+  if (chat.value->chat_type == "direct") {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "slow mode is not supported on direct chats");
+  }
+  const auto actor = store_.find_chat_member(chat_id, actor_user_id);
+  if (!actor.ok() || actor.value->join_state != "active" ||
+      !has_permission(actor.value->permission_mask, PermissionBit::UpdateAnnouncement)) {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "actor lacks permission to configure chat slow mode");
+  }
+  const auto st = store_.update_chat_slow_mode(chat_id, max_msgs_per_min);
+  if (st.ok()) {
+    (void)record_audit_event(
+        actor_user_id, "admin", "TRACK_A_CHAT_SLOW_MODE_UPDATED",
+        std::string(chat_id), std::nullopt,
+        "{\"max_msgs_per_min\":" + std::to_string(max_msgs_per_min) + "}", now_ms);
+  }
+  return st;
 }
 
 storage::StorageStatus TrackAChatService::toggle_reaction(std::string_view chat_id,

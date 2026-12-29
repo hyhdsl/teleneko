@@ -146,6 +146,14 @@ struct ChatMuteMemberOptions {
   bool unmute = false;                 ///< When `true`, clears the mute (`muted_until_ms = 0`).
 };
 
+/** @brief Options for `chat set-slow-mode` (configure per-member messages/min cap; 0 disables). */
+struct ChatSetSlowModeOptions {
+  StoreConnectionConfig conn;       ///< Track A store connection configuration.
+  std::string chat_id;              ///< Track A chat ID (`c_<uuidv7>`).
+  std::string actor_user_id;        ///< Acting Admin/Owner user ID (`u_<uuidv7>`).
+  uint32_t max_msgs_per_min = 0;    ///< Per-member messages/min cap (`0` disables slow mode).
+};
+
 // --- policy subcommands ---
 
 /** @brief Options for `policy show`. */
@@ -246,6 +254,8 @@ CliExitCode run_cmd_chat_rename(const ChatRenameOptions& opts, const OutputStyle
 CliExitCode run_cmd_chat_transfer_owner(const ChatTransferOwnerOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Temporarily mutes or unmutes a lower-privileged member in a Track A chat (rejects `s_*`). */
 CliExitCode run_cmd_chat_mute_member(const ChatMuteMemberOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Configures per-chat slow mode (max messages per minute per normal member; rejects `s_*`). */
+CliExitCode run_cmd_chat_set_slow_mode(const ChatSetSlowModeOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
 /** @brief Displays the active global `server_policies` record. */
 CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);

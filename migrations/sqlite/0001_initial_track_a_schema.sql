@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS chats (
   announcement_id TEXT,
   announcement_blob BLOB,
   announcement_sig BLOB,
-  created_at_ms INTEGER NOT NULL
+  created_at_ms INTEGER NOT NULL,
+  slow_mode_max_msgs_per_min INTEGER NOT NULL DEFAULT 0 CHECK (slow_mode_max_msgs_per_min >= 0)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS chat_members (

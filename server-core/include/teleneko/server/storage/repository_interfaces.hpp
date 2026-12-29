@@ -155,6 +155,7 @@ struct ChatRecord {
   std::vector<uint8_t> announcement_blob;       ///< Encrypted/serialized announcement payload.
   std::vector<uint8_t> announcement_sig;        ///< Ed25519 signature over the announcement payload.
   int64_t created_at_ms = 0;                    ///< Chat creation timestamp (UTC epoch ms).
+  uint32_t slow_mode_max_msgs_per_min = 0;      ///< Per-chat slow mode cap (messages/min per normal member; 0 = disabled).
 };
 
 /**
@@ -584,6 +585,13 @@ class ITrackAStore {
                                                              std::string_view principal_id,
                                                              int64_t muted_until_ms,
                                                              int64_t now_ms) = 0;
+  /// @brief Updates a Track A chat's per-minute slow mode limit (`0` disables slow mode).
+  virtual StorageStatus update_chat_slow_mode(std::string_view chat_id,
+                                              uint32_t max_msgs_per_min) = 0;
+  /// @brief Counts messages sent by @p sender_id in @p chat_id with `created_at_ms > since_ms`.
+  virtual StorageResult<uint32_t> count_recent_messages_by_sender(std::string_view chat_id,
+                                                                  std::string_view sender_id,
+                                                                  int64_t since_ms) = 0;
   /// @brief Idempotently adds (`add = true`) or removes (`add = false`) an emoji reaction.
   virtual StorageStatus toggle_message_reaction(std::string_view chat_id,
                                                 std::string_view message_id,

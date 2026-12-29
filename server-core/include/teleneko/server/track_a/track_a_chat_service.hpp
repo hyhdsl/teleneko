@@ -312,6 +312,17 @@ class TrackAChatService {
                                                      int64_t now_ms);
 
   /**
+   * @brief Configures per-chat slow mode (`max_msgs_per_min` per normal member in a 60s window; `0` disables).
+   *
+   * Requires `UpdateAnnouncement` RBAC permission (Admin/Owner) and forbids `direct` chats.
+   * Moderators/Admins/Owners (`KickMembers` permission) are exempt from slow mode throttling.
+   */
+  storage::StorageStatus set_chat_slow_mode(std::string_view chat_id,
+                                            std::string_view actor_user_id,
+                                            uint32_t max_msgs_per_min,
+                                            int64_t now_ms);
+
+  /**
    * @brief Adds or removes an emoji reaction on an active (non-recalled) Track A message.
    *
    * Enforces active chat membership, non-empty emoji (`<= 32` UTF-8 bytes), and verifies

@@ -523,6 +523,7 @@ CliExitCode run_cmd_chat_info(const ChatInfoOptions& opts,
         {"chat_type", c.chat_type},
         {"title", c.title},
         {"current_epoch", c.current_epoch},
+        {"slow_mode_max_msgs_per_min", c.slow_mode_max_msgs_per_min},
         {"created_at_ms", c.created_at_ms},
     };
     if (c.retention_days_override.has_value()) {
@@ -536,6 +537,7 @@ CliExitCode run_cmd_chat_info(const ChatInfoOptions& opts,
         << "chat_type: " << c.chat_type << "\n"
         << "title: " << c.title << "\n"
         << "current_epoch: " << c.current_epoch << "\n"
+        << "slow_mode_max_msgs_per_min: " << c.slow_mode_max_msgs_per_min << "\n"
         << "retention_days_override: "
         << (c.retention_days_override.has_value() ? std::to_string(*c.retention_days_override) : "default")
         << "\n";
@@ -866,6 +868,47 @@ CliExitCode run_cmd_chat_mute_member(const ChatMuteMemberOptions& opts,
       out << style.ok_tag() << "Unmuted " << opts.target_principal_id << " in " << opts.chat_id
           << "\n";
     }
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_set_slow_mode(const ChatSetSlowModeOptions& opts,
+                                       const OutputStyle& style,
+                                       std::ostream& out,
+                                       std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  if (opts.actor_user_id.empty()) {
+    err << style.err_tag() << "--actor is required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  server::track_a::TrackAChatService svc(*store, Ed25519KeyPair::generate());
+  const auto st = svc.set_chat_slow_mode(
+      opts.chat_id, opts.actor_user_id, opts.max_msgs_per_min, current_utc_ms());
+  if (!st.ok()) {
+    err << style.err_tag() << "set slow mode failed: " << st.message << "\n";
+    return st.code == shared::protocol::ProtocolErrorCode::Forbidden
+               ? CliExitCode::PolicyOrTrackViolation
+               : CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    out << nlohmann::json{{"chat_id", opts.chat_id},
+                          {"slow_mode_max_msgs_per_min", opts.max_msgs_per_min}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Set slow mode on " << opts.chat_id << " -> "
+        << (opts.max_msgs_per_min == 0 ? "disabled" : std::to_string(opts.max_msgs_per_min) + " msgs/min")
+        << "\n";
   }
   return CliExitCode::Ok;
 }
