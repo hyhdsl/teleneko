@@ -16,19 +16,33 @@ option(TELENEKO_BUILD_SERVER "Build server-core and server-cli (x86-64 Linux onl
 option(TELENEKO_BUILD_CLIENT "Build client-core and client-tui (x86-64 Windows & Linux)" ON)
 option(TELENEKO_BUILD_TESTS "Build unit and integration tests" ON)
 option(TELENEKO_ENABLE_VIDEO_PREVIEW "Enable optional LGPL FFmpeg in-memory video frame preview" OFF)
+option(TELENEKO_WERROR "Treat compiler warnings as errors on teleneko targets" OFF)
+option(TELENEKO_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
 
 if(TELENEKO_BUILD_SERVER AND NOT TELENEKO_IS_LINUX)
   message(FATAL_ERROR "server-core and server-cli are supported on x86-64 Linux only.")
 endif()
 
-# Shared compiler warning configuration
+# Shared compiler warning and sanitizer configuration
 add_library(teleneko_project_options INTERFACE)
 if(MSVC)
   target_compile_options(teleneko_project_options INTERFACE /W4 /permissive-)
+  if(TELENEKO_WERROR)
+    target_compile_options(teleneko_project_options INTERFACE /WX)
+  endif()
 else()
   target_compile_options(teleneko_project_options INTERFACE
     -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion
     -Wno-unused-parameter)
+  if(TELENEKO_WERROR)
+    target_compile_options(teleneko_project_options INTERFACE -Werror)
+  endif()
+  if(TELENEKO_ENABLE_SANITIZERS)
+    target_compile_options(teleneko_project_options INTERFACE
+      -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(teleneko_project_options INTERFACE
+      -fsanitize=address,undefined -fno-omit-frame-pointer)
+  endif()
 endif()
 
 # Core dependencies required by shared

@@ -291,7 +291,7 @@ struct TrackAMessageRecord {
   std::vector<std::string> media_sha256_refs; ///< SHA-256 hex digests of CAS media blobs attached to this message.
   std::optional<std::string> reply_to_message_id;     ///< Optional quoted/replied-to `m_<uuidv7>` in the same chat.
   std::vector<std::string> mentioned_principal_ids;   ///< Optional `@` mentioned principals (group chats only).
-  bool mention_all = false;                           ///< True for `@all` / `@全体成员` (group chats only).
+  bool mention_all = false;                           ///< True for `@all` broadcast mention (group chats only).
   bool reply_target_recalled = false;                 ///< Derived on sync: true when `reply_to_message_id` was recalled or expired.
   uint64_t reply_to_chat_seq = 0;                     ///< Per-chat seq of active `reply_to_message_id` (0 when none, recalled, or pruned).
   std::vector<MessageReactionGroup> reactions;        ///< Aggregated emoji reactions loaded during sync.

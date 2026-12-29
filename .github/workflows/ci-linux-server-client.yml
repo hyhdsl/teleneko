@@ -5,8 +5,107 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-and-test-linux:
+  repo-hygiene:
+    name: Repository Hygiene & Naming Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify naming hygiene and sanitized English-only sources
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          errors = []
+
+          banned_stems = {"utils", "util", "manager", "helper", "helpers", "common"}
+          code_exts = {".hpp", ".h", ".cpp", ".cc", ".c", ".proto", ".sql"}
+          cjk_re = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+          private_ref_re = re.compile(r"teleneko_docs", re.IGNORECASE)
+
+          for path in files:
+              base = os.path.basename(path)
+              stem, ext = os.path.splitext(base)
+              if ext.lower() in code_exts and stem.lower() in banned_stems:
+                  errors.append(f"Banned generic filename: {path}")
+
+              if path == ".github/workflows/ci-linux-server-client.yml":
+                  continue
+              try:
+                  with open(path, "r", encoding="utf-8") as fh:
+                      text = fh.read()
+              except (UnicodeDecodeError, OSError):
+                  continue
+
+              if private_ref_re.search(text):
+                  errors.append(f"Private workspace reference leaked in: {path}")
+
+              if ext.lower() in code_exts or base == "CMakeLists.txt":
+                  if cjk_re.search(text):
+                      errors.append(f"Non-English CJK characters found in code file: {path}")
+
+          if errors:
+              for e in errors:
+                  print("ERROR:", e, file=sys.stderr)
+              sys.exit(1)
+          print(f"Hygiene gate passed ({len(files)} tracked files checked).")
+          PY
+
+  linux-release-mysql:
+    name: Linux Release (-Werror) + Live MySQL 8.0 + GnuPG
+    runs-on: ubuntu-24.04
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: rootpass
+          MYSQL_DATABASE: teleneko_test
+          MYSQL_USER: teleneko
+          MYSQL_PASSWORD: teleneko_test_pass
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -prootpass --silent"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config gnupg \
+            libssl-dev libsodium-dev libprotobuf-dev protobuf-compiler \
+            libasio-dev nlohmann-json3-dev libsqlite3-dev libmariadb-dev \
+            libspdlog-dev libcli11-dev libgtest-dev
+
+      - name: Configure, build (-Werror), and test (Release + Live MySQL 8.0)
+        env:
+          TELENEKO_MYSQL_HOST: 127.0.0.1
+          TELENEKO_MYSQL_PORT: "3306"
+          TELENEKO_MYSQL_USER: teleneko
+          TELENEKO_MYSQL_PASSWORD: teleneko_test_pass
+          TELENEKO_MYSQL_DB: teleneko_test
+        run: |
+          cmake --preset linux-gcc-release -DTELENEKO_WERROR=ON
+          cmake --build --preset linux-gcc-release
+          ctest --preset linux-gcc-release --output-on-failure
+
+  linux-asan-ubsan:
+    name: Linux ASan + UBSan (-Werror)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -16,13 +115,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config \
+            build-essential cmake ninja-build pkg-config gnupg \
             libssl-dev libsodium-dev libprotobuf-dev protobuf-compiler \
             libasio-dev nlohmann-json3-dev libsqlite3-dev libmariadb-dev \
             libspdlog-dev libcli11-dev libgtest-dev
 
-      - name: Configure, build, and test (Release)
+      - name: Configure, build, and test (ASan + UBSan)
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
-          cmake --preset linux-gcc-release
-          cmake --build --preset linux-gcc-release
-          ctest --test-dir build/linux-gcc-release --output-on-failure
+          cmake --preset linux-gcc-asan
+          cmake --build --preset linux-gcc-asan
+          ctest --preset linux-gcc-asan --output-on-failure

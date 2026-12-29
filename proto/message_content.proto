@@ -69,7 +69,7 @@ message MessageContentPayload {
   repeated MediaAttachmentRef attachments = 6; // Up to 16 E2EE attachments
   repeated MessageMention mentions = 7;        // Up to 64 principal mentions (group chats only)
   int64 client_sent_at_ms = 8;                 // Client-observed UTC epoch milliseconds
-  bool mention_all = 9;                        // True for @all / @全体成员 (group chats only; daily quota)
+  bool mention_all = 9;                        // True for @all broadcast mention (group chats only; daily quota)
   ReplyQuotePreview reply_quote = 10;          // Optional quoted message preview
   ForwardOriginInfo forward_origin = 11;       // Optional E2EE forward attribution
   GpgSignatureInfo gpg_signature = 12;         // Optional detached personal OpenPGP/GPG signature

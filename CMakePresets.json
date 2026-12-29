@@ -26,12 +26,38 @@
       }
     },
     {
+      "name": "linux-gcc-asan",
+      "displayName": "Linux x86-64 GCC ASan+UBSan (Server + Client)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-gcc-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "TELENEKO_BUILD_SERVER": "ON",
+        "TELENEKO_BUILD_CLIENT": "ON",
+        "TELENEKO_BUILD_TESTS": "ON",
+        "TELENEKO_ENABLE_SANITIZERS": "ON",
+        "TELENEKO_WERROR": "ON"
+      }
+    },
+    {
       "name": "win-ucrt64-debug",
       "displayName": "Windows x86-64 MSYS2 UCRT64 Debug (Client + Shared)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/win-ucrt64-debug",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
+        "TELENEKO_BUILD_SERVER": "OFF",
+        "TELENEKO_BUILD_CLIENT": "ON",
+        "TELENEKO_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "win-ucrt64-release",
+      "displayName": "Windows x86-64 MSYS2 UCRT64 Release (Client + Shared)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/win-ucrt64-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
         "TELENEKO_BUILD_SERVER": "OFF",
         "TELENEKO_BUILD_CLIENT": "ON",
         "TELENEKO_BUILD_TESTS": "ON"
@@ -48,8 +74,16 @@
       "configurePreset": "linux-gcc-release"
     },
     {
+      "name": "linux-gcc-asan",
+      "configurePreset": "linux-gcc-asan"
+    },
+    {
       "name": "win-ucrt64-debug",
       "configurePreset": "win-ucrt64-debug"
+    },
+    {
+      "name": "win-ucrt64-release",
+      "configurePreset": "win-ucrt64-release"
     }
   ],
   "testPresets": [
@@ -59,8 +93,23 @@
       "output": { "outputOnFailure": true }
     },
     {
+      "name": "linux-gcc-release",
+      "configurePreset": "linux-gcc-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-gcc-asan",
+      "configurePreset": "linux-gcc-asan",
+      "output": { "outputOnFailure": true }
+    },
+    {
       "name": "win-ucrt64-debug",
       "configurePreset": "win-ucrt64-debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "win-ucrt64-release",
+      "configurePreset": "win-ucrt64-release",
       "output": { "outputOnFailure": true }
     }
   ]
