@@ -396,6 +396,7 @@ int main(int argc, char** argv) {
   gcfg.idle_timeout_sec = cfg.tls_idle_timeout_sec;
   gcfg.max_connections = cfg.tls_max_connections;
   gcfg.max_messages_per_minute = cfg.tls_max_messages_per_minute;
+  gcfg.auth_worker_threads = cfg.tls_auth_worker_threads;
   teleneko::server::network::TlsFrameGateway gateway(
       io_ctx, gcfg, *store, auth_svc, track_a, track_b, router);
 

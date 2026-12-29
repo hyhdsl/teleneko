@@ -45,6 +45,7 @@ struct ServerRuntimeConfig {
   uint32_t tls_idle_timeout_sec = 300;  ///< Max idle read seconds on an authenticated TLS stream.
   uint32_t tls_max_connections = 4096;  ///< Max simultaneous active TCP/TLS sessions (`0` = unlimited).
   uint32_t tls_max_messages_per_minute = 120; ///< Sliding 60s per-principal cap on sends/reactions (`0` = unlimited).
+  uint32_t tls_auth_worker_threads = 2; ///< Bounded worker threads offloading Argon2id login/registration.
 
   // [maintenance]
   bool maintenance_enabled = true;        ///< Enables periodic retention pruning, CAS GC, and Merkle checkpointing.
