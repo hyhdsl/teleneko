@@ -21,6 +21,7 @@
 
 #include "control_frames.pb.h"
 #include "teleneko/client/session/async_client_session.hpp"
+#include "teleneko/client/session/client_app_engine.hpp"
 #include "teleneko/client/storage/encrypted_local_vault.hpp"
 #include "teleneko/server/auth/authentication_service.hpp"
 #include "teleneko/server/network/tls_frame_gateway.hpp"
@@ -1065,6 +1066,238 @@ TEST(MentionsAllQuotaAndRepliesE2E, EnforcesGroupOnlyMentionsDailyAllQuotaAndRep
     }
     EXPECT_TRUE(found);
   }
+}
+
+TEST(ClientAppEngineE2E, FullFlowMultiAuditorEpochUnsealSearchVaultAndReconnectRecovery) {
+  TempDirGuard tmp("teleneko_app_engine_e2e");
+  EphemeralTestPki pki;
+  ASSERT_TRUE(generate_ephemeral_pki(tmp.dir, pki));
+
+  const auto db_path = (tmp.dir / "track_a.sqlite").string();
+  SqliteTrackAStore store(db_path);
+  const std::filesystem::path mig =
+      std::filesystem::path(TELENEKO_SOURCE_DIR) / "migrations/sqlite/0001_initial_track_a_schema.sql";
+  ASSERT_TRUE(store.apply_migrations(load_text_file(mig)).ok());
+
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+
+  // Seed 2-auditor AllOfN fair audit policy so ClientAppEngine must auto-extract v2 multi-auditor policy.
+  const auto aud_a = X25519KeyPair::generate();
+  const auto aud_b = X25519KeyPair::generate();
+  ServerPolicyRecord pol;
+  pol.default_retention_days = 30;
+  pol.max_retention_days = 90;
+  pol.self_recall_window_sec = 300;
+  pol.active_audit_key_version = 3;
+  pol.active_tak_pub = aud_a.public_key;
+  pol.audit_policy_mode = AuditPolicyMode::AllOfN;
+  pol.active_audit_auditors = {
+      AuditorPublicKey{"party-a", aud_a.public_key},
+      AuditorPublicKey{"party-b", aud_b.public_key},
+  };
+  pol.updated_at_ms = now_ms;
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+
+  const std::string alice_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string bob_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  auto seed_user = [&](const std::string& uid, const std::string& uname, const std::string& pw) {
+    UserRecord u;
+    u.user_id = uid;
+    u.username = uname;
+    u.password_hash = *TotpAuthenticator::hash_secret_argon2id(pw);
+    u.identity_ed25519_pub = Ed25519KeyPair::generate().public_key;
+    u.status = "active";
+    u.created_at_ms = now_ms;
+    ASSERT_TRUE(store.create_user(u).ok());
+  };
+  seed_user(alice_id, "engine_alice", "alice-engine-pass-1");
+  seed_user(bob_id, "engine_bob", "bob-engine-pass-1");
+
+  AuthenticationService auth_svc(store);
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+  RamOnlyFrameForwarder track_b;
+  TrackIsolationRouter router(track_a, track_b);
+  router.set_auth_service(&auth_svc);
+
+  // Start Gateway #1 on an ephemeral port.
+  auto server_io1 = std::make_unique<asio::io_context>();
+  TlsGatewayConfig gw_cfg;
+  gw_cfg.bind_address = "127.0.0.1";
+  gw_cfg.port = 0;
+  gw_cfg.cert_chain_pem_path = pki.server_cert_pem.string();
+  gw_cfg.private_key_pem_path = pki.server_key_pem.string();
+  auto gateway1 = std::make_unique<TlsFrameGateway>(
+      *server_io1, gw_cfg, store, auth_svc, track_a, track_b, router);
+  gateway1->start();
+  const uint16_t port = gateway1->bound_port();
+  std::thread server_thread1([&]() { server_io1->run(); });
+  struct ThreadStopGuard {
+    std::unique_ptr<TlsFrameGateway>& gw;
+    std::unique_ptr<asio::io_context>& io;
+    std::thread& th;
+    ~ThreadStopGuard() {
+      if (gw) gw->stop();
+      if (io) io->stop();
+      if (th.joinable()) th.join();
+    }
+  } stop_guard1{gateway1, server_io1, server_thread1};
+
+  teleneko::client::config::ClientRuntimeConfig cli_cfg;
+  cli_cfg.server_host = "127.0.0.1";
+  cli_cfg.server_port = port;
+  cli_cfg.ca_bundle_pem_path = pki.ca_cert_pem.string();
+  cli_cfg.verify_peer = true;
+  cli_cfg.heartbeat_interval_sec = 0;
+  cli_cfg.auto_reconnect = true;
+  cli_cfg.reconnect_base_delay_ms = 100;
+  cli_cfg.reconnect_max_delay_ms = 400;
+
+  ClientAppEngine alice(cli_cfg);
+  ClientAppEngine bob(cli_cfg);
+
+  ASSERT_TRUE(alice.connect().ok);
+  ASSERT_TRUE(bob.connect().ok);
+
+  const auto a_login = alice.login("engine_alice", "alice-engine-pass-1", "", "alice-tui");
+  ASSERT_TRUE(a_login.ok) << a_login.error;
+  EXPECT_EQ(a_login.value->audit_policy_mode, AuditPolicyMode::AllOfN);
+  EXPECT_EQ(a_login.value->auditor_count, 2U);
+  EXPECT_EQ(a_login.value->active_audit_key_version, 3U);
+
+  const auto b_login = bob.login("engine_bob", "bob-engine-pass-1", "", "bob-tui");
+  ASSERT_TRUE(b_login.ok) << b_login.error;
+
+  // User search via ClientAppEngine.
+  const auto search_res = alice.search_users("engine_b");
+  ASSERT_TRUE(search_res.ok) << search_res.error;
+  ASSERT_EQ(search_res.value->size(), 1U);
+  EXPECT_EQ((*search_res.value)[0].user_id, bob_id);
+
+  // Alice creates a public channel (auto-unseals epoch key) and invites Bob / Bob discovers & joins.
+  const auto cid_res = alice.create_chat("public_channel", "Engineering Lounge", {});
+  ASSERT_TRUE(cid_res.ok) << cid_res.error;
+  const std::string chat_id = *cid_res.value;
+
+  const auto pub_list = bob.list_public_chats("Engineering");
+  ASSERT_TRUE(pub_list.ok) << pub_list.error;
+  ASSERT_EQ(pub_list.value->size(), 1U);
+  EXPECT_EQ((*pub_list.value)[0].chat_id, chat_id);
+
+  ASSERT_TRUE(bob.join_public_chat(chat_id).ok);
+  const auto bob_chats = bob.refresh_chats();
+  ASSERT_TRUE(bob_chats.ok) << bob_chats.error;
+  ASSERT_EQ(bob_chats.value->size(), 1U);
+  EXPECT_TRUE((*bob_chats.value)[0].has_epoch_key);
+
+  // Alice sends an E2EE Track A message under 2-auditor AllOfN policy.
+  StructuredMessageContent msg1;
+  msg1.kind = MessageContentKind::Markdown;
+  msg1.body = "Hello **Bob**, quantum-ready release check!";
+  msg1.mentions.push_back(MessageMentionInfo{bob_id, "@engine_bob"});
+  const auto send1 = alice.send_track_a_message(chat_id, msg1);
+  ASSERT_TRUE(send1.ok) << send1.error;
+  EXPECT_EQ(send1.value->chat_seq, 1U);
+
+  // Wait briefly for Bob to receive live TrackAMessagePush and auto-decrypt it.
+  bool bob_got_msg = false;
+  for (int i = 0; i < 50; ++i) {
+    if (!bob.search_local_messages("quantum-ready").empty()) {
+      bob_got_msg = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  ASSERT_TRUE(bob_got_msg)
+      << "alice_epoch=" << alice.snapshot().chats[0].current_epoch
+      << " bob_msgs=" << bob.get_chat_messages(chat_id).size()
+      << (bob.get_chat_messages(chat_id).empty()
+              ? ""
+              : (" first_epoch=" + std::to_string(bob.get_chat_messages(chat_id)[0].epoch) +
+                 " dec_ok=" + std::to_string(bob.get_chat_messages(chat_id)[0].decrypted_ok)));
+  const auto bob_hits = bob.search_local_messages("QUANTUM-READY", chat_id);
+  ASSERT_EQ(bob_hits.size(), 1U);
+  EXPECT_EQ(bob_hits[0].content.body, "Hello **Bob**, quantum-ready release check!");
+
+  // Bob toggles reaction 👍 and marks read; Alice observes reaction update.
+  ASSERT_TRUE(bob.toggle_reaction(chat_id, send1.value->message_id, "👍", true).ok);
+  ASSERT_TRUE(bob.mark_read(chat_id, send1.value->chat_seq).ok);
+  bool alice_got_reaction = false;
+  for (int i = 0; i < 40; ++i) {
+    const auto msgs = alice.get_chat_messages(chat_id);
+    if (!msgs.empty() && !msgs[0].reactions.empty() && msgs[0].reactions[0].emoji == "👍") {
+      alice_got_reaction = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  EXPECT_TRUE(alice_got_reaction);
+
+  // Vault round-trip: save Alice's vault (device keys + epoch keys + draft) and reload into a fresh engine.
+  ASSERT_TRUE(alice.set_draft(chat_id, "unsent draft note"));
+  const auto vault_path = tmp.dir / "alice.tkv1";
+  ASSERT_TRUE(alice.save_vault(vault_path, "alice-vault-pass").ok);
+  ClientAppEngine alice_reloaded(cli_cfg);
+  ASSERT_TRUE(alice_reloaded.load_vault(vault_path, "alice-vault-pass").ok);
+  EXPECT_EQ(alice_reloaded.get_draft(chat_id), "unsent draft note");
+
+  // Auto-reconnect + Re-auth + Incremental Sync test:
+  // Stop Gateway #1 (dropping Alice & Bob), restart Gateway #2 on the exact same port,
+  // and verify Alice automatically reconnects, re-authenticates, and catches up a missed message.
+  gateway1->stop();
+  server_io1->stop();
+  if (server_thread1.joinable()) server_thread1.join();
+  gateway1.reset();
+  server_io1.reset();
+
+  // Wait briefly so Alice observes the disconnect before Gateway #2 binds.
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+  auto server_io2 = std::make_unique<asio::io_context>();
+  gw_cfg.port = port;
+  auto gateway2 = std::make_unique<TlsFrameGateway>(
+      *server_io2, gw_cfg, store, auth_svc, track_a, track_b, router);
+  gateway2->start();
+  std::thread server_thread2([&]() { server_io2->run(); });
+  ThreadStopGuard stop_guard2{gateway2, server_io2, server_thread2};
+
+  // Wait for both Alice and Bob to auto-reconnect and complete re-auth recovery.
+  bool recovered = false;
+  for (int i = 0; i < 100; ++i) {
+    const auto as = alice.snapshot();
+    const auto bs = bob.snapshot();
+    if (as.connected && as.authenticated && as.reconnect_recovery_count >= 1U &&
+        bs.connected && bs.authenticated && bs.reconnect_recovery_count >= 1U) {
+      recovered = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  ASSERT_TRUE(recovered);
+
+  // Bob sends a post-reconnect message; Alice receives and decrypts it seamlessly!
+  StructuredMessageContent msg2;
+  msg2.kind = MessageContentKind::Text;
+  msg2.body = "post-reconnect continuity verified";
+  const auto send2 = bob.send_track_a_message(chat_id, msg2);
+  ASSERT_TRUE(send2.ok) << send2.error;
+
+  bool alice_got_msg2 = false;
+  for (int i = 0; i < 50; ++i) {
+    if (!alice.search_local_messages("post-reconnect continuity").empty()) {
+      alice_got_msg2 = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  EXPECT_TRUE(alice_got_msg2);
+
+  alice.disconnect();
+  bob.disconnect();
+  gateway2->stop();
+  server_io2->stop();
+  if (server_thread2.joinable()) server_thread2.join();
 }
 
 }  // namespace

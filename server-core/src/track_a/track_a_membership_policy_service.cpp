@@ -126,15 +126,58 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::join_publi
   if (auto st = store_.upsert_chat_member(m); !st.ok()) {
     return storage::StorageResult<storage::ChatSummaryRecord>::failure(st.code, st.message);
   }
+
+  // Rotate to a fresh epoch and seal the new 256-bit epoch key for all active registered
+  // members (including the newly joined member) so the joiner can immediately participate
+  // while preserving backward secrecy for prior epochs.
+  auto updated_chat = *chat.value;
+  const auto new_epoch = store_.increment_chat_epoch(chat_id);
+  if (new_epoch.ok()) {
+    updated_chat.current_epoch = *new_epoch.value;
+    m.joined_epoch = *new_epoch.value;
+    const auto fresh_epoch_key = shared::crypto::SecureByteBuffer::random(
+        shared::crypto::EpochKeyDistributor::kEpochKeyBytes);
+    const auto active_members = store_.list_active_chat_members(chat_id);
+    if (active_members.ok()) {
+      for (auto member : *active_members.value) {
+        const auto parsed = PrefixedUuidV7::parse(member.principal_id);
+        if (!parsed.has_value() || !parsed->is_registered_user()) {
+          continue;
+        }
+        const auto devs = store_.list_active_devices(member.principal_id);
+        if (!devs.ok()) {
+          continue;
+        }
+        std::vector<shared::crypto::DeviceWrappedEpochKey> wrapped;
+        wrapped.reserve(devs.value->size());
+        for (const auto& dev : *devs.value) {
+          const auto sealed = shared::crypto::EpochKeyDistributor::seal_for_device(
+              chat_id, *new_epoch.value, dev.device_id, fresh_epoch_key.span(), dev.dh_x25519_pub);
+          if (sealed.has_value()) {
+            wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{dev.device_id, *sealed});
+          }
+        }
+        member.wrapped_epoch_key_for_devices =
+            shared::crypto::EpochKeyDistributor::encode_device_key_bundle(wrapped);
+        member.updated_at_ms = now_ms;
+        if (member.principal_id == principal_id) {
+          m.wrapped_epoch_key_for_devices = member.wrapped_epoch_key_for_devices;
+        }
+        (void)store_.upsert_chat_member(member);
+      }
+    }
+  }
+
   if (auto audit_st = record_audit_event(
           principal_id, is_guest ? "guest" : "user", "CHAT_PUBLIC_JOINED", std::string(chat_id),
-          std::nullopt, "{}", now_ms);
+          std::nullopt, "{\"new_epoch\":" + std::to_string(updated_chat.current_epoch) + "}",
+          now_ms);
       !audit_st.ok()) {
     std::fprintf(stderr, "[teleneko][warn] failed to record CHAT_PUBLIC_JOINED audit event: %s\n",
                  audit_st.message.c_str());
   }
   storage::ChatSummaryRecord summary;
-  summary.chat = *chat.value;
+  summary.chat = std::move(updated_chat);
   summary.membership = std::move(m);
   return storage::StorageResult<storage::ChatSummaryRecord>::success(std::move(summary));
 }
