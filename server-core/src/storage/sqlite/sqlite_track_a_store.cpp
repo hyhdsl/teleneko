@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace teleneko::server::storage {
 
@@ -1093,6 +1094,42 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_vie
 
     page.next_after_chat_seq = m.chat_seq;
     page.items.push_back(std::move(item));
+  }
+
+  // Batch-load ACTIVE media_sha256_refs in insertion order (`ref_id ASC`) for all
+  // non-recalled messages on this page so synced items preserve attachment refs
+  // and canonical `sig_sender` verification succeeds offline.
+  std::unordered_map<std::string, size_t> active_msg_idx;
+  std::vector<std::string> active_msg_ids;
+  for (size_t i = 0; i < page.items.size(); ++i) {
+    if (!page.items[i].message.is_recalled) {
+      active_msg_idx.emplace(page.items[i].message.message_id, i);
+      active_msg_ids.push_back(page.items[i].message.message_id);
+    }
+  }
+  if (!active_msg_ids.empty()) {
+    std::string msql =
+        "SELECT message_id, sha256_hex FROM chat_media_refs "
+        "WHERE chat_id = ? AND visibility_state = 'ACTIVE' AND message_id IN (";
+    for (size_t i = 0; i < active_msg_ids.size(); ++i) {
+      if (i > 0) msql += ',';
+      msql += '?';
+    }
+    msql += ") ORDER BY ref_id ASC";
+    StmtGuard mq;
+    if (sqlite3_prepare_v2(db_, msql.c_str(), -1, &mq.stmt, nullptr) == SQLITE_OK) {
+      bind_text(mq.stmt, 1, chat_id);
+      for (size_t i = 0; i < active_msg_ids.size(); ++i) {
+        bind_text(mq.stmt, static_cast<int>(i + 2U), active_msg_ids[i]);
+      }
+      while (sqlite3_step(mq.stmt) == SQLITE_ROW) {
+        const std::string mid = col_text(mq.stmt, 0);
+        const auto it = active_msg_idx.find(mid);
+        if (it != active_msg_idx.end()) {
+          page.items[it->second].message.media_sha256_refs.push_back(col_text(mq.stmt, 1));
+        }
+      }
+    }
   }
 
   return StorageResult<SyncPageResult>::success(std::move(page));

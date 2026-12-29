@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -294,6 +295,7 @@ class TrackAChatService {
  private:
   storage::ITrackAStore& store_;                         ///< Track A persistence store.
   shared::crypto::Ed25519KeyPair server_checkpoint_key_; ///< Server signing keypair for checkpoints/tombstones.
+  mutable std::mutex audit_chain_mutex_;                 ///< Serializes `last_audit_hash_` chaining across threads.
   std::array<uint8_t, 32> last_audit_hash_{};            ///< Cached tip hash for audit-log chaining.
 };
 

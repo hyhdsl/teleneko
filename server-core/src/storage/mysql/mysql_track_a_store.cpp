@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
 
 namespace teleneko::server::storage {
 
@@ -932,6 +933,37 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
     page.next_after_chat_seq = m.chat_seq;
     page.items.push_back(std::move(item));
   }
+
+  // Batch-load ACTIVE media_sha256_refs in insertion order (`ref_id ASC`) for all
+  // non-recalled messages on this page so synced items preserve attachment refs
+  // and canonical `sig_sender` verification succeeds offline.
+  std::unordered_map<std::string, size_t> active_msg_idx;
+  std::string in_clause;
+  for (size_t i = 0; i < page.items.size(); ++i) {
+    if (!page.items[i].message.is_recalled) {
+      active_msg_idx.emplace(page.items[i].message.message_id, i);
+      if (!in_clause.empty()) in_clause += ',';
+      in_clause += quote_str_unlocked(page.items[i].message.message_id);
+    }
+  }
+  if (!in_clause.empty()) {
+    const std::string msql =
+        "SELECT message_id, sha256_hex FROM chat_media_refs WHERE chat_id=" +
+        quote_str_unlocked(chat_id) + " AND visibility_state='ACTIVE' AND message_id IN (" +
+        in_clause + ") ORDER BY ref_id ASC";
+    if (mysql_real_query(conn_, msql.data(), static_cast<unsigned long>(msql.size())) == 0) {
+      MysqlResGuard mg{mysql_store_result(conn_)};
+      while (MYSQL_ROW mrow = mg.res ? mysql_fetch_row(mg.res) : nullptr) {
+        auto* mlens = mysql_fetch_lengths(mg.res);
+        const std::string mid = field_str(mrow, mlens, 0);
+        const auto it = active_msg_idx.find(mid);
+        if (it != active_msg_idx.end()) {
+          page.items[it->second].message.media_sha256_refs.push_back(field_str(mrow, mlens, 1));
+        }
+      }
+    }
+  }
+
   return StorageResult<SyncPageResult>::success(std::move(page));
 }
 

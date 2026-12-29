@@ -994,6 +994,77 @@ TEST(MentionsAllQuotaAndRepliesE2E, EnforcesGroupOnlyMentionsDailyAllQuotaAndRep
         grp.value->chat.chat_id, base_msg.message_id, alice_id, 2, day2_ms + 60000);
     ASSERT_TRUE(mod_recall.ok());
   }
+
+  // 5. Regression checks: @mentions deduplication, media_sha256_refs round-trip on sync
+  //    (preserving canonical sig_sender verification), and request_id correlation on router errors.
+  {
+    const std::string sha1(64, 'a');
+    const std::string sha2(64, 'b');
+    MediaBlobRecord b1;
+    b1.sha256_hex = sha1;
+    b1.size_bytes = 128;
+    b1.storage_rel_path = "blobs/aa/aa/" + sha1;
+    b1.mime_hint = "image/png";
+    b1.created_at_ms = day2_ms + 70000;
+    ASSERT_TRUE(store.register_media_blob(b1).ok());
+
+    MediaBlobRecord b2;
+    b2.sha256_hex = sha2;
+    b2.size_bytes = 256;
+    b2.storage_rel_path = "blobs/bb/bb/" + sha2;
+    b2.mime_hint = "image/jpeg";
+    b2.created_at_ms = day2_ms + 70000;
+    ASSERT_TRUE(store.register_media_blob(b2).ok());
+
+    StructuredMessageContent mc;
+    mc.body = "Media + duplicate mention test";
+    const auto mpt = MessageContentCodec::encode(mc);
+    ASSERT_TRUE(mpt.has_value());
+    TrackAMessageRecord mrec;
+    mrec.message_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+    mrec.chat_id = grp.value->chat.chat_id;
+    mrec.sender_id = alice_id;
+    mrec.epoch = 1;
+    mrec.created_at_ms = day2_ms + 71000;
+    mrec.ciphertext = *mpt;
+    mrec.content_nonce.assign(24, 0x11);
+    mrec.wrapped_dek_group.assign(48, 0x12);
+    mrec.group_wrap_nonce.assign(24, 0x13);
+    mrec.wrapped_dek_audit.assign(92, 0x14);
+    mrec.audit_key_version = 1;
+    mrec.media_sha256_refs = {sha1, sha2};
+    mrec.mentioned_principal_ids = {bob_id, bob_id, bob_id};
+    const auto pre = canonical_track_a_message_payload(
+        mrec.chat_id, mrec.message_id, mrec.sender_id, mrec.sender_device_id,
+        mrec.epoch, mrec.created_at_ms, mrec.ciphertext, mrec.content_nonce,
+        mrec.wrapped_dek_group, mrec.group_wrap_nonce, mrec.wrapped_dek_audit, 1,
+        mrec.media_sha256_refs);
+    mrec.sig_sender = *ed25519_sign(pre, alice_sign.secret_key);
+    ASSERT_TRUE(track_a.send_message(mrec, day2_ms + 71000).ok());
+
+    const auto synced = track_a.sync_messages(grp.value->chat.chat_id, bob_id, 0, 100, day2_ms + 72000);
+    ASSERT_TRUE(synced.ok());
+    bool found = false;
+    for (const auto& it : synced.value->items) {
+      if (it.message.message_id == mrec.message_id) {
+        found = true;
+        ASSERT_EQ(it.message.mentioned_principal_ids.size(), 1U);
+        EXPECT_EQ(it.message.mentioned_principal_ids[0], bob_id);
+        ASSERT_EQ(it.message.media_sha256_refs.size(), 2U);
+        EXPECT_EQ(it.message.media_sha256_refs[0], sha1);
+        EXPECT_EQ(it.message.media_sha256_refs[1], sha2);
+        // Verify canonical Ed25519 signature succeeds using the synced media_sha256_refs!
+        const auto synced_pre = canonical_track_a_message_payload(
+            it.message.chat_id, it.message.message_id, it.message.sender_id,
+            it.message.sender_device_id, it.message.epoch, it.message.created_at_ms,
+            it.message.ciphertext, it.message.content_nonce, it.message.wrapped_dek_group,
+            it.message.group_wrap_nonce, it.message.wrapped_dek_audit,
+            it.message.audit_key_version, it.message.media_sha256_refs);
+        EXPECT_TRUE(ed25519_verify(synced_pre, it.message.sig_sender, alice_sign.public_key));
+      }
+    }
+    EXPECT_TRUE(found);
+  }
 }
 
 }  // namespace

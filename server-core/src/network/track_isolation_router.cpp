@@ -70,6 +70,15 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
                                                    const BinaryFrameHeader& header,
                                                    std::span<const uint8_t> payload,
                                                    int64_t now_ms) {
+  // Automatically propagate the inbound frame's request_id into every ControlError
+  // response emitted by this dispatch call so async clients can correlate failures.
+  const auto make_error = [&](ProtocolErrorCode code, std::string_view message,
+                              bool disconnect = false,
+                              uint16_t req_id = 0) -> RoutedFrameResponse {
+    return TrackIsolationRouter::make_error(
+        code, message, disconnect, req_id != 0 ? req_id : header.request_id);
+  };
+
   // First-line gate: reject any frame whose track header does not match its msg_type range.
   if (!shared::protocol::is_msg_type_valid_for_track(header.track, header.msg_type)) {
     return make_error(ProtocolErrorCode::TrackViolation, "cross-track frame violation", true);
@@ -348,6 +357,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         out->set_reply_target_recalled(item.message.reply_target_recalled);
         out->set_reply_to_chat_seq(item.message.reply_to_chat_seq);
         if (!item.message.is_recalled) {
+          for (const auto& sha : item.message.media_sha256_refs) {
+            out->add_media_sha256_refs(sha);
+          }
           auto* env = out->mutable_envelope();
           env->set_ciphertext(item.message.ciphertext.data(), item.message.ciphertext.size());
           env->set_content_nonce(item.message.content_nonce.data(),
