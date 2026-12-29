@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Verify naming hygiene and sanitized English-only sources
         run: |
@@ -81,7 +81,7 @@ jobs:
           --health-retries=20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install system dependencies
         run: |
@@ -92,7 +92,13 @@ jobs:
             libasio-dev nlohmann-json3-dev libsqlite3-dev libmariadb-dev \
             libspdlog-dev libcli11-dev libgtest-dev
 
-      - name: Configure, build (-Werror), and test (Release + Live MySQL 8.0)
+      - name: Configure, build (-Werror), and test (Release)
+        run: |
+          cmake --preset linux-gcc-release -DTELENEKO_WERROR=ON
+          cmake --build --preset linux-gcc-release
+          ctest --preset linux-gcc-release --output-on-failure
+
+      - name: Run Live MySQL 8.0 integration test
         env:
           TELENEKO_MYSQL_HOST: 127.0.0.1
           TELENEKO_MYSQL_PORT: "3306"
@@ -100,16 +106,14 @@ jobs:
           TELENEKO_MYSQL_PASSWORD: teleneko_test_pass
           TELENEKO_MYSQL_DB: teleneko_test
         run: |
-          cmake --preset linux-gcc-release -DTELENEKO_WERROR=ON
-          cmake --build --preset linux-gcc-release
-          ctest --preset linux-gcc-release --output-on-failure
+          ./build/linux-gcc-release/tests/teleneko_server_core_tests --gtest_filter="LiveMysqlTrackAStoreTest.*"
 
   linux-asan-ubsan:
     name: Linux ASan + UBSan (-Werror)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install system dependencies
         run: |
