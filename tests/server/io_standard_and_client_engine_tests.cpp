@@ -27,6 +27,7 @@
 #include "teleneko/server/network/tls_frame_gateway.hpp"
 #include "teleneko/server/network/track_isolation_router.hpp"
 #include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
+#include "teleneko/server/track_a/cas_media_storage.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 #include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
 #include "teleneko/shared/crypto/dual_key_envelope.hpp"
@@ -1298,6 +1299,278 @@ TEST(ClientAppEngineE2E, FullFlowMultiAuditorEpochUnsealSearchVaultAndReconnectR
   gateway2->stop();
   server_io2->stop();
   if (server_thread2.joinable()) server_thread2.join();
+}
+
+TEST(ClientAppEngineE2E, TrackBHandshakeBurnAfterReadMediaCasGovernanceMerkleAndGuest) {
+  TempDirGuard tmp("teleneko_app_engine_m40b_e2e");
+  EphemeralTestPki pki;
+  ASSERT_TRUE(generate_ephemeral_pki(tmp.dir, pki));
+
+  SqliteTrackAStore store((tmp.dir / "track_a.sqlite").string());
+  const std::filesystem::path mig =
+      std::filesystem::path(TELENEKO_SOURCE_DIR) / "migrations/sqlite/0001_initial_track_a_schema.sql";
+  ASSERT_TRUE(store.apply_migrations(load_text_file(mig)).ok());
+
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+  const auto tak = X25519KeyPair::generate();
+  ServerPolicyRecord pol;
+  pol.default_retention_days = 30;
+  pol.max_retention_days = 90;
+  pol.self_recall_window_sec = 300;
+  pol.guest_enabled = true;
+  pol.active_audit_key_version = 1;
+  pol.active_tak_pub = tak.public_key;
+  pol.audit_policy_mode = AuditPolicyMode::Single;
+  pol.active_audit_auditors = {AuditorPublicKey{"default", tak.public_key}};
+  pol.updated_at_ms = now_ms;
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+
+  const std::string alice_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string bob_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  auto seed_user = [&](const std::string& uid, const std::string& uname, const std::string& pw) {
+    UserRecord u;
+    u.user_id = uid;
+    u.username = uname;
+    u.password_hash = *TotpAuthenticator::hash_secret_argon2id(pw);
+    u.identity_ed25519_pub = Ed25519KeyPair::generate().public_key;
+    u.status = "active";
+    u.created_at_ms = now_ms;
+    ASSERT_TRUE(store.create_user(u).ok());
+  };
+  seed_user(alice_id, "m40b_alice", "alice-pass-1");
+  seed_user(bob_id, "m40b_bob", "bob-pass-1");
+
+  AuthenticationService auth_svc(store);
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+  RamOnlyFrameForwarder track_b;
+  CasMediaStorage cas(tmp.dir / "media", store);
+  TrackIsolationRouter router(track_a, track_b, &cas);
+  router.set_auth_service(&auth_svc);
+
+  asio::io_context server_io;
+  TlsGatewayConfig gw_cfg;
+  gw_cfg.bind_address = "127.0.0.1";
+  gw_cfg.port = 0;
+  gw_cfg.cert_chain_pem_path = pki.server_cert_pem.string();
+  gw_cfg.private_key_pem_path = pki.server_key_pem.string();
+  TlsFrameGateway gateway(server_io, gw_cfg, store, auth_svc, track_a, track_b, router);
+  gateway.start();
+  const uint16_t port = gateway.bound_port();
+  std::thread server_thread([&]() { server_io.run(); });
+  struct StopGuard {
+    TlsFrameGateway& gw;
+    asio::io_context& io;
+    std::thread& th;
+    ~StopGuard() {
+      gw.stop();
+      io.stop();
+      if (th.joinable()) th.join();
+    }
+  } guard{gateway, server_io, server_thread};
+
+  teleneko::client::config::ClientRuntimeConfig cli_cfg;
+  cli_cfg.server_host = "127.0.0.1";
+  cli_cfg.server_port = port;
+  cli_cfg.ca_bundle_pem_path = pki.ca_cert_pem.string();
+  cli_cfg.verify_peer = true;
+  cli_cfg.heartbeat_interval_sec = 0;
+  cli_cfg.auto_reconnect = false;
+
+  ClientAppEngine alice(cli_cfg);
+  ClientAppEngine bob(cli_cfg);
+  ClientAppEngine guest(cli_cfg);
+  ASSERT_TRUE(alice.connect().ok);
+  ASSERT_TRUE(bob.connect().ok);
+  ASSERT_TRUE(guest.connect().ok);
+
+  const auto a_auth = alice.login("m40b_alice", "alice-pass-1", "", "alice-desk");
+  ASSERT_TRUE(a_auth.ok) << a_auth.error;
+  const auto b_auth = bob.login("m40b_bob", "bob-pass-1", "", "bob-desk");
+  ASSERT_TRUE(b_auth.ok) << b_auth.error;
+
+  // 1. Guest lease login + Track B hard isolation rejection.
+  const auto g_auth = guest.login_as_guest("GuestVisitor");
+  ASSERT_TRUE(g_auth.ok) << g_auth.error;
+  EXPECT_TRUE(g_auth.value->is_guest);
+  EXPECT_TRUE(PrefixedUuidV7::parse_expecting(g_auth.value->user_id, EntityPrefix::Guest).has_value());
+  const auto g_tb = guest.initiate_track_b_session(bob_id, b_auth.value->device_id);
+  EXPECT_FALSE(g_tb.ok);
+  EXPECT_EQ(g_tb.code, ProtocolErrorCode::TrackBGuestForbidden);
+  guest.disconnect();
+
+  // 2. Device directory lookup + online password change.
+  const auto dev_dir = alice.lookup_user_devices(bob_id);
+  ASSERT_TRUE(dev_dir.ok) << dev_dir.error;
+  ASSERT_EQ(dev_dir.value->devices.size(), 1U);
+  EXPECT_EQ(dev_dir.value->devices[0].device_id, b_auth.value->device_id);
+  EXPECT_TRUE(dev_dir.value->devices[0].is_online);
+  ASSERT_TRUE(alice.change_password("alice-pass-1", "alice-pass-2").ok);
+
+  // 3. Track A E2EE Media CAS upload/download (300 KiB multi-chunk), forwarding, governance & Merkle.
+  const auto grp1 = alice.create_chat("group", "Media & Gov Group", {bob_id});
+  ASSERT_TRUE(grp1.ok) << grp1.error;
+  const auto grp2 = alice.create_chat("group", "Forward Target Group", {bob_id});
+  ASSERT_TRUE(grp2.ok) << grp2.error;
+  ASSERT_TRUE(bob.refresh_chats().ok);
+
+  std::vector<uint8_t> media_plain(300U * 1024U);
+  for (size_t i = 0; i < media_plain.size(); ++i) {
+    media_plain[i] = static_cast<uint8_t>((i * 31U + 17U) & 0xFFU);
+  }
+  const auto att_res = alice.upload_track_a_media(
+      *grp1.value, media_plain, "spec.bin", "application/octet-stream");
+  ASSERT_TRUE(att_res.ok) << att_res.error;
+  EXPECT_EQ(att_res.value->size_bytes, media_plain.size());
+
+  StructuredMessageContent media_msg;
+  media_msg.kind = MessageContentKind::Media;
+  media_msg.body = "Attached encrypted binary spec";
+  media_msg.attachments.push_back(*att_res.value);
+  const auto sent_media = alice.send_track_a_message(*grp1.value, media_msg);
+  ASSERT_TRUE(sent_media.ok) << sent_media.error;
+
+  const auto downloaded = bob.download_track_a_media(*grp1.value, *att_res.value);
+  ASSERT_TRUE(downloaded.ok) << downloaded.error;
+  ASSERT_EQ(downloaded.value->size(), media_plain.size());
+  EXPECT_EQ(std::memcmp(downloaded.value->data(), media_plain.data(), media_plain.size()), 0);
+
+  // Forward message to grp2.
+  const auto fwd_res = alice.forward_track_a_message(*grp1.value, sent_media.value->message_id,
+                                                     *grp2.value, "m40b_alice");
+  ASSERT_TRUE(fwd_res.ok) << fwd_res.error;
+  const auto grp2_msgs = alice.get_chat_messages(*grp2.value);
+  ASSERT_EQ(grp2_msgs.size(), 1U);
+  ASSERT_TRUE(grp2_msgs[0].content.forward_origin.has_value());
+  EXPECT_TRUE(grp2_msgs[0].content.forward_origin->is_forwarded);
+
+  // Governance operations: announcement, slow mode, L2 policy, personal mute, role, mute, ownership.
+  ASSERT_TRUE(alice.set_announcement(*grp1.value, {'H', 'e', 'l', 'l', 'o'}).ok);
+  ASSERT_TRUE(alice.set_slow_mode(*grp1.value, 15).ok);
+  ChatPolicyUpdateInput pol_upd;
+  pol_upd.allow_member_invite = true;
+  pol_upd.retention_days_override = 14;
+  const auto pol_res = alice.update_chat_policy(*grp1.value, pol_upd);
+  ASSERT_TRUE(pol_res.ok) << pol_res.error;
+  EXPECT_TRUE(pol_res.value->allow_member_invite);
+  ASSERT_TRUE(pol_res.value->retention_days_override.has_value());
+  EXPECT_EQ(*pol_res.value->retention_days_override, 14U);
+  ASSERT_TRUE(alice.set_chat_mute(*grp1.value, now_ms + 3'600'000LL).ok);
+  ASSERT_TRUE(alice.set_member_role(*grp1.value, bob_id, "admin").ok);
+  ASSERT_TRUE(alice.mute_member(*grp1.value, bob_id, 0).ok);
+  ASSERT_TRUE(alice.transfer_ownership(*grp1.value, bob_id).ok);
+
+  // Merkle checkpoint creation + client-side cryptographic verification.
+  const std::array<uint8_t, 32> leaf1 = sha256_digest(
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>("leaf1"), 5));
+  ASSERT_TRUE(track_a.create_signed_checkpoint(*grp1.value, 1, 1, {leaf1}, now_ms + 1000).ok());
+  const auto ckpt = alice.verify_chat_checkpoint(*grp1.value);
+  ASSERT_TRUE(ckpt.ok) << ckpt.error;
+  EXPECT_EQ(ckpt.value->checkpoint_seq, 1U);
+  EXPECT_EQ(ckpt.value->range_end_seq, 1U);
+
+  // 4. Track B 1:1 online-only Double Ratchet handshake, bidirectional burn-after-read, & ShutdownWipe.
+  const auto sid_res = alice.initiate_track_b_session(bob_id, b_auth.value->device_id);
+  ASSERT_TRUE(sid_res.ok) << sid_res.error;
+  const std::string sid = *sid_res.value;
+
+  bool bob_saw_offer = false;
+  for (int i = 0; i < 40; ++i) {
+    for (const auto& s : bob.snapshot().track_b_sessions) {
+      if (s.session_id == sid && s.pending_accept) {
+        bob_saw_offer = true;
+        break;
+      }
+    }
+    if (bob_saw_offer) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  ASSERT_TRUE(bob_saw_offer);
+  ASSERT_TRUE(bob.accept_track_b_session(sid).ok);
+
+  bool alice_active = false;
+  for (int i = 0; i < 40; ++i) {
+    for (const auto& s : alice.snapshot().track_b_sessions) {
+      if (s.session_id == sid && s.active) {
+        alice_active = true;
+        break;
+      }
+    }
+    if (alice_active) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  ASSERT_TRUE(alice_active);
+
+  const std::string sec1 = "track-b-ephemeral-secret-1";
+  ASSERT_TRUE(alice
+                  .send_track_b_message(
+                      sid,
+                      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sec1.data()),
+                                               sec1.size()),
+                      30)
+                  .ok);
+
+  uint64_t bob_vid = 0;
+  for (int i = 0; i < 40; ++i) {
+    for (const auto& n : bob.snapshot().track_b_unread_notices) {
+      if (n.session_id == sid) {
+        bob_vid = n.volatile_id;
+        break;
+      }
+    }
+    if (bob_vid != 0) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  ASSERT_NE(bob_vid, 0U);
+  const auto burned1 = bob.read_and_burn_track_b_message(sid, bob_vid);
+  ASSERT_TRUE(burned1.ok) << burned1.error;
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(burned1.value->data()), burned1.value->size()),
+            sec1);
+  // Second read must fail (burned) and Track B plaintext must never appear in local search.
+  EXPECT_FALSE(bob.read_and_burn_track_b_message(sid, bob_vid).ok);
+  EXPECT_TRUE(bob.search_local_messages("ephemeral-secret").empty());
+
+  // Bob replies on Track B (triggers DH ratchet step on Alice).
+  const std::string sec2 = "track-b-ephemeral-reply-2";
+  ASSERT_TRUE(bob
+                  .send_track_b_message(
+                      sid,
+                      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sec2.data()),
+                                               sec2.size()),
+                      30)
+                  .ok);
+  uint64_t alice_vid = 0;
+  for (int i = 0; i < 40; ++i) {
+    for (const auto& n : alice.snapshot().track_b_unread_notices) {
+      if (n.session_id == sid) {
+        alice_vid = n.volatile_id;
+        break;
+      }
+    }
+    if (alice_vid != 0) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  ASSERT_NE(alice_vid, 0U);
+  const auto burned2 = alice.read_and_burn_track_b_message(sid, alice_vid);
+  ASSERT_TRUE(burned2.ok) << burned2.error;
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(burned2.value->data()), burned2.value->size()),
+            sec2);
+
+  // Graceful gateway shutdown broadcasts TrackBShutdownWipe -> clients wipe Track B RAM state.
+  gateway.stop();
+  bool wiped = false;
+  for (int i = 0; i < 40; ++i) {
+    if (alice.snapshot().track_b_sessions.empty() && bob.snapshot().track_b_sessions.empty()) {
+      wiped = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  EXPECT_TRUE(wiped);
+
+  alice.disconnect();
+  bob.disconnect();
 }
 
 }  // namespace
