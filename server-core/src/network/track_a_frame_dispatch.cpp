@@ -25,6 +25,15 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
     const BinaryFrameHeader& header,
     std::span<const uint8_t> payload,
     int64_t now_ms) {
+  // Automatically propagate the inbound frame's request_id into every ControlError
+  // emitted by Track A dispatch so async clients can correlate failures.
+  const auto make_error = [&](ProtocolErrorCode code, std::string_view message,
+                              bool disconnect = false,
+                              uint16_t req_id = 0) -> RoutedFrameResponse {
+    return TrackIsolationRouter::make_error(
+        code, message, disconnect, req_id != 0 ? req_id : header.request_id);
+  };
+
     if (header.msg_type == FrameMsgType::TrackASendMessage) {
       teleneko::proto::track_a::SendMessageRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {

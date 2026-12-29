@@ -1,9 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "teleneko/server/api/mcp_server_adapter.hpp"
@@ -719,6 +723,75 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
   ASSERT_TRUE(joint_dec.has_value());
   EXPECT_EQ(std::string(reinterpret_cast<const char*>(joint_dec->data()), joint_dec->size()),
             joint_pt);
+
+  // Verify MySQL 8.0 concurrent append_message sequence monotonicity + atomic @all quota under contention.
+  const std::string conc_chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  ASSERT_TRUE(store
+                  .create_chat(ChatRecord{conc_chat_id, "group", "MySQL-Conc", 1, std::nullopt,
+                                          std::nullopt, {}, {}, now + 800})
+                  .ok());
+  ASSERT_TRUE(store
+                  .upsert_chat_member(ChatMemberRecord{
+                      conc_chat_id, admin_id, ChatRole::Owner,
+                      default_permission_mask(ChatRole::Owner), 1, "active", {}, now + 800})
+                  .ok());
+
+  std::mutex mysql_seq_mu;
+  std::vector<uint64_t> mysql_seqs;
+  std::atomic<int> mysql_send_errs{0};
+  std::atomic<int> mysql_quota_ok{0};
+  std::atomic<int> mysql_quota_denied{0};
+  {
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 6; ++t) {
+      workers.emplace_back([&, t]() {
+        for (int j = 0; j < 5; ++j) {
+          TrackAMessageRecord cm;
+          cm.message_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+          cm.chat_id = conc_chat_id;
+          cm.sender_id = admin_id;
+          cm.epoch = 1;
+          cm.created_at_ms = now + 1000 + t * 100 + j;
+          cm.ciphertext = {0x01, 0x02};
+          cm.content_nonce.assign(24, 0x11);
+          cm.wrapped_dek_group.assign(48, 0x22);
+          cm.group_wrap_nonce.assign(24, 0x33);
+          cm.wrapped_dek_audit.assign(92, 0x44);
+          cm.audit_key_version = 1;
+          const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
+              cm.chat_id, cm.message_id, cm.sender_id, cm.sender_device_id, cm.epoch,
+              cm.created_at_ms, cm.ciphertext, cm.content_nonce, cm.wrapped_dek_group,
+              cm.group_wrap_nonce, cm.wrapped_dek_audit, cm.audit_key_version,
+              cm.media_sha256_refs);
+          cm.sig_sender = *teleneko::shared::crypto::ed25519_sign(pre, admin_sign_kp.secret_key);
+          const auto r = svc.send_message(cm, cm.created_at_ms);
+          if (!r.ok()) {
+            ++mysql_send_errs;
+          } else {
+            std::lock_guard<std::mutex> lk(mysql_seq_mu);
+            mysql_seqs.push_back(*r.value);
+          }
+        }
+        // Contend on atomic @all daily quota (daily_limit = 3 across 6 threads).
+        const auto qst = store.consume_mention_all_quota_atomic(
+            conc_chat_id, admin_id, 20000, 3, now + 2000 + t);
+        if (qst.ok()) {
+          ++mysql_quota_ok;
+        } else if (qst.code == ProtocolErrorCode::RateLimited) {
+          ++mysql_quota_denied;
+        }
+      });
+    }
+    for (auto& w : workers) w.join();
+  }
+  EXPECT_EQ(mysql_send_errs.load(), 0);
+  ASSERT_EQ(mysql_seqs.size(), 30U);
+  std::set<uint64_t> mysql_uniq(mysql_seqs.begin(), mysql_seqs.end());
+  ASSERT_EQ(mysql_uniq.size(), 30U);
+  EXPECT_EQ(*mysql_uniq.begin(), 1U);
+  EXPECT_EQ(*mysql_uniq.rbegin(), 30U);
+  EXPECT_EQ(mysql_quota_ok.load(), 3);
+  EXPECT_EQ(mysql_quota_denied.load(), 3);
 }
 
 TEST(TrackAMultiAuditorEnvelopeTest, PersistsPolicyAndSupportsAnyOfNAndAllOfNJointOfflineAudit) {

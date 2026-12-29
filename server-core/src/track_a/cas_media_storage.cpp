@@ -9,6 +9,7 @@
  */
 #include "teleneko/server/track_a/cas_media_storage.hpp"
 
+#include <atomic>
 #include <fstream>
 
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
@@ -42,11 +43,12 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
   }
 
   // 2. Deduplicate: skip disk write if the identical SHA-256 blob already exists.
-  //    Otherwise write to a staging .tmp file and atomically rename into place.
+  //    Otherwise write to a unique per-call staging .tmp file and atomically rename into place
+  //    so concurrent uploads of the same SHA-256 blob never collide on the staging path.
   if (!std::filesystem::exists(*abs_path, ec)) {
-    const auto tmp_path = *abs_path;
-    auto staging = tmp_path;
-    staging += ".tmp";
+    static std::atomic<uint64_t> g_staging_seq{0};
+    auto staging = *abs_path;
+    staging += ".tmp." + std::to_string(g_staging_seq.fetch_add(1, std::memory_order_relaxed));
     std::ofstream ofs(staging, std::ios::binary | std::ios::trunc);
     if (!ofs) {
       return storage::StorageResult<storage::MediaBlobRecord>::failure(
@@ -64,9 +66,15 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
     }
     std::filesystem::rename(staging, *abs_path, ec);
     if (ec) {
-      std::filesystem::remove(staging, ec);
-      return storage::StorageResult<storage::MediaBlobRecord>::failure(
-          ProtocolErrorCode::InternalError, "failed to commit CAS blob: " + ec.message());
+      std::error_code rm_ec;
+      std::filesystem::remove(staging, rm_ec);
+      // If another concurrent uploader committed the identical content-addressed blob first,
+      // treat deduplication as success.
+      std::error_code ex_ec;
+      if (!std::filesystem::exists(*abs_path, ex_ec)) {
+        return storage::StorageResult<storage::MediaBlobRecord>::failure(
+            ProtocolErrorCode::InternalError, "failed to commit CAS blob: " + ec.message());
+      }
     }
   }
 
