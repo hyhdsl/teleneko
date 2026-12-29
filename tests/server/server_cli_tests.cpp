@@ -626,6 +626,61 @@ TEST(ServerCliOpsTreeTest, FullUserDeviceChatPolicyAuditTreeAndSessionRepl) {
               0)
         << err_both.str();
     EXPECT_EQ(nlohmann::json::parse(out_both.str())["plaintext"], secret_pt);
+
+    // Air-gapped flow: `audit policy show`, `audit decrypt-share`, and `audit combine-shares`
+    std::ostringstream out_ap, err_ap;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "audit", "policy", "show"},
+                          out_ap, err_ap),
+              0)
+        << err_ap.str();
+    EXPECT_EQ(nlohmann::json::parse(out_ap.str())["audit_policy_mode"], "all_of_n");
+    EXPECT_EQ(nlohmann::json::parse(out_ap.str())["active_audit_auditors"].size(), 2U);
+
+    const auto share_a_file = tmp / "share_a.json";
+    const auto share_b_file = tmp / "share_b.json";
+    std::ostringstream out_sa, err_sa, out_sb, err_sb;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "audit", "decrypt-share",
+                           "--tak-priv", key_a.string(), "--chat-id", chat_id,
+                           "--message-id", msg_id, "--out", share_a_file.string()},
+                          out_sa, err_sa),
+              0)
+        << err_sa.str();
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "audit", "decrypt-share",
+                           "--tak-priv", key_b.string(), "--chat-id", chat_id,
+                           "--message-id", msg_id, "--out", share_b_file.string()},
+                          out_sb, err_sb),
+              0)
+        << err_sb.str();
+
+    // Combine shares in reverse order (B then A) without touching private keys
+    std::ostringstream out_comb, err_comb;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "audit", "combine-shares",
+                           "--chat-id", chat_id, "--message-id", msg_id,
+                           "--share", share_b_file.string(), "--share", share_a_file.string()},
+                          out_comb, err_comb),
+              0)
+        << err_comb.str();
+    EXPECT_EQ(nlohmann::json::parse(out_comb.str())["plaintext"], secret_pt);
+
+    // Verify `chat list`, `user reset-password`, and `version`
+    std::ostringstream out_cl, err_cl;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "list"},
+                          out_cl, err_cl),
+              0)
+        << err_cl.str();
+    ASSERT_GE(nlohmann::json::parse(out_cl.str()).size(), 1U);
+
+    std::ostringstream out_pw, err_pw;
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "user", "reset-password",
+                           "--user-id", bob_id, "--password", "NewStrongPass99!"},
+                          out_pw, err_pw),
+              0)
+        << err_pw.str();
+    EXPECT_TRUE(nlohmann::json::parse(out_pw.str())["password_reset"].get<bool>());
+
+    std::ostringstream out_ver, err_ver;
+    ASSERT_EQ(invoke_argv({"teleneko", "--json", "version"}, out_ver, err_ver), 0) << err_ver.str();
+    EXPECT_EQ(nlohmann::json::parse(out_ver.str())["version"], "0.1.0");
   }
 
   // 8. Interactive REPL with session-scoped `use-config`, `use-db`, `help`, & `json on`

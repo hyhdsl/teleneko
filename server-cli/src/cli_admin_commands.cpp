@@ -317,6 +317,61 @@ CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts,
   return CliExitCode::Ok;
 }
 
+CliExitCode run_cmd_user_reset_password(const UserResetPasswordOptions& opts,
+                                        const OutputStyle& style,
+                                        std::ostream& out,
+                                        std::ostream& err) {
+  if (!PrefixedUuidV7::parse_expecting(opts.user_id, EntityPrefix::User).has_value()) {
+    err << style.err_tag() << "invalid --user-id (expected u_<uuidv7>)\n";
+    return CliExitCode::InvalidArguments;
+  }
+  if (opts.new_password.size() < 8) {
+    err << style.err_tag() << "--password must be at least 8 bytes\n";
+    return CliExitCode::InvalidArguments;
+  }
+
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  const auto existing = store->find_user_by_id(opts.user_id);
+  if (!existing.ok()) {
+    err << style.err_tag() << "user not found: " << opts.user_id << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto hash = shared::crypto::TotpAuthenticator::hash_secret_argon2id(opts.new_password);
+  if (!hash.has_value()) {
+    err << style.err_tag() << "Argon2id password hashing failed\n";
+    return CliExitCode::RuntimeError;
+  }
+  if (auto st = store->update_user_password_hash(opts.user_id, *hash); !st.ok()) {
+    err << style.err_tag() << "password reset failed: " << st.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const int64_t now = current_utc_ms();
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_USER_PASSWORD_RESET", std::nullopt, opts.user_id,
+      nlohmann::json{{"username", existing.value->username}}.dump(), now);
+
+  if (style.json_output) {
+    out << nlohmann::json{{"user_id", opts.user_id},
+                          {"username", existing.value->username},
+                          {"password_reset", true},
+                          {"updated_at_ms", now}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Reset password for user " << existing.value->username << " ("
+        << opts.user_id << ")\n";
+  }
+  return CliExitCode::Ok;
+}
+
 CliExitCode run_cmd_user_reset_recovery_codes(const UserResetRecoveryCodesOptions& opts,
                                               const OutputStyle& style,
                                               std::ostream& out,
@@ -494,6 +549,52 @@ CliExitCode run_cmd_chat_create(const ChatCreateOptions& opts,
     out << j.dump(2) << "\n";
   } else {
     out << style.ok_tag() << "Created Track A chat " << chat.chat_id << " (" << chat.title << ")\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_list(const ChatListOptions& opts,
+                              const OutputStyle& style,
+                              std::ostream& out,
+                              std::ostream& err) {
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto chats = store->list_all_chats(opts.limit);
+  if (!chats.ok()) {
+    err << style.err_tag() << "list chats failed: " << chats.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& c : *chats.value) {
+      nlohmann::json item{
+          {"chat_id", c.chat_id},
+          {"chat_type", c.chat_type},
+          {"title", c.title},
+          {"current_epoch", c.current_epoch},
+          {"slow_mode_max_msgs_per_min", c.slow_mode_max_msgs_per_min},
+          {"created_at_ms", c.created_at_ms},
+      };
+      if (c.retention_days_override.has_value()) {
+        item["retention_days_override"] = *c.retention_days_override;
+      } else {
+        item["retention_days_override"] = nullptr;
+      }
+      arr.push_back(std::move(item));
+    }
+    out << arr.dump(2) << "\n";
+  } else {
+    out << "CHAT_ID\tTYPE\tEPOCH\tSLOW_MODE\tTITLE\n";
+    for (const auto& c : *chats.value) {
+      out << c.chat_id << "\t" << c.chat_type << "\t" << c.current_epoch << "\t"
+          << c.slow_mode_max_msgs_per_min << "\t" << c.title << "\n";
+    }
   }
   return CliExitCode::Ok;
 }

@@ -378,8 +378,12 @@ int run_cli_argv(int argc,
                  std::ostream& out,
                  std::ostream& err) {
   CLI::App app{"teleneko — production server operations & audit CLI"};
+  app.set_version_flag("-V,--version", "teleneko 0.1.0");
   app.require_subcommand(1);
   app.fallthrough(true);
+
+  auto* cmd_version = app.add_subcommand("version", "Print teleneko CLI version");
+  cmd_version->fallthrough(true);
 
   StoreConnectionConfig global_conn;
   bool json_flag = base_style.json_output;
@@ -451,6 +455,13 @@ int run_cli_argv(int argc,
   cmd_user_reset_rc->add_option("--user-id", user_reset_rc_opts.user_id, "User ID (u_<uuidv7>)")->required();
   cmd_user_reset_rc->add_option("--count", user_reset_rc_opts.count, "Number of recovery codes");
 
+  UserResetPasswordOptions user_reset_pw_opts;
+  auto* cmd_user_reset_pw = grp_user->add_subcommand("reset-password", "Reset a user's Argon2id password hash");
+  cmd_user_reset_pw->fallthrough(true);
+  cmd_user_reset_pw->add_option("--user-id", user_reset_pw_opts.user_id, "User ID (u_<uuidv7>)")->required();
+  cmd_user_reset_pw->add_option("--password", user_reset_pw_opts.new_password, "New password (min 8 bytes)")->required();
+  cmd_user_reset_pw->add_option("--operator-id", user_reset_pw_opts.operator_id, "Operator ID recorded in audit_logs");
+
   // --- device command tree ---
   auto* grp_device = app.add_subcommand("device", "Inspect and revoke user devices");
   grp_device->require_subcommand(1);
@@ -482,6 +493,11 @@ int run_cli_argv(int argc,
   cmd_chat_create->add_option("--owner", chat_create_opts.owner_user_id, "Optional initial owner user ID (u_<uuidv7>)");
   auto* opt_chat_create_ret = cmd_chat_create->add_option("--retention-days", chat_create_ret_val, "Per-chat retention days override");
 
+  ChatListOptions chat_list_opts;
+  auto* cmd_chat_list = grp_chat->add_subcommand("list", "List Track A chats (c_<uuidv7>)");
+  cmd_chat_list->fallthrough(true);
+  cmd_chat_list->add_option("--limit", chat_list_opts.limit, "Maximum chats to display");
+
   ChatInfoOptions chat_info_opts;
   auto* cmd_chat_info = grp_chat->add_subcommand("info", "Inspect Track A chat metadata and epoch");
   cmd_chat_info->fallthrough(true);
@@ -508,7 +524,8 @@ int run_cli_argv(int argc,
 
   ChatSetRetentionOptions chat_ret_opts;
   uint32_t chat_ret_days_val = 0;
-  auto* cmd_chat_ret = grp_chat->add_subcommand("set-retention", "Set or clear per-chat retention days override");
+  auto* cmd_chat_ret = grp_chat->add_subcommand("set-retention", "Legacy alias for `chat policy set --retention-days`");
+  cmd_chat_ret->group("");
   cmd_chat_ret->fallthrough(true);
   cmd_chat_ret->add_option("--chat-id", chat_ret_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
   auto* opt_chat_ret_days = cmd_chat_ret->add_option("--days", chat_ret_days_val, "Retention override in days");
@@ -542,7 +559,8 @@ int run_cli_argv(int argc,
 
   ChatSetSlowModeOptions chat_slow_opts;
   auto* cmd_chat_slow = grp_chat->add_subcommand(
-      "set-slow-mode", "Configure per-chat slow mode (max messages per minute per normal member)");
+      "set-slow-mode", "Legacy alias for `chat policy set --slow-mode`");
+  cmd_chat_slow->group("");
   cmd_chat_slow->fallthrough(true);
   cmd_chat_slow->add_option("--chat-id", chat_slow_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
   cmd_chat_slow->add_option("--actor", chat_slow_opts.actor_user_id, "Acting Admin/Owner user ID")->required();
@@ -747,11 +765,12 @@ int run_cli_argv(int argc,
   cmd_invite_revoke->fallthrough(true);
   cmd_invite_revoke->add_option("--invite-id", invite_revoke_opts.invite_id, "Invite ID (i_<uuidv7>)")->required();
 
-  // Backward-compatible top-level alias `audit-decrypt`
+  // Hidden backward-compatible top-level alias `audit-decrypt`
   AuditDecryptOptions legacy_audit_opts;
-  auto* cmd_audit_legacy = app.add_subcommand("audit-decrypt", "Alias for `audit decrypt` (offline decryption)");
+  auto* cmd_audit_legacy = app.add_subcommand("audit-decrypt", "Legacy alias for `audit decrypt`");
+  cmd_audit_legacy->group("");
   cmd_audit_legacy->fallthrough(true);
-  cmd_audit_legacy->add_option("--tak-priv", legacy_audit_opts.offline_tak_priv_path, "Offline TAK_priv hex file")->required();
+  cmd_audit_legacy->add_option("--tak-priv", legacy_audit_opts.offline_tak_priv_paths, "Offline TAK_priv hex file (repeatable)")->required();
   cmd_audit_legacy->add_option("--chat-id", legacy_audit_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
   cmd_audit_legacy->add_option("--message-id", legacy_audit_opts.message_id, "Retained message ID (m_<uuidv7>)")->required();
   cmd_audit_legacy->add_option("--operator-id", legacy_audit_opts.operator_id, "Operator ID recorded in audit_logs");
@@ -772,6 +791,14 @@ int run_cli_argv(int argc,
   OutputStyle style = base_style;
   style.json_output = json_flag;
 
+  if (cmd_version->parsed()) {
+    if (style.json_output) {
+      out << nlohmann::json{{"name", "teleneko"}, {"version", "0.1.0"}}.dump(2) << "\n";
+    } else {
+      out << "teleneko 0.1.0\n";
+    }
+    return 0;
+  }
   if (cmd_init->parsed()) {
     init_opts.conn = global_conn;
     return static_cast<int>(run_cmd_init(init_opts, style, out, err));
@@ -808,6 +835,10 @@ int run_cli_argv(int argc,
     user_reset_rc_opts.conn = global_conn;
     return static_cast<int>(run_cmd_user_reset_recovery_codes(user_reset_rc_opts, style, out, err));
   }
+  if (cmd_user_reset_pw->parsed()) {
+    user_reset_pw_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_user_reset_password(user_reset_pw_opts, style, out, err));
+  }
   if (cmd_dev_list->parsed()) {
     dev_list_opts.conn = global_conn;
     return static_cast<int>(run_cmd_device_list(dev_list_opts, style, out, err));
@@ -820,6 +851,10 @@ int run_cli_argv(int argc,
     chat_create_opts.conn = global_conn;
     if (opt_chat_create_ret->count() > 0) chat_create_opts.retention_days_override = chat_create_ret_val;
     return static_cast<int>(run_cmd_chat_create(chat_create_opts, style, out, err));
+  }
+  if (cmd_chat_list->parsed()) {
+    chat_list_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_chat_list(chat_list_opts, style, out, err));
   }
   if (cmd_chat_info->parsed()) {
     chat_info_opts.conn = global_conn;

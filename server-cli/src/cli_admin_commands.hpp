@@ -57,6 +57,14 @@ struct UserResetRecoveryCodesOptions {
   size_t count = 8;            ///< Number of fresh single-use recovery codes to generate.
 };
 
+/** @brief Options for `user reset-password` (operator Argon2id password reset). */
+struct UserResetPasswordOptions {
+  StoreConnectionConfig conn;               ///< Track A store connection configuration.
+  std::string user_id;                      ///< Target user ID (`u_<uuidv7>`).
+  std::string new_password;                 ///< New password (min 8 bytes; hashed with Argon2id).
+  std::string operator_id = "cli_operator"; ///< Operator ID recorded in `audit_logs`.
+};
+
 // --- device subcommands ---
 
 /** @brief Options for `device list` (active devices for a user). */
@@ -82,6 +90,12 @@ struct ChatCreateOptions {
   std::string title;                               ///< Human-readable chat title.
   std::optional<uint32_t> retention_days_override; ///< Optional per-chat retention window in days.
   std::string owner_user_id;                       ///< Optional initial owner user ID (`u_<uuidv7>`).
+};
+
+/** @brief Options for `chat list` (list Track A `c_<uuidv7>` chats). */
+struct ChatListOptions {
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  uint32_t limit = 100;        ///< Maximum number of Track A chats to return.
 };
 
 /** @brief Options for `chat info`. */
@@ -282,6 +296,8 @@ CliExitCode run_cmd_user_info(const UserInfoOptions& opts, const OutputStyle& st
 CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Replaces a user's single-use TOTP recovery codes with freshly generated ones. */
 CliExitCode run_cmd_user_reset_recovery_codes(const UserResetRecoveryCodesOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Resets a registered user's Argon2id password hash and records `CLI_USER_PASSWORD_RESET`. */
+CliExitCode run_cmd_user_reset_password(const UserResetPasswordOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
 /** @brief Lists active registered devices for a user. */
 CliExitCode run_cmd_device_list(const DeviceListOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
@@ -290,6 +306,8 @@ CliExitCode run_cmd_device_revoke(const DeviceRevokeOptions& opts, const OutputS
 
 /** @brief Creates a new Track A chat (`c_<uuidv7>`) and optionally assigns an initial owner. */
 CliExitCode run_cmd_chat_create(const ChatCreateOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Lists Track A chats (`c_<uuidv7>`) up to `opts.limit`. */
+CliExitCode run_cmd_chat_list(const ChatListOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Displays Track A chat metadata, epoch, and retention override (rejects `s_*`). */
 CliExitCode run_cmd_chat_info(const ChatInfoOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Lists active members and RBAC roles in a Track A chat (rejects `s_*`). */
