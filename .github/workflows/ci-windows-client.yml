@@ -5,9 +5,21 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test-windows:
+    name: Windows MSYS2 UCRT64 (${{ matrix.preset }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [win-ucrt64-debug, win-ucrt64-release]
     defaults:
       run:
         shell: msys2 {0}
@@ -31,8 +43,8 @@ jobs:
             mingw-w64-ucrt-x86_64-asio
             mingw-w64-ucrt-x86_64-gtest
 
-      - name: Configure, build, and test (Windows Client)
+      - name: Configure, build (-Werror), and test (Windows Client)
         run: |
-          cmake --preset win-ucrt64-debug
-          cmake --build --preset win-ucrt64-debug
-          ctest --preset win-ucrt64-debug --output-on-failure
+          cmake --preset ${{ matrix.preset }} -DTELENEKO_WERROR=ON
+          cmake --build --preset ${{ matrix.preset }}
+          ctest --preset ${{ matrix.preset }} --output-on-failure

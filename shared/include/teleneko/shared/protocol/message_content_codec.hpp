@@ -101,7 +101,7 @@ struct StructuredMessageContent {
   std::vector<MediaAttachment> attachments;  ///< Up to 16 E2EE media attachment descriptors.
   std::vector<MessageMentionInfo> mentions;  ///< Up to 64 principal mentions (group chats only).
   int64_t client_sent_at_ms = 0;             ///< Optional client UTC timestamp in milliseconds.
-  bool mention_all = false;                  ///< True for `@all` / `@全体成员` (group chats only).
+  bool mention_all = false;                  ///< True for `@all` broadcast mention (group chats only).
   std::optional<ReplyQuoteInfo> reply_quote; ///< Optional E2EE quote preview matching `reply_to_message_id`.
   std::optional<ForwardOrigin> forward_origin; ///< Optional E2EE forward attribution metadata.
   std::optional<GpgSignature> gpg_signature;   ///< Optional detached OpenPGP/GPG authorship signature.
