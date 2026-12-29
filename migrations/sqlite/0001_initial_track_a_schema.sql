@@ -27,7 +27,10 @@ CREATE TABLE IF NOT EXISTS users (
   totp_last_step INTEGER NOT NULL DEFAULT 0,
   recovery_codes_hash_json TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled', 'locked')),
-  created_at_ms INTEGER NOT NULL
+  created_at_ms INTEGER NOT NULL,
+  display_name TEXT NOT NULL DEFAULT '',
+  avatar_sha256 TEXT NOT NULL DEFAULT '',
+  bio TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS devices (
@@ -74,6 +77,8 @@ CREATE TABLE IF NOT EXISTS chat_members (
   wrapped_epoch_key_for_devices BLOB,
   last_read_seq INTEGER NOT NULL DEFAULT 0,
   updated_at_ms INTEGER NOT NULL,
+  muted_until_ms INTEGER NOT NULL DEFAULT 0,
+  notifications_muted_until_ms INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (chat_id, principal_id),
   CHECK (NOT (principal_id LIKE 'g_%' AND role IN ('owner', 'admin', 'moderator')))
 ) STRICT;
@@ -214,3 +219,21 @@ CREATE TABLE IF NOT EXISTS invite_tokens (
   created_at_ms INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_invite_tokens_expires ON invite_tokens(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS message_reactions (
+  chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL REFERENCES messages(message_id) ON DELETE CASCADE,
+  principal_id TEXT NOT NULL CHECK (principal_id LIKE 'u_%' OR principal_id LIKE 'g_%'),
+  emoji TEXT NOT NULL CHECK (length(emoji) > 0 AND length(emoji) <= 32),
+  created_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, message_id, principal_id, emoji)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_message_reactions_msg ON message_reactions(chat_id, message_id);
+
+CREATE TABLE IF NOT EXISTS user_blocks (
+  blocker_user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+  blocked_user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+  created_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (blocker_user_id, blocked_user_id),
+  CHECK (blocker_user_id <> blocked_user_id)
+) STRICT;

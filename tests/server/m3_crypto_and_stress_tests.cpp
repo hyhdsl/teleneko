@@ -81,8 +81,8 @@ TEST(M3SignatureVerificationTest, RejectsTamperedTrackAAndForgedTrackBBindSignat
   const auto alice_dh = X25519KeyPair::generate();
   const auto bob_dh = X25519KeyPair::generate();
 
-  UserRecord ua{alice_id, "alice", "unused", alice_sign.public_key, {}, false, 0, "[]", "active", now};
-  UserRecord ub{bob_id, "bob", "unused", bob_sign.public_key, {}, false, 0, "[]", "active", now};
+  UserRecord ua{alice_id, "alice", "unused", alice_sign.public_key, {}, false, 0, "[]", "active", now, "", "", ""};
+  UserRecord ub{bob_id, "bob", "unused", bob_sign.public_key, {}, false, 0, "[]", "active", now, "", "", ""};
   ASSERT_TRUE(env.store.create_user(ua).ok());
   ASSERT_TRUE(env.store.create_user(ub).ok());
   ASSERT_TRUE(env.store.register_device(DeviceRecord{
@@ -241,9 +241,9 @@ TEST(M3EpochKeyRedistributionTest, KickRotatesEpochAndSealsFreshKeyToRemainingAc
   const auto alice_dh_rev = X25519KeyPair::generate();
   const auto bob_dh = X25519KeyPair::generate();
 
-  ASSERT_TRUE(env.store.create_user(UserRecord{admin_id, "admin", "x", {}, {}, false, 0, "[]", "active", now}).ok());
-  ASSERT_TRUE(env.store.create_user(UserRecord{alice_id, "alice", "x", {}, {}, false, 0, "[]", "active", now}).ok());
-  ASSERT_TRUE(env.store.create_user(UserRecord{bob_id, "bob", "x", {}, {}, false, 0, "[]", "active", now}).ok());
+  ASSERT_TRUE(env.store.create_user(UserRecord{admin_id, "admin", "x", {}, {}, false, 0, "[]", "active", now, "", "", ""}).ok());
+  ASSERT_TRUE(env.store.create_user(UserRecord{alice_id, "alice", "x", {}, {}, false, 0, "[]", "active", now, "", "", ""}).ok());
+  ASSERT_TRUE(env.store.create_user(UserRecord{bob_id, "bob", "x", {}, {}, false, 0, "[]", "active", now, "", "", ""}).ok());
 
   ASSERT_TRUE(env.store.register_device(DeviceRecord{alice_dev1, alice_id, "laptop", {}, alice_dh1.public_key, std::nullopt, now, now}).ok());
   ASSERT_TRUE(env.store.register_device(DeviceRecord{alice_dev2, alice_id, "desktop", {}, alice_dh2.public_key, std::nullopt, now, now}).ok());

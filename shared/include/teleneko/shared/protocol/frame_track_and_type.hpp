@@ -42,6 +42,11 @@ enum class FrameMsgType : uint16_t {
   ControlChangePassword = 0x0009,      ///< Authenticated registered user self-service password change.
   ControlRegisterRequest = 0x000A,     ///< Self-service user registration with an admin-issued invite token.
   ControlRegisterResponse = 0x000B,    ///< Registration + initial device login grant.
+  ControlUpdateProfile = 0x000C,       ///< Update caller's public profile (display_name, avatar_sha256, bio).
+  ControlGetProfile = 0x000D,          ///< Query a registered user's public profile by user_id or username.
+  ControlPresenceUpdate = 0x000E,      ///< Update caller's RAM-only presence status (online/busy/away/invisible).
+  ControlPresenceQuery = 0x000F,       ///< Query RAM-only presence status for a batch of registered users.
+  ControlBlockUser = 0x0010,           ///< Block/unblock a registered user or list caller's blocked user IDs.
 
   // Track A (0x0100..0x01FF)
   TrackASendMessage = 0x0100,          ///< Submit an encrypted Track A message.
@@ -67,6 +72,13 @@ enum class FrameMsgType : uint16_t {
   TrackAReadCursorUpdate = 0x0114,     ///< Monotonically advance caller's `last_read_seq` in a chat.
   TrackALeaveChat = 0x0115,            ///< Voluntary member departure from a Track A chat (rotates epoch).
   TrackASetMemberRole = 0x0116,        ///< Promote or demote a Track A chat member's RBAC role.
+  TrackARenameChat = 0x0117,           ///< Rename a Track A group/channel/room title (Admin/Owner).
+  TrackATransferOwnership = 0x0118,    ///< Atomically transfer Owner role to another active registered member.
+  TrackAMuteMember = 0x0119,           ///< Temporarily mute or unmute a lower-privileged member in a Track A chat.
+  TrackAToggleReaction = 0x011A,       ///< Add or remove an emoji reaction on an active Track A message.
+  TrackAReactionPush = 0x011B,         ///< Server-pushed live emoji reaction update to online chat members.
+  TrackATypingIndicator = 0x011C,      ///< RAM-only live typing indicator (client -> server -> online chat members).
+  TrackASetChatMute = 0x011D,          ///< Update caller's own per-chat notification mute preference.
 
   // Track B (0x0200..0x02FF)
   TrackBSessionOffer = 0x0200,         ///< Initiate 1:1 online Track B ephemeral session.

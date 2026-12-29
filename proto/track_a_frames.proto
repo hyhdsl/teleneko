@@ -44,6 +44,11 @@ message RecallTombstoneEvent {
   bytes tombstone_sig = 8;
 }
 
+message ReactionCountItem {
+  string emoji = 1;              // UTF-8 emoji token (<= 32 bytes)
+  repeated string principal_ids = 2; // Active principals who reacted with this emoji
+}
+
 message SyncMessageItem {
   string chat_id = 1;
   string message_id = 2;
@@ -64,6 +69,7 @@ message SyncMessageItem {
   bool mention_all = 16;
   bool reply_target_recalled = 17; // True when reply_to_message_id was recalled or pruned; clients MUST mask quote preview
   uint64 reply_to_chat_seq = 18;   // Per-chat seq of reply_to_message_id (0 when none, recalled, or pruned); enables O(1) window jump
+  repeated ReactionCountItem reactions = 19; // Aggregated emoji reactions on this message
 }
 
 message SyncPageRequest {
@@ -119,6 +125,8 @@ message ChatSummaryItem {
   bytes wrapped_epoch_key_for_devices = 10;
   string announcement_id = 11;
   bytes announcement_blob = 12;
+  int64 notifications_muted_until_ms = 13; // Caller's own notification mute expiry (0 = unmuted)
+  int64 my_muted_until_ms = 14;            // Administrative chat mute expiry on caller (0 = not muted)
 }
 
 message ListChatsResponse {
@@ -135,6 +143,7 @@ message ChatMemberItem {
   uint64 permission_mask = 3;
   uint64 joined_epoch = 4;
   uint64 last_read_seq = 5;
+  int64 muted_until_ms = 6;      // Administrative send-mute expiry in UTC ms (0 = not muted)
 }
 
 message ListMembersResponse {
@@ -217,4 +226,76 @@ message SetMemberRoleResponse {
   string target_principal_id = 2;
   string assigned_role = 3;
   uint64 assigned_permission_mask = 4;
+}
+
+// Rename a Track A group/channel/room title (requires UpdateAnnouncement permission).
+message RenameChatRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  string new_title = 2;          // Non-empty UTF-8 title (<= 128 bytes)
+}
+
+message RenameChatResponse {
+  string chat_id = 1;            // c_<uuidv7>
+  string new_title = 2;
+}
+
+// Atomically transfer Track A chat ownership from current Owner to another active registered user.
+message TransferOwnershipRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  string target_user_id = 2;     // Must be an active registered member (u_<uuidv7>)
+}
+
+message TransferOwnershipResponse {
+  string chat_id = 1;            // c_<uuidv7>
+  string previous_owner_id = 2;
+  string new_owner_id = 3;
+}
+
+// Temporarily mute or unmute a lower-privileged chat member (requires KickMembers permission).
+message MuteMemberRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  string target_principal_id = 2;// u_<uuidv7> or g_<uuidv7>
+  int64 muted_until_ms = 3;      // UTC epoch ms expiry (0 = immediately unmute)
+}
+
+message MuteMemberResponse {
+  string chat_id = 1;            // c_<uuidv7>
+  string target_principal_id = 2;
+  int64 muted_until_ms = 3;
+}
+
+// Add or remove an emoji reaction on an active (non-recalled) Track A message.
+message ToggleReactionRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  string message_id = 2;         // m_<uuidv7>
+  string emoji = 3;              // Non-empty UTF-8 emoji token (<= 32 bytes)
+  bool add = 4;                  // true = add reaction, false = remove reaction
+}
+
+// Live push & acknowledgement payload for emoji reaction changes.
+message ReactionEventPush {
+  string chat_id = 1;            // c_<uuidv7>
+  string message_id = 2;         // m_<uuidv7>
+  string principal_id = 3;       // Actor who toggled the reaction
+  string emoji = 4;
+  bool added = 5;                // true = added, false = removed
+  int64 updated_at_ms = 6;
+}
+
+// RAM-only live typing indicator (never persisted to disk or audit logs).
+message TypingIndicatorEvent {
+  string chat_id = 1;            // c_<uuidv7>
+  string sender_id = 2;          // Populated by server on fan-out push
+  bool is_typing = 3;
+}
+
+// Caller's per-chat notification mute preference (synced across caller's devices).
+message SetChatMuteRequest {
+  string chat_id = 1;            // c_<uuidv7>
+  int64 muted_until_ms = 2;      // UTC epoch ms expiry (0 = unmute; e.g. INT64_MAX = mute forever)
+}
+
+message SetChatMuteResponse {
+  string chat_id = 1;            // c_<uuidv7>
+  int64 muted_until_ms = 2;
 }

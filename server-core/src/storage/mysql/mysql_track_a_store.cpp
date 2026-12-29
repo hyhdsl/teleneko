@@ -219,7 +219,8 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_id(std::string_view use
   if (conn_ == nullptr) return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, totp_enabled, "
-      "totp_last_step, recovery_codes_hash_json, status, created_at_ms FROM users WHERE user_id=" +
+      "totp_last_step, recovery_codes_hash_json, status, created_at_ms, display_name, avatar_sha256, bio "
+      "FROM users WHERE user_id=" +
       quote_str_unlocked(user_id);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
@@ -239,6 +240,9 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_id(std::string_view use
   u.recovery_codes_hash_json = field_str(row, lens, 7);
   u.status = field_str(row, lens, 8);
   u.created_at_ms = field_i64(row, 9);
+  u.display_name = field_str(row, lens, 10);
+  u.avatar_sha256 = field_str(row, lens, 11);
+  u.bio = field_str(row, lens, 12);
   return StorageResult<UserRecord>::success(std::move(u));
 }
 
@@ -247,7 +251,8 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_username(std::string_vi
   if (conn_ == nullptr) return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, totp_enabled, "
-      "totp_last_step, recovery_codes_hash_json, status, created_at_ms FROM users WHERE username=" +
+      "totp_last_step, recovery_codes_hash_json, status, created_at_ms, display_name, avatar_sha256, bio "
+      "FROM users WHERE username=" +
       quote_str_unlocked(username);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
@@ -267,6 +272,9 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_username(std::string_vi
   u.recovery_codes_hash_json = field_str(row, lens, 7);
   u.status = field_str(row, lens, 8);
   u.created_at_ms = field_i64(row, 9);
+  u.display_name = field_str(row, lens, 10);
+  u.avatar_sha256 = field_str(row, lens, 11);
+  u.bio = field_str(row, lens, 12);
   return StorageResult<UserRecord>::success(std::move(u));
 }
 
@@ -476,7 +484,8 @@ StorageResult<ChatMemberRecord> MysqlTrackAStore::find_chat_member(std::string_v
   if (conn_ == nullptr) return StorageResult<ChatMemberRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT chat_id, principal_id, role, permission_mask, joined_epoch, join_state, "
-      "wrapped_epoch_key_for_devices, updated_at_ms, last_read_seq FROM chat_members WHERE chat_id=" +
+      "wrapped_epoch_key_for_devices, updated_at_ms, last_read_seq, muted_until_ms, "
+      "notifications_muted_until_ms FROM chat_members WHERE chat_id=" +
       quote_str_unlocked(chat_id) + " AND principal_id=" + quote_str_unlocked(principal_id);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<ChatMemberRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
@@ -495,6 +504,8 @@ StorageResult<ChatMemberRecord> MysqlTrackAStore::find_chat_member(std::string_v
   m.wrapped_epoch_key_for_devices = field_blob(row, lens, 6);
   m.updated_at_ms = field_i64(row, 7);
   m.last_read_seq = field_u64(row, 8);
+  m.muted_until_ms = field_i64(row, 9);
+  m.notifications_muted_until_ms = field_i64(row, 10);
   return StorageResult<ChatMemberRecord>::success(std::move(m));
 }
 
@@ -507,7 +518,8 @@ StorageResult<std::vector<ChatMemberRecord>> MysqlTrackAStore::list_active_chat_
   }
   const std::string sql =
       "SELECT chat_id, principal_id, role, permission_mask, joined_epoch, join_state, "
-      "wrapped_epoch_key_for_devices, updated_at_ms, last_read_seq FROM chat_members WHERE chat_id=" +
+      "wrapped_epoch_key_for_devices, updated_at_ms, last_read_seq, muted_until_ms, "
+      "notifications_muted_until_ms FROM chat_members WHERE chat_id=" +
       quote_str_unlocked(chat_id) + " AND join_state='active'";
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<std::vector<ChatMemberRecord>>::failure(
@@ -528,6 +540,8 @@ StorageResult<std::vector<ChatMemberRecord>> MysqlTrackAStore::list_active_chat_
     m.wrapped_epoch_key_for_devices = field_blob(row, lens, 6);
     m.updated_at_ms = field_i64(row, 7);
     m.last_read_seq = field_u64(row, 8);
+    m.muted_until_ms = field_i64(row, 9);
+    m.notifications_muted_until_ms = field_i64(row, 10);
     members.push_back(std::move(m));
   }
   return StorageResult<std::vector<ChatMemberRecord>>::success(std::move(members));
@@ -545,7 +559,8 @@ StorageResult<std::vector<ChatSummaryRecord>> MysqlTrackAStore::list_chats_for_p
       "c.announcement_id, c.announcement_blob, c.announcement_sig, c.created_at_ms, "
       "m.role, m.permission_mask, m.joined_epoch, m.join_state, m.wrapped_epoch_key_for_devices, "
       "m.updated_at_ms, m.last_read_seq, "
-      "COALESCE((SELECT MAX(msg.chat_seq) FROM messages msg WHERE msg.chat_id=c.chat_id), 0) "
+      "COALESCE((SELECT MAX(msg.chat_seq) FROM messages msg WHERE msg.chat_id=c.chat_id), 0), "
+      "m.muted_until_ms, m.notifications_muted_until_ms "
       "FROM chat_members m JOIN chats c ON c.chat_id=m.chat_id "
       "WHERE m.principal_id=" + quote_str_unlocked(principal_id) +
       " AND m.join_state='active' ORDER BY c.created_at_ms DESC";
@@ -582,6 +597,8 @@ StorageResult<std::vector<ChatSummaryRecord>> MysqlTrackAStore::list_chats_for_p
     s.membership.updated_at_ms = field_i64(row, 14);
     s.membership.last_read_seq = field_u64(row, 15);
     s.latest_chat_seq = field_u64(row, 16);
+    s.membership.muted_until_ms = field_i64(row, 17);
+    s.membership.notifications_muted_until_ms = field_i64(row, 18);
     out.push_back(std::move(s));
   }
   return StorageResult<std::vector<ChatSummaryRecord>>::success(std::move(out));
@@ -959,6 +976,31 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
         const auto it = active_msg_idx.find(mid);
         if (it != active_msg_idx.end()) {
           page.items[it->second].message.media_sha256_refs.push_back(field_str(mrow, mlens, 1));
+        }
+      }
+    }
+
+    // Batch-load emoji reactions for all non-recalled messages on this page.
+    const std::string rsql =
+        "SELECT message_id, emoji, principal_id FROM message_reactions WHERE chat_id=" +
+        quote_str_unlocked(chat_id) + " AND message_id IN (" + in_clause +
+        ") ORDER BY created_at_ms ASC";
+    if (mysql_real_query(conn_, rsql.data(), static_cast<unsigned long>(rsql.size())) == 0) {
+      MysqlResGuard rg{mysql_store_result(conn_)};
+      while (MYSQL_ROW rrow = rg.res ? mysql_fetch_row(rg.res) : nullptr) {
+        auto* rlens = mysql_fetch_lengths(rg.res);
+        const std::string mid = field_str(rrow, rlens, 0);
+        const auto it = active_msg_idx.find(mid);
+        if (it == active_msg_idx.end()) continue;
+        const std::string emoji = field_str(rrow, rlens, 1);
+        const std::string pid = field_str(rrow, rlens, 2);
+        auto& groups = page.items[it->second].message.reactions;
+        auto git = std::find_if(groups.begin(), groups.end(),
+                                [&](const MessageReactionGroup& grp) { return grp.emoji == emoji; });
+        if (git == groups.end()) {
+          groups.push_back(MessageReactionGroup{emoji, {pid}});
+        } else {
+          git->principal_ids.push_back(pid);
         }
       }
     }
@@ -1381,6 +1423,155 @@ StorageStatus MysqlTrackAStore::revoke_invite_token(std::string_view invite_id,
   std::lock_guard<std::mutex> lock(mutex_);
   return exec_unlocked("UPDATE invite_tokens SET revoked_at_ms=" + std::to_string(revoked_at_ms) +
                        " WHERE invite_id=" + quote_str_unlocked(invite_id));
+}
+
+StorageStatus MysqlTrackAStore::update_user_profile(std::string_view user_id,
+                                                    std::string_view display_name,
+                                                    std::string_view avatar_sha256,
+                                                    std::string_view bio) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return exec_unlocked("UPDATE users SET display_name=" + quote_str_unlocked(display_name) +
+                       ", avatar_sha256=" + quote_str_unlocked(avatar_sha256) +
+                       ", bio=" + quote_str_unlocked(bio) +
+                       " WHERE user_id=" + quote_str_unlocked(user_id));
+}
+
+StorageStatus MysqlTrackAStore::rename_chat(std::string_view chat_id, std::string_view new_title) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return exec_unlocked("UPDATE chats SET title=" + quote_str_unlocked(new_title) +
+                       " WHERE chat_id=" + quote_str_unlocked(chat_id));
+}
+
+StorageStatus MysqlTrackAStore::transfer_chat_ownership_atomic(std::string_view chat_id,
+                                                               std::string_view from_owner_id,
+                                                               std::string_view to_user_id,
+                                                               int64_t now_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) return st;
+  const uint64_t admin_mask = shared::identity::default_permission_mask(ChatRole::Admin);
+  const uint64_t owner_mask = shared::identity::default_permission_mask(ChatRole::Owner);
+  const std::string demote =
+      "UPDATE chat_members SET role='admin', permission_mask=" + std::to_string(admin_mask) +
+      ", updated_at_ms=" + std::to_string(now_ms) +
+      " WHERE chat_id=" + quote_str_unlocked(chat_id) +
+      " AND principal_id=" + quote_str_unlocked(from_owner_id) +
+      " AND role='owner' AND join_state='active'";
+  if (auto st = exec_unlocked(demote); !st.ok() || mysql_affected_rows(conn_) == 0) {
+    (void)exec_unlocked("ROLLBACK");
+    return st.ok() ? StorageStatus::error(ProtocolErrorCode::Forbidden, "caller is not an active chat owner") : st;
+  }
+  const std::string promote =
+      "UPDATE chat_members SET role='owner', permission_mask=" + std::to_string(owner_mask) +
+      ", updated_at_ms=" + std::to_string(now_ms) +
+      " WHERE chat_id=" + quote_str_unlocked(chat_id) +
+      " AND principal_id=" + quote_str_unlocked(to_user_id) +
+      " AND join_state='active'";
+  if (auto st = exec_unlocked(promote); !st.ok() || mysql_affected_rows(conn_) == 0) {
+    (void)exec_unlocked("ROLLBACK");
+    return st.ok() ? StorageStatus::error(ProtocolErrorCode::NotFound, "target active member not found") : st;
+  }
+  return exec_unlocked("COMMIT");
+}
+
+StorageStatus MysqlTrackAStore::set_member_muted_until(std::string_view chat_id,
+                                                       std::string_view target_principal_id,
+                                                       int64_t muted_until_ms,
+                                                       int64_t now_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return exec_unlocked("UPDATE chat_members SET muted_until_ms=" + std::to_string(muted_until_ms) +
+                       ", updated_at_ms=" + std::to_string(now_ms) +
+                       " WHERE chat_id=" + quote_str_unlocked(chat_id) +
+                       " AND principal_id=" + quote_str_unlocked(target_principal_id) +
+                       " AND join_state='active'");
+}
+
+StorageStatus MysqlTrackAStore::set_member_notifications_muted_until(
+    std::string_view chat_id,
+    std::string_view principal_id,
+    int64_t muted_until_ms,
+    int64_t now_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return exec_unlocked("UPDATE chat_members SET notifications_muted_until_ms=" +
+                       std::to_string(muted_until_ms) +
+                       ", updated_at_ms=" + std::to_string(now_ms) +
+                       " WHERE chat_id=" + quote_str_unlocked(chat_id) +
+                       " AND principal_id=" + quote_str_unlocked(principal_id) +
+                       " AND join_state='active'");
+}
+
+StorageStatus MysqlTrackAStore::toggle_message_reaction(std::string_view chat_id,
+                                                        std::string_view message_id,
+                                                        std::string_view principal_id,
+                                                        std::string_view emoji,
+                                                        bool add,
+                                                        int64_t now_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (add) {
+    return exec_unlocked(
+        "INSERT INTO message_reactions (chat_id, message_id, principal_id, emoji, created_at_ms) VALUES (" +
+        quote_str_unlocked(chat_id) + "," + quote_str_unlocked(message_id) + "," +
+        quote_str_unlocked(principal_id) + "," + quote_str_unlocked(emoji) + "," +
+        std::to_string(now_ms) + ") ON DUPLICATE KEY UPDATE created_at_ms=VALUES(created_at_ms)");
+  }
+  return exec_unlocked("DELETE FROM message_reactions WHERE chat_id=" + quote_str_unlocked(chat_id) +
+                       " AND message_id=" + quote_str_unlocked(message_id) +
+                       " AND principal_id=" + quote_str_unlocked(principal_id) +
+                       " AND emoji=" + quote_str_unlocked(emoji));
+}
+
+StorageStatus MysqlTrackAStore::set_user_block(std::string_view blocker_user_id,
+                                               std::string_view blocked_user_id,
+                                               bool block,
+                                               int64_t now_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (block) {
+    return exec_unlocked(
+        "INSERT IGNORE INTO user_blocks (blocker_user_id, blocked_user_id, created_at_ms) VALUES (" +
+        quote_str_unlocked(blocker_user_id) + "," + quote_str_unlocked(blocked_user_id) + "," +
+        std::to_string(now_ms) + ")");
+  }
+  return exec_unlocked("DELETE FROM user_blocks WHERE blocker_user_id=" +
+                       quote_str_unlocked(blocker_user_id) +
+                       " AND blocked_user_id=" + quote_str_unlocked(blocked_user_id));
+}
+
+StorageResult<bool> MysqlTrackAStore::is_user_blocked(std::string_view blocker_user_id,
+                                                      std::string_view blocked_user_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (conn_ == nullptr) {
+    return StorageResult<bool>::failure(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "SELECT 1 FROM user_blocks WHERE blocker_user_id=" + quote_str_unlocked(blocker_user_id) +
+      " AND blocked_user_id=" + quote_str_unlocked(blocked_user_id) + " LIMIT 1";
+  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    return StorageResult<bool>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  return StorageResult<bool>::success(g.res && mysql_fetch_row(g.res) != nullptr);
+}
+
+StorageResult<std::vector<std::string>> MysqlTrackAStore::list_blocked_users(
+    std::string_view blocker_user_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (conn_ == nullptr) {
+    return StorageResult<std::vector<std::string>>::failure(
+        ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "SELECT blocked_user_id FROM user_blocks WHERE blocker_user_id=" +
+      quote_str_unlocked(blocker_user_id) + " ORDER BY created_at_ms DESC";
+  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    return StorageResult<std::vector<std::string>>::failure(
+        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  std::vector<std::string> out;
+  while (MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr) {
+    auto* lens = mysql_fetch_lengths(g.res);
+    out.push_back(field_str(row, lens, 0));
+  }
+  return StorageResult<std::vector<std::string>>::success(std::move(out));
 }
 
 }  // namespace teleneko::server::storage

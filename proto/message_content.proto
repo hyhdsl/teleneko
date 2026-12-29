@@ -40,6 +40,14 @@ message ReplyQuotePreview {
   string snippet = 3;            // Truncated UTF-8 quote preview (<= 256 bytes)
 }
 
+// Optional E2EE forward attribution metadata attached when a user forwards a
+// decrypted Track A message into another Track A chat.
+message ForwardOriginInfo {
+  bool is_forwarded = 1;         // True when this payload was forwarded from another message
+  string origin_sender_hint = 2; // Optional display hint of original author (<= 128 bytes)
+  int64 origin_created_at_ms = 3;// Optional original message UTC timestamp
+}
+
 // Versioned canonical plaintext payload encrypted inside Track A and Track B
 // message ciphertexts. Provides a unified content I/O standard across all
 // frontends (TUI, GUI, bots, and future clients).
@@ -54,4 +62,5 @@ message MessageContentPayload {
   int64 client_sent_at_ms = 8;                 // Client-observed UTC epoch milliseconds
   bool mention_all = 9;                        // True for @all / @全体成员 (group chats only; daily quota)
   ReplyQuotePreview reply_quote = 10;          // Optional quoted message preview
+  ForwardOriginInfo forward_origin = 11;       // Optional E2EE forward attribution
 }

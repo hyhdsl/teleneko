@@ -164,6 +164,38 @@ class MysqlTrackAStore final : public ITrackAStore {
   StorageResult<std::vector<InviteTokenRecord>> list_invite_tokens(uint32_t limit) override;
   StorageStatus revoke_invite_token(std::string_view invite_id, int64_t revoked_at_ms) override;
 
+  StorageStatus update_user_profile(std::string_view user_id,
+                                    std::string_view display_name,
+                                    std::string_view avatar_sha256,
+                                    std::string_view bio) override;
+  StorageStatus rename_chat(std::string_view chat_id, std::string_view new_title) override;
+  StorageStatus transfer_chat_ownership_atomic(std::string_view chat_id,
+                                               std::string_view from_owner_id,
+                                               std::string_view to_user_id,
+                                               int64_t now_ms) override;
+  StorageStatus set_member_muted_until(std::string_view chat_id,
+                                       std::string_view target_principal_id,
+                                       int64_t muted_until_ms,
+                                       int64_t now_ms) override;
+  StorageStatus set_member_notifications_muted_until(std::string_view chat_id,
+                                                     std::string_view principal_id,
+                                                     int64_t muted_until_ms,
+                                                     int64_t now_ms) override;
+  StorageStatus toggle_message_reaction(std::string_view chat_id,
+                                        std::string_view message_id,
+                                        std::string_view principal_id,
+                                        std::string_view emoji,
+                                        bool add,
+                                        int64_t now_ms) override;
+  StorageStatus set_user_block(std::string_view blocker_user_id,
+                               std::string_view blocked_user_id,
+                               bool block,
+                               int64_t now_ms) override;
+  StorageResult<bool> is_user_blocked(std::string_view blocker_user_id,
+                                      std::string_view blocked_user_id) override;
+  StorageResult<std::vector<std::string>> list_blocked_users(
+      std::string_view blocker_user_id) override;
+
  private:
   /// @brief Escapes and single-quotes a UTF-8 string using `mysql_real_escape_string` (caller must hold `mutex_`).
   std::string quote_str_unlocked(std::string_view s) const;

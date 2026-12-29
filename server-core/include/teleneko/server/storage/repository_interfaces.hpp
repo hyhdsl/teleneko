@@ -91,6 +91,9 @@ struct UserRecord {
   std::string recovery_codes_hash_json = "[]"; ///< JSON array of remaining single-use Argon2id recovery code hashes.
   std::string status = "active";               ///< Account lifecycle state (`"active"`, `"disabled"`, etc.).
   int64_t created_at_ms = 0;                   ///< Account creation timestamp (UTC epoch ms).
+  std::string display_name;                    ///< Optional public UTF-8 display nickname (<= 64 bytes).
+  std::string avatar_sha256;                   ///< Optional 64-hex CAS media digest for user avatar.
+  std::string bio;                             ///< Optional public UTF-8 user bio (<= 256 bytes).
 };
 
 /**
@@ -165,6 +168,8 @@ struct ChatMemberRecord {
   std::vector<uint8_t> wrapped_epoch_key_for_devices; ///< Epoch key wrapped for this member's active devices.
   int64_t updated_at_ms = 0;            ///< Last membership update timestamp (UTC epoch ms).
   uint64_t last_read_seq = 0;           ///< Monotonic per-member read cursor (`chat_seq`).
+  int64_t muted_until_ms = 0;           ///< Administrative send-mute expiry in UTC ms (`0` = not muted).
+  int64_t notifications_muted_until_ms = 0; ///< Member's own notification mute expiry (`0` = unmuted).
 };
 
 /**
@@ -174,6 +179,14 @@ struct ChatSummaryRecord {
   ChatRecord chat;              ///< Chat metadata, current epoch, and announcement.
   ChatMemberRecord membership;  ///< Caller's role, permissions, wrapped epoch key, and read cursor.
   uint64_t latest_chat_seq = 0; ///< Highest `chat_seq` currently persisted in this chat.
+};
+
+/**
+ * @brief Aggregated emoji reaction bucket on a Track A message (`message_reactions` table).
+ */
+struct MessageReactionGroup {
+  std::string emoji;                       ///< UTF-8 emoji token (<= 32 bytes).
+  std::vector<std::string> principal_ids;  ///< Principals who reacted with `emoji`.
 };
 
 /**
@@ -202,6 +215,7 @@ struct TrackAMessageRecord {
   bool mention_all = false;                           ///< True for `@all` / `@全体成员` (group chats only).
   bool reply_target_recalled = false;                 ///< Derived on sync: true when `reply_to_message_id` was recalled or expired.
   uint64_t reply_to_chat_seq = 0;                     ///< Per-chat seq of active `reply_to_message_id` (0 when none, recalled, or pruned).
+  std::vector<MessageReactionGroup> reactions;        ///< Aggregated emoji reactions loaded during sync.
 };
 
 /**
@@ -538,6 +552,52 @@ class ITrackAStore {
   virtual StorageResult<std::vector<InviteTokenRecord>> list_invite_tokens(uint32_t limit) = 0;
   /// @brief Revokes an active invite token by its `i_<uuidv7>` identifier.
   virtual StorageStatus revoke_invite_token(std::string_view invite_id, int64_t revoked_at_ms) = 0;
+
+  // ---------------------------------------------------------------------------
+  // User profiles, blocks, group management extensions, and message reactions
+  // ---------------------------------------------------------------------------
+
+  /// @brief Updates a registered user's public profile (`display_name`, `avatar_sha256`, `bio`).
+  virtual StorageStatus update_user_profile(std::string_view user_id,
+                                            std::string_view display_name,
+                                            std::string_view avatar_sha256,
+                                            std::string_view bio) = 0;
+  /// @brief Renames an existing Track A chat (`chats.title`).
+  virtual StorageStatus rename_chat(std::string_view chat_id, std::string_view new_title) = 0;
+  /// @brief Atomically transfers Track A chat ownership from @p from_owner_id (demoted to Admin)
+  ///        to @p to_user_id (promoted to Owner).
+  virtual StorageStatus transfer_chat_ownership_atomic(std::string_view chat_id,
+                                                       std::string_view from_owner_id,
+                                                       std::string_view to_user_id,
+                                                       int64_t now_ms) = 0;
+  /// @brief Sets administrative send-mute expiry (`muted_until_ms`, `0` = unmute) on a chat member.
+  virtual StorageStatus set_member_muted_until(std::string_view chat_id,
+                                               std::string_view target_principal_id,
+                                               int64_t muted_until_ms,
+                                               int64_t now_ms) = 0;
+  /// @brief Sets caller's per-chat notification mute expiry (`notifications_muted_until_ms`).
+  virtual StorageStatus set_member_notifications_muted_until(std::string_view chat_id,
+                                                             std::string_view principal_id,
+                                                             int64_t muted_until_ms,
+                                                             int64_t now_ms) = 0;
+  /// @brief Idempotently adds (`add = true`) or removes (`add = false`) an emoji reaction.
+  virtual StorageStatus toggle_message_reaction(std::string_view chat_id,
+                                                std::string_view message_id,
+                                                std::string_view principal_id,
+                                                std::string_view emoji,
+                                                bool add,
+                                                int64_t now_ms) = 0;
+  /// @brief Idempotently blocks (`block = true`) or unblocks (`block = false`) @p blocked_user_id.
+  virtual StorageStatus set_user_block(std::string_view blocker_user_id,
+                                       std::string_view blocked_user_id,
+                                       bool block,
+                                       int64_t now_ms) = 0;
+  /// @brief Returns `true` if @p blocker_user_id has currently blocked @p blocked_user_id.
+  virtual StorageResult<bool> is_user_blocked(std::string_view blocker_user_id,
+                                              std::string_view blocked_user_id) = 0;
+  /// @brief Lists all user IDs (`u_<uuidv7>`) currently blocked by @p blocker_user_id.
+  virtual StorageResult<std::vector<std::string>> list_blocked_users(
+      std::string_view blocker_user_id) = 0;
 };
 
 }  // namespace teleneko::server::storage

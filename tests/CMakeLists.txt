@@ -86,6 +86,21 @@ if(TELENEKO_BUILD_SERVER AND TARGET teleneko_server_core)
         teleneko_project_options
     )
     gtest_discover_tests(teleneko_io_and_client_engine_tests)
+
+    add_executable(teleneko_social_and_group_tests
+      server/social_and_group_essentials_tests.cpp
+    )
+    target_compile_definitions(teleneko_social_and_group_tests PRIVATE
+      TELENEKO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    )
+    target_link_libraries(teleneko_social_and_group_tests
+      PRIVATE
+        teleneko_server_core
+        teleneko_client_core
+        GTest::gtest_main
+        teleneko_project_options
+    )
+    gtest_discover_tests(teleneko_social_and_group_tests)
   endif()
 endif()
 
