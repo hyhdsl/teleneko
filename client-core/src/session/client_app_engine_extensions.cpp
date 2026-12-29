@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 
+#include "client_app_engine_internal.hpp"
 #include "control_frames.pb.h"
 #include "media_frames.pb.h"
 #include "teleneko/client/session/client_app_engine.hpp"
@@ -44,32 +45,14 @@ constexpr uint32_t kMediaDownloadChunkBytes = 256U * 1024U;
 constexpr std::string_view kMediaFileAad = "teleneko.v1.media.file";
 constexpr std::string_view kTrackBRootSalt = "teleneko.v1.track_b.root";
 
-int64_t now_utc_ms() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
-
-template <typename ProtoMsg>
-std::vector<uint8_t> serialize_proto(const ProtoMsg& msg) {
-  std::string wire;
-  if (!msg.SerializeToString(&wire)) return {};
-  return std::vector<uint8_t>(wire.begin(), wire.end());
-}
-
-template <typename ProtoMsg>
-bool parse_proto(const std::vector<uint8_t>& bytes, ProtoMsg& out) {
-  return out.ParseFromArray(bytes.data(), static_cast<int>(bytes.size()));
-}
+using detail::now_utc_ms;
+using detail::parse_audit_policy_from_auth_resp;
+using detail::parse_proto;
+using detail::serialize_proto;
 
 SecureByteBuffer derive_ed25519_sk(const std::array<uint8_t, 32>& seed,
                                    std::array<uint8_t, 32>& out_pk) {
-  if (sodium_init() < 0) return SecureByteBuffer{};
-  SecureByteBuffer sk(Ed25519KeyPair::kSecretKeyBytes);
-  if (crypto_sign_ed25519_seed_keypair(out_pk.data(), sk.data(), seed.data()) != 0) {
-    return SecureByteBuffer{};
-  }
-  return sk;
+  return detail::derive_ed25519_sk_from_seed(seed, out_pk);
 }
 
 ChatPolicyView policy_from_proto(const teleneko::proto::track_a::ChatPolicyPayload& p) {
@@ -114,21 +97,10 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login_as_guest(
   }
 
   AuditPolicyConfig policy;
-  policy.mode = shared::crypto::parse_audit_policy_mode(resp.audit_policy_mode())
-                    .value_or(AuditPolicyMode::Single);
-  if (resp.active_audit_auditors_size() > 0) {
-    for (const auto& a : resp.active_audit_auditors()) {
-      if (a.tak_x25519_pub().size() != 32U) continue;
-      AuditorPublicKey apk;
-      apk.auditor_id = a.auditor_id();
-      std::memcpy(apk.public_key.data(), a.tak_x25519_pub().data(), 32U);
-      policy.auditors.push_back(std::move(apk));
-    }
-  } else if (resp.active_tak_x25519_pub().size() == 32U) {
-    AuditorPublicKey apk;
-    apk.auditor_id = "default";
-    std::memcpy(apk.public_key.data(), resp.active_tak_x25519_pub().data(), 32U);
-    policy.auditors.push_back(std::move(apk));
+  uint32_t key_ver = 1;
+  if (!parse_audit_policy_from_auth_resp(resp, policy, key_ver)) {
+    return EngineResult<AuthSessionInfo>::failure(ProtocolErrorCode::InternalError,
+                                                  "server returned invalid guest audit policy");
   }
 
   AuthSessionInfo info;
@@ -141,10 +113,8 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login_as_guest(
     username_ = display_name;
     device_id_.clear();
     device_name_ = "guest";
-    active_audit_key_version_ = resp.active_audit_key_version();
-    if (shared::crypto::validate_audit_policy_config(policy)) {
-      active_audit_policy_ = std::move(policy);
-    }
+    active_audit_key_version_ = key_ver;
+    active_audit_policy_ = std::move(policy);
     last_status_message_ = "authenticated as guest";
 
     info.user_id = user_id_;
@@ -384,6 +354,12 @@ EngineResult<SendMessageResult> ClientAppEngine::forward_track_a_message(
     const std::string& to_chat_id,
     std::string_view origin_sender_hint,
     std::chrono::milliseconds timeout) {
+  if (!PrefixedUuidV7::parse_expecting(from_chat_id, EntityPrefix::ChatA).has_value() ||
+      !PrefixedUuidV7::parse_expecting(to_chat_id, EntityPrefix::ChatA).has_value()) {
+    return EngineResult<SendMessageResult>::failure(
+        ProtocolErrorCode::Forbidden,
+        "Track A forwarding requires valid c_<uuidv7> source and target chat IDs");
+  }
   const auto orig = message_index_.find_message(from_chat_id, message_id);
   if (!orig.has_value() || orig->is_recalled || !orig->decrypted_ok) {
     return EngineResult<SendMessageResult>::failure(
@@ -408,6 +384,11 @@ EngineResult<MediaAttachment> ClientAppEngine::upload_track_a_media(
     uint32_t width,
     uint32_t height,
     std::chrono::milliseconds timeout) {
+  if (!PrefixedUuidV7::parse_expecting(chat_id, EntityPrefix::ChatA).has_value()) {
+    return EngineResult<MediaAttachment>::failure(
+        ProtocolErrorCode::Forbidden,
+        "Track A media upload requires a valid c_<uuidv7> chat_id");
+  }
   if (plaintext_bytes.empty()) {
     return EngineResult<MediaAttachment>::failure(ProtocolErrorCode::BadFrameHeader,
                                                   "cannot upload empty media payload");
@@ -485,6 +466,16 @@ EngineResult<SecureByteBuffer> ClientAppEngine::download_track_a_media(
     const std::string& chat_id,
     const MediaAttachment& attachment,
     std::chrono::milliseconds timeout) {
+  if (!PrefixedUuidV7::parse_expecting(chat_id, EntityPrefix::ChatA).has_value()) {
+    return EngineResult<SecureByteBuffer>::failure(
+        ProtocolErrorCode::Forbidden,
+        "Track A media download requires a valid c_<uuidv7> chat_id");
+  }
+  if (attachment.sha256_hex.size() != 64U) {
+    return EngineResult<SecureByteBuffer>::failure(
+        ProtocolErrorCode::BadFrameHeader,
+        "invalid media attachment SHA-256 hex digest");
+  }
   std::vector<uint8_t> ciphertext;
   uint64_t offset = 0;
   bool done = false;
@@ -567,6 +558,10 @@ EngineResult<state::ClientCheckpointView> ClientAppEngine::verify_chat_checkpoin
     } else if (view.checkpoint_seq < it->second.checkpoint_seq) {
       return EngineResult<state::ClientCheckpointView>::failure(
           ProtocolErrorCode::InvalidSignature, "server checkpoint rollback detected");
+    } else if (view.checkpoint_seq == it->second.checkpoint_seq &&
+               view.merkle_root != it->second.merkle_root) {
+      return EngineResult<state::ClientCheckpointView>::failure(
+          ProtocolErrorCode::InvalidSignature, "server checkpoint equivocation detected");
     }
   }
   if (!verifier.verify_checkpoint(view, prev)) {

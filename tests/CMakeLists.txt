@@ -115,6 +115,21 @@ if(TELENEKO_BUILD_SERVER AND TARGET teleneko_server_core)
     )
     gtest_discover_tests(teleneko_io_and_client_engine_tests)
 
+    add_executable(teleneko_client_core_comprehensive_e2e_tests
+      server/client_core_comprehensive_e2e_tests.cpp
+    )
+    target_compile_definitions(teleneko_client_core_comprehensive_e2e_tests PRIVATE
+      TELENEKO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    )
+    target_link_libraries(teleneko_client_core_comprehensive_e2e_tests
+      PRIVATE
+        teleneko_server_core
+        teleneko_client_core
+        GTest::gtest_main
+        teleneko_project_options
+    )
+    gtest_discover_tests(teleneko_client_core_comprehensive_e2e_tests)
+
     add_executable(teleneko_social_and_group_tests
       server/social_and_group_essentials_tests.cpp
     )
@@ -185,6 +200,7 @@ endif()
 if(TELENEKO_BUILD_CLIENT AND TARGET teleneko_client_tui_lib)
   add_executable(teleneko_client_tests
     client/client_unit_tests.cpp
+    client/client_core_deep_audit_tests.cpp
   )
   target_link_libraries(teleneko_client_tests
     PRIVATE

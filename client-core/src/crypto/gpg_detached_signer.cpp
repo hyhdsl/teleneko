@@ -5,6 +5,7 @@
 
 #include "teleneko/client/crypto/gpg_detached_signer.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -36,9 +37,11 @@ struct ProcessResult {
 struct EphemeralGpgDir {
   std::filesystem::path dir;
   explicit EphemeralGpgDir(const char* prefix) {
+    static std::atomic<uint64_t> seq{0};
     const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto id = seq.fetch_add(1U, std::memory_order_relaxed);
     dir = std::filesystem::temp_directory_path() /
-          (std::string(prefix) + "_" + std::to_string(ts));
+          (std::string(prefix) + "_" + std::to_string(ts) + "_" + std::to_string(id));
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
 #if !defined(_WIN32)

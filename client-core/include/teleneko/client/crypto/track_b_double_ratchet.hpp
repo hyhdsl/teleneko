@@ -181,15 +181,6 @@ class TrackBDoubleRatchetSession {
   TrackBDoubleRatchetSession() = default;
 
   /**
-   * @brief Executes a full DH ratchet step upon observing a new peer X25519 key.
-   *
-   * Derives a new receiving chain key from `(own_dh_, new_peer_pub)`, then
-   * rotates `own_dh_` to a freshly generated keypair and derives a new sending
-   * chain key for subsequent outgoing messages.
-   */
-  bool perform_dh_ratchet_step(const std::array<uint8_t, 32>& new_peer_pub);
-
-  /**
    * @brief Builds deterministic AEAD associated data bound to session, sorted
    *        device endpoints, and message sequence number.
    */

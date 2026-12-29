@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 
+#include "client_app_engine_internal.hpp"
 #include "control_frames.pb.h"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
 #include "teleneko/shared/crypto/epoch_key_distributor.hpp"
@@ -40,72 +41,12 @@ using shared::protocol::MessageContentCodec;
 using shared::protocol::ProtocolErrorCode;
 using shared::protocol::StructuredMessageContent;
 
-int64_t now_utc_ms() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
-
-template <typename ProtoMsg>
-std::vector<uint8_t> serialize_proto(const ProtoMsg& msg) {
-  std::string wire;
-  if (!msg.SerializeToString(&wire)) return {};
-  return std::vector<uint8_t>(wire.begin(), wire.end());
-}
-
-template <typename ProtoMsg>
-bool parse_proto(const std::vector<uint8_t>& bytes, ProtoMsg& out) {
-  return out.ParseFromArray(bytes.data(), static_cast<int>(bytes.size()));
-}
-
-template <typename AuthRespProto>
-bool parse_audit_policy_from_auth_resp(const AuthRespProto& resp,
-                                       AuditPolicyConfig& out_policy,
-                                       uint32_t& out_version) {
-  out_version = resp.active_audit_key_version();
-  AuditPolicyConfig policy;
-  const auto parsed_mode = shared::crypto::parse_audit_policy_mode(resp.audit_policy_mode());
-  policy.mode = parsed_mode.value_or(AuditPolicyMode::Single);
-
-  if (resp.active_audit_auditors_size() > 0) {
-    policy.auditors.reserve(static_cast<size_t>(resp.active_audit_auditors_size()));
-    for (const auto& info : resp.active_audit_auditors()) {
-      if (info.tak_x25519_pub().size() != 32U) continue;
-      AuditorPublicKey apk;
-      apk.auditor_id = info.auditor_id();
-      std::memcpy(apk.public_key.data(), info.tak_x25519_pub().data(), 32U);
-      policy.auditors.push_back(std::move(apk));
-    }
-  } else if (resp.active_tak_x25519_pub().size() == 32U) {
-    AuditorPublicKey apk;
-    apk.auditor_id = "default";
-    std::memcpy(apk.public_key.data(), resp.active_tak_x25519_pub().data(), 32U);
-    policy.auditors.push_back(std::move(apk));
-  }
-
-  if (!shared::crypto::validate_audit_policy_config(policy)) {
-    return false;
-  }
-  out_policy = std::move(policy);
-  return true;
-}
-
-SecureByteBuffer derive_ed25519_sk_from_seed(const std::array<uint8_t, 32>& seed,
-                                             std::array<uint8_t, 32>& out_pk) {
-  if (sodium_init() < 0) return SecureByteBuffer{};
-  SecureByteBuffer sk(Ed25519KeyPair::kSecretKeyBytes);
-  if (crypto_sign_ed25519_seed_keypair(out_pk.data(), sk.data(), seed.data()) != 0) {
-    return SecureByteBuffer{};
-  }
-  return sk;
-}
-
-void wipe_string(std::string& s) {
-  if (!s.empty()) {
-    sodium_memzero(s.data(), s.size());
-    s.clear();
-  }
-}
+using detail::derive_ed25519_sk_from_seed;
+using detail::now_utc_ms;
+using detail::parse_audit_policy_from_auth_resp;
+using detail::parse_proto;
+using detail::serialize_proto;
+using detail::wipe_string;
 
 }  // namespace
 
@@ -493,6 +434,7 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login(const std::string& username
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     authenticated_ = true;
+    is_guest_ = false;
     has_authenticated_once_ = true;
     user_id_ = resp.user_id();
     username_ = username;
@@ -561,6 +503,7 @@ EngineResult<AuthSessionInfo> ClientAppEngine::register_with_invite(
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     authenticated_ = true;
+    is_guest_ = false;
     has_authenticated_once_ = true;
     user_id_ = resp.user_id();
     username_ = username;
@@ -1426,6 +1369,14 @@ void ClientAppEngine::on_session_event(const ClientEvent& ev) {
       std::lock_guard<std::mutex> lock(state_mutex_);
       connected_ = false;
       authenticated_ = false;
+      // Track B is strictly online-only: zeroize all active sessions & handshakes on disconnect.
+      for (auto& [sid, entry] : track_b_sessions_) {
+        entry.ratchet.emergency_shutdown_wipe();
+        entry.unread_notices.clear();
+      }
+      track_b_sessions_.clear();
+      track_b_pending_offers_.clear();
+      track_b_incoming_offers_.clear();
       last_status_message_ = "disconnected: " + disc->reason;
     }
     {
