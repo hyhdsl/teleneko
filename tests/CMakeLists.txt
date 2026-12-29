@@ -146,6 +146,26 @@ if(TELENEKO_BUILD_SERVER AND TARGET teleneko_server_core)
     )
     add_dependencies(teleneko_core_deep_concurrency_tests teleneko-server)
     gtest_discover_tests(teleneko_core_deep_concurrency_tests)
+
+    if(TARGET teleneko_server_cli_lib)
+      add_executable(teleneko_core_resilience_tests
+        server/core_resilience_network_and_dr_tests.cpp
+      )
+      target_compile_definitions(teleneko_core_resilience_tests PRIVATE
+        TELENEKO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        TELENEKO_SERVER_BIN="$<TARGET_FILE:teleneko-server>"
+      )
+      target_link_libraries(teleneko_core_resilience_tests
+        PRIVATE
+          teleneko_server_core
+          teleneko_client_core
+          teleneko_server_cli_lib
+          GTest::gtest_main
+          teleneko_project_options
+      )
+      add_dependencies(teleneko_core_resilience_tests teleneko-server)
+      gtest_discover_tests(teleneko_core_resilience_tests)
+    endif()
   endif()
 endif()
 
