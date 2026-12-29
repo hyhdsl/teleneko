@@ -44,6 +44,7 @@ std::optional<EntityPrefix> parse_prefix(char c) noexcept {
     case 'r': return EntityPrefix::Recall;
     case 'a': return EntityPrefix::AuditLog;
     case 'k': return EntityPrefix::Checkpoint;
+    case 'i': return EntityPrefix::Invite;
     default: return std::nullopt;
   }
 }

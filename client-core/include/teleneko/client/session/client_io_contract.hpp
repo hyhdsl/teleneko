@@ -53,6 +53,18 @@ struct CmdAuthenticateLogin {
 };
 
 /**
+ * @brief Self-register a new user account with an admin-issued invite token and enroll initial device.
+ */
+struct CmdRegisterWithInvite {
+  std::string invite_token;
+  std::string username;
+  std::string password;
+  std::string device_name;
+  std::array<uint8_t, 32> device_sign_pub{};
+  std::array<uint8_t, 32> device_dh_pub{};
+};
+
+/**
  * @brief Send any framed Control, Track A, or Track B wire payload with automatic `request_id`.
  */
 struct CmdSendWireFrame {
@@ -70,7 +82,10 @@ struct CmdDisconnect {};
 /**
  * @brief Unified input command union submitted by any frontend to `AsyncClientSession`.
  */
-using ClientCommand = std::variant<CmdAuthenticateLogin, CmdSendWireFrame, CmdDisconnect>;
+using ClientCommand = std::variant<CmdAuthenticateLogin,
+                                   CmdRegisterWithInvite,
+                                   CmdSendWireFrame,
+                                   CmdDisconnect>;
 
 // ============================================================================
 // client-core -> Frontend Events (Output)

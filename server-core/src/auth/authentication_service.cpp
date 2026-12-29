@@ -5,6 +5,7 @@
 #include "teleneko/server/auth/authentication_service.hpp"
 
 #include <nlohmann/json.hpp>
+#include <sodium.h>
 
 #include "teleneko/shared/crypto/totp_authenticator.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
@@ -260,6 +261,148 @@ storage::StorageStatus AuthenticationService::change_user_password(
         ProtocolErrorCode::InternalError, "failed to hash replacement password");
   }
   return store_.update_user_password_hash(user.user_id, *new_hash);
+}
+
+namespace {
+
+std::string sha256_hex(std::string_view input) {
+  std::array<uint8_t, crypto_hash_sha256_BYTES> digest{};
+  crypto_hash_sha256(digest.data(),
+                     reinterpret_cast<const unsigned char*>(input.data()),
+                     input.size());
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(digest.size() * 2U);
+  for (uint8_t b : digest) {
+    out.push_back(kHex[(b >> 4U) & 0x0FU]);
+    out.push_back(kHex[b & 0x0FU]);
+  }
+  return out;
+}
+
+bool is_valid_username(std::string_view u) noexcept {
+  if (u.size() < 3U || u.size() > 64U) return false;
+  for (char c : u) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+storage::StorageResult<AuthenticationService::IssuedInviteToken>
+AuthenticationService::issue_invite_token(std::string_view created_by,
+                                          uint32_t max_uses,
+                                          uint32_t ttl_sec,
+                                          std::string_view note,
+                                          int64_t now_ms) {
+  if (sodium_init() < 0) {
+    return storage::StorageResult<IssuedInviteToken>::failure(
+        ProtocolErrorCode::InternalError, "libsodium initialization failed");
+  }
+  if (max_uses == 0 || ttl_sec == 0) {
+    return storage::StorageResult<IssuedInviteToken>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "max_uses and ttl_sec must be >= 1");
+  }
+
+  std::array<uint8_t, 16> raw{};
+  randombytes_buf(raw.data(), raw.size());
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string token = "tnk_inv_";
+  token.reserve(8U + raw.size() * 2U);
+  for (uint8_t b : raw) {
+    token.push_back(kHex[(b >> 4U) & 0x0FU]);
+    token.push_back(kHex[b & 0x0FU]);
+  }
+
+  storage::InviteTokenRecord rec;
+  rec.invite_id = PrefixedUuidV7::generate(EntityPrefix::Invite).str();
+  rec.token_hash_sha256 = sha256_hex(token);
+  rec.created_by = created_by.empty() ? "cli" : std::string(created_by);
+  rec.max_uses = max_uses;
+  rec.used_count = 0;
+  rec.expires_at_ms = now_ms + static_cast<int64_t>(ttl_sec) * 1000LL;
+  rec.note = std::string(note);
+  rec.created_at_ms = now_ms;
+
+  if (auto st = store_.create_invite_token(rec); !st.ok()) {
+    return storage::StorageResult<IssuedInviteToken>::failure(st.code, st.message);
+  }
+  return storage::StorageResult<IssuedInviteToken>::success(
+      IssuedInviteToken{std::move(rec), std::move(token)});
+}
+
+storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::register_user_with_invite(
+    std::string_view invite_token,
+    std::string_view username,
+    std::string_view password,
+    std::string_view device_name,
+    const std::array<uint8_t, 32>& device_sign_pub,
+    const std::array<uint8_t, 32>& device_dh_pub,
+    int64_t now_ms,
+    std::string* out_invite_id) {
+  if (invite_token.empty()) {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(
+        ProtocolErrorCode::AuthenticationFailed, "invite_token is required");
+  }
+  if (!is_valid_username(username)) {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(
+        ProtocolErrorCode::InvalidIdentifier,
+        "username must be 3..64 ASCII characters [a-zA-Z0-9._-]");
+  }
+  if (password.size() < 8U) {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "password must be at least 8 characters");
+  }
+
+  // Pre-check username availability BEFORE consuming the invite token so duplicates do not burn invites.
+  if (store_.find_user_by_username(username).ok()) {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(
+        ProtocolErrorCode::Forbidden, "username already exists");
+  }
+
+  const auto consumed = store_.consume_invite_token_atomic(sha256_hex(invite_token), now_ms);
+  if (!consumed.ok()) {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(
+        consumed.status.code, consumed.status.message);
+  }
+  if (out_invite_id != nullptr) {
+    *out_invite_id = consumed.value->invite_id;
+  }
+
+  const auto pw_hash = TotpAuthenticator::hash_secret_argon2id(password);
+  if (!pw_hash.has_value()) {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(
+        ProtocolErrorCode::InternalError, "failed to hash password");
+  }
+
+  storage::UserRecord user;
+  user.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  user.username = std::string(username);
+  user.password_hash = *pw_hash;
+  user.identity_ed25519_pub = device_sign_pub;
+  user.status = "active";
+  user.created_at_ms = now_ms;
+  if (auto st = store_.create_user(user); !st.ok()) {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(st.code, st.message);
+  }
+
+  storage::DeviceRecord dev;
+  dev.device_id = PrefixedUuidV7::generate(EntityPrefix::Device).str();
+  dev.user_id = user.user_id;
+  dev.device_name = device_name.empty() ? "primary-device" : std::string(device_name);
+  dev.sign_ed25519_pub = device_sign_pub;
+  dev.dh_x25519_pub = device_dh_pub;
+  dev.last_seen_ms = now_ms;
+  dev.created_at_ms = now_ms;
+  if (auto st = store_.register_device(dev); !st.ok()) {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(st.code, st.message);
+  }
+
+  return storage::StorageResult<AuthenticatedPrincipal>::success(
+      AuthenticatedPrincipal{std::move(user.user_id), std::move(dev.device_id), false});
 }
 
 }  // namespace teleneko::server::auth

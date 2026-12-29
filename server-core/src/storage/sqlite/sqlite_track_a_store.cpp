@@ -1452,4 +1452,158 @@ StorageResult<std::vector<AuditLogRecord>> SqliteTrackAStore::list_audit_logs(ui
   return StorageResult<std::vector<AuditLogRecord>>::success(std::move(out));
 }
 
+StorageStatus SqliteTrackAStore::create_invite_token(const InviteTokenRecord& invite) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "INSERT INTO invite_tokens (invite_id, token_hash_sha256, created_by, max_uses, used_count, "
+      "expires_at_ms, revoked_at_ms, note, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, invite.invite_id);
+  bind_text(g.stmt, 2, invite.token_hash_sha256);
+  bind_text(g.stmt, 3, invite.created_by);
+  sqlite3_bind_int64(g.stmt, 4, invite.max_uses);
+  sqlite3_bind_int64(g.stmt, 5, invite.used_count);
+  sqlite3_bind_int64(g.stmt, 6, invite.expires_at_ms);
+  if (invite.revoked_at_ms.has_value()) {
+    sqlite3_bind_int64(g.stmt, 7, *invite.revoked_at_ms);
+  } else {
+    sqlite3_bind_null(g.stmt, 7);
+  }
+  bind_text(g.stmt, 8, invite.note);
+  sqlite3_bind_int64(g.stmt, 9, invite.created_at_ms);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  return StorageStatus::success();
+}
+
+StorageResult<InviteTokenRecord> SqliteTrackAStore::consume_invite_token_atomic(
+    std::string_view token_hash_sha256,
+    int64_t now_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    return StorageResult<InviteTokenRecord>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bool committed = false;
+  struct RollbackGuard {
+    sqlite3* db;
+    bool& committed;
+    ~RollbackGuard() {
+      if (!committed) (void)sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    }
+  } rb{db_, committed};
+
+  {
+    StmtGuard upd;
+    const char* upd_sql =
+        "UPDATE invite_tokens SET used_count = used_count + 1 "
+        "WHERE token_hash_sha256 = ? AND revoked_at_ms IS NULL "
+        "AND expires_at_ms > ? AND used_count < max_uses";
+    if (sqlite3_prepare_v2(db_, upd_sql, -1, &upd.stmt, nullptr) != SQLITE_OK) {
+      return StorageResult<InviteTokenRecord>::failure(
+          ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+    }
+    bind_text(upd.stmt, 1, token_hash_sha256);
+    sqlite3_bind_int64(upd.stmt, 2, now_ms);
+    if (sqlite3_step(upd.stmt) != SQLITE_DONE) {
+      return StorageResult<InviteTokenRecord>::failure(
+          ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+    }
+    if (sqlite3_changes(db_) != 1) {
+      return StorageResult<InviteTokenRecord>::failure(
+          ProtocolErrorCode::AuthenticationFailed, "invalid, expired, revoked, or exhausted invite token");
+    }
+  }
+
+  InviteTokenRecord rec;
+  {
+    StmtGuard sel;
+    const char* sel_sql =
+        "SELECT invite_id, token_hash_sha256, created_by, max_uses, used_count, "
+        "expires_at_ms, revoked_at_ms, note, created_at_ms "
+        "FROM invite_tokens WHERE token_hash_sha256 = ?";
+    if (sqlite3_prepare_v2(db_, sel_sql, -1, &sel.stmt, nullptr) != SQLITE_OK) {
+      return StorageResult<InviteTokenRecord>::failure(
+          ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+    }
+    bind_text(sel.stmt, 1, token_hash_sha256);
+    if (sqlite3_step(sel.stmt) != SQLITE_ROW) {
+      return StorageResult<InviteTokenRecord>::failure(
+          ProtocolErrorCode::NotFound, "invite token disappeared");
+    }
+    rec.invite_id = col_text(sel.stmt, 0);
+    rec.token_hash_sha256 = col_text(sel.stmt, 1);
+    rec.created_by = col_text(sel.stmt, 2);
+    rec.max_uses = static_cast<uint32_t>(sqlite3_column_int64(sel.stmt, 3));
+    rec.used_count = static_cast<uint32_t>(sqlite3_column_int64(sel.stmt, 4));
+    rec.expires_at_ms = sqlite3_column_int64(sel.stmt, 5);
+    if (sqlite3_column_type(sel.stmt, 6) != SQLITE_NULL) {
+      rec.revoked_at_ms = sqlite3_column_int64(sel.stmt, 6);
+    }
+    rec.note = col_text(sel.stmt, 7);
+    rec.created_at_ms = sqlite3_column_int64(sel.stmt, 8);
+  }
+
+  if (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    return StorageResult<InviteTokenRecord>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  committed = true;
+  return StorageResult<InviteTokenRecord>::success(std::move(rec));
+}
+
+StorageResult<std::vector<InviteTokenRecord>> SqliteTrackAStore::list_invite_tokens(uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT invite_id, token_hash_sha256, created_by, max_uses, used_count, "
+      "expires_at_ms, revoked_at_ms, note, created_at_ms "
+      "FROM invite_tokens ORDER BY created_at_ms DESC LIMIT ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::vector<InviteTokenRecord>>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  sqlite3_bind_int64(g.stmt, 1, limit);
+  std::vector<InviteTokenRecord> out;
+  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    InviteTokenRecord rec;
+    rec.invite_id = col_text(g.stmt, 0);
+    rec.token_hash_sha256 = col_text(g.stmt, 1);
+    rec.created_by = col_text(g.stmt, 2);
+    rec.max_uses = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 3));
+    rec.used_count = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 4));
+    rec.expires_at_ms = sqlite3_column_int64(g.stmt, 5);
+    if (sqlite3_column_type(g.stmt, 6) != SQLITE_NULL) {
+      rec.revoked_at_ms = sqlite3_column_int64(g.stmt, 6);
+    }
+    rec.note = col_text(g.stmt, 7);
+    rec.created_at_ms = sqlite3_column_int64(g.stmt, 8);
+    out.push_back(std::move(rec));
+  }
+  return StorageResult<std::vector<InviteTokenRecord>>::success(std::move(out));
+}
+
+StorageStatus SqliteTrackAStore::revoke_invite_token(std::string_view invite_id,
+                                                     int64_t revoked_at_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql = "UPDATE invite_tokens SET revoked_at_ms = ? WHERE invite_id = ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  sqlite3_bind_int64(g.stmt, 1, revoked_at_ms);
+  bind_text(g.stmt, 2, invite_id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "invite token not found");
+  }
+  return StorageStatus::success();
+}
+
 }  // namespace teleneko::server::storage

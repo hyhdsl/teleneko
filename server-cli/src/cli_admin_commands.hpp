@@ -161,6 +161,28 @@ struct AuditDeriveSubkeyOptions {
   std::string operator_id = "cli_operator";///< Operator identifier recorded in `audit_logs` when rotating policy.
 };
 
+// --- invite subcommands ---
+
+/** @brief Options for `invite create` (issues a SHA-256 hashed self-registration invite token). */
+struct InviteCreateOptions {
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  uint32_t max_uses = 1;       ///< Maximum permitted registrations for this token.
+  uint32_t ttl_sec = 86400;    ///< Token lifetime in seconds (default 24h).
+  std::string note;            ///< Optional operator note/label.
+};
+
+/** @brief Options for `invite list`. */
+struct InviteListOptions {
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  uint32_t limit = 50;         ///< Maximum invite records to display.
+};
+
+/** @brief Options for `invite revoke`. */
+struct InviteRevokeOptions {
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  std::string invite_id;       ///< Target invite identifier (`i_<uuidv7>`).
+};
+
 /** @brief Creates a registered user account with Argon2id password hash and optional TOTP. */
 CliExitCode run_cmd_user_create(const UserCreateOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Lists registered user accounts up to `opts.limit`. */
@@ -201,5 +223,12 @@ CliExitCode run_cmd_audit_list(const AuditListOptions& opts, const OutputStyle& 
 CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Derives a hardened HKDF-SHA256 X25519 TAK subkey from an offline master seed and optionally rotates policy. */
 CliExitCode run_cmd_audit_derive_subkey(const AuditDeriveSubkeyOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+
+/** @brief Issues a high-entropy registration invite token (plaintext printed once, SHA-256 stored). */
+CliExitCode run_cmd_invite_create(const InviteCreateOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Lists registration invite token metadata (never plaintext tokens). */
+CliExitCode run_cmd_invite_list(const InviteListOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Revokes an active registration invite token by `i_<uuidv7>`. */
+CliExitCode run_cmd_invite_revoke(const InviteRevokeOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
 }  // namespace teleneko::cli

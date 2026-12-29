@@ -40,6 +40,8 @@ enum class FrameMsgType : uint16_t {
   ControlHeartbeat = 0x0007,           ///< Keepalive ping/pong frame.
   ControlLookupUserDevices = 0x0008,   ///< Lookup active device public keys for a registered user.
   ControlChangePassword = 0x0009,      ///< Authenticated registered user self-service password change.
+  ControlRegisterRequest = 0x000A,     ///< Self-service user registration with an admin-issued invite token.
+  ControlRegisterResponse = 0x000B,    ///< Registration + initial device login grant.
 
   // Track A (0x0100..0x01FF)
   TrackASendMessage = 0x0100,          ///< Submit an encrypted Track A message.

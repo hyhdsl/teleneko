@@ -138,6 +138,13 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageStatus append_audit_log(const AuditLogRecord& entry) override;
   StorageResult<std::vector<AuditLogRecord>> list_audit_logs(uint32_t limit) override;
 
+  StorageStatus create_invite_token(const InviteTokenRecord& invite) override;
+  StorageResult<InviteTokenRecord> consume_invite_token_atomic(
+      std::string_view token_hash_sha256,
+      int64_t now_ms) override;
+  StorageResult<std::vector<InviteTokenRecord>> list_invite_tokens(uint32_t limit) override;
+  StorageStatus revoke_invite_token(std::string_view invite_id, int64_t revoked_at_ms) override;
+
  private:
   /// @brief Executes one or more SQL statements via `sqlite3_exec` (caller must hold `mutex_`).
   StorageStatus exec_sql_unlocked(std::string_view sql);

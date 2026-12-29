@@ -118,6 +118,24 @@ struct GuestLeaseRecord {
 };
 
 /**
+ * @brief Admin-issued registration invite token metadata (`invite_tokens` table).
+ *
+ * Security invariant: Only the lowercase 64-char SHA-256 hex digest of the invite
+ * token is stored; plaintext invite tokens are returned once at creation time.
+ */
+struct InviteTokenRecord {
+  std::string invite_id;                ///< Prefixed UUIDv7 invite identifier (`i_<uuidv7>`).
+  std::string token_hash_sha256;        ///< Lowercase 64-char SHA-256 hex digest of the raw invite token.
+  std::string created_by;               ///< Creator label (`"cli"`, `"admin"`, or `u_<uuidv7>`).
+  uint32_t max_uses = 1;                ///< Maximum permitted successful registrations.
+  uint32_t used_count = 0;              ///< Number of registrations already completed with this token.
+  int64_t expires_at_ms = 0;            ///< Expiration timestamp (UTC epoch ms).
+  std::optional<int64_t> revoked_at_ms; ///< Optional revocation timestamp (UTC epoch ms).
+  std::string note;                     ///< Optional operator note/label.
+  int64_t created_at_ms = 0;            ///< Creation timestamp (UTC epoch ms).
+};
+
+/**
  * @brief Persistent Track A chat room/channel metadata (`chats` table).
  */
 struct ChatRecord {
@@ -479,6 +497,21 @@ class ITrackAStore {
   virtual StorageStatus append_audit_log(const AuditLogRecord& entry) = 0;
   /// @brief Lists up to @p limit recent audit log entries in reverse chronological order.
   virtual StorageResult<std::vector<AuditLogRecord>> list_audit_logs(uint32_t limit) = 0;
+
+  // ---------------------------------------------------------------------------
+  // Registration invite tokens (SHA-256 hashed at rest; atomic consumption)
+  // ---------------------------------------------------------------------------
+
+  /// @brief Persists a new hashed registration invite token record.
+  virtual StorageStatus create_invite_token(const InviteTokenRecord& invite) = 0;
+  /// @brief Atomically increments `used_count` if the token exists, is unrevoked, unexpired, and has remaining uses.
+  virtual StorageResult<InviteTokenRecord> consume_invite_token_atomic(
+      std::string_view token_hash_sha256,
+      int64_t now_ms) = 0;
+  /// @brief Lists up to @p limit invite token metadata records (never plaintext tokens).
+  virtual StorageResult<std::vector<InviteTokenRecord>> list_invite_tokens(uint32_t limit) = 0;
+  /// @brief Revokes an active invite token by its `i_<uuidv7>` identifier.
+  virtual StorageStatus revoke_invite_token(std::string_view invite_id, int64_t revoked_at_ms) = 0;
 };
 
 }  // namespace teleneko::server::storage

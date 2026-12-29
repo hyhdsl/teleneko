@@ -558,6 +558,28 @@ int run_cli_argv(int argc,
   cmd_audit_derive->add_option("--operator-id", audit_derive_opts.operator_id,
                                "Operator ID recorded in audit_logs when rotating policy");
 
+  // --- invite command tree ---
+  auto* grp_invite = app.add_subcommand("invite", "Manage self-service user registration invite tokens");
+  grp_invite->require_subcommand(1);
+  grp_invite->fallthrough(true);
+
+  InviteCreateOptions invite_create_opts;
+  auto* cmd_invite_create = grp_invite->add_subcommand("create", "Issue a new registration invite token");
+  cmd_invite_create->fallthrough(true);
+  cmd_invite_create->add_option("--max-uses", invite_create_opts.max_uses, "Maximum permitted registrations (default: 1)");
+  cmd_invite_create->add_option("--ttl-sec", invite_create_opts.ttl_sec, "Token lifetime in seconds (default: 86400)");
+  cmd_invite_create->add_option("--note", invite_create_opts.note, "Optional operator note");
+
+  InviteListOptions invite_list_opts;
+  auto* cmd_invite_list = grp_invite->add_subcommand("list", "List registration invite tokens (metadata only)");
+  cmd_invite_list->fallthrough(true);
+  cmd_invite_list->add_option("--limit", invite_list_opts.limit, "Maximum invites to display");
+
+  InviteRevokeOptions invite_revoke_opts;
+  auto* cmd_invite_revoke = grp_invite->add_subcommand("revoke", "Revoke an active registration invite token");
+  cmd_invite_revoke->fallthrough(true);
+  cmd_invite_revoke->add_option("--invite-id", invite_revoke_opts.invite_id, "Invite ID (i_<uuidv7>)")->required();
+
   // Backward-compatible top-level alias `audit-decrypt`
   AuditDecryptOptions legacy_audit_opts;
   auto* cmd_audit_legacy = app.add_subcommand("audit-decrypt", "Alias for `audit decrypt` (offline decryption)");
@@ -684,6 +706,18 @@ int run_cli_argv(int argc,
   if (cmd_audit_derive->parsed()) {
     audit_derive_opts.conn = global_conn;
     return static_cast<int>(run_cmd_audit_derive_subkey(audit_derive_opts, style, out, err));
+  }
+  if (cmd_invite_create->parsed()) {
+    invite_create_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_invite_create(invite_create_opts, style, out, err));
+  }
+  if (cmd_invite_list->parsed()) {
+    invite_list_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_invite_list(invite_list_opts, style, out, err));
+  }
+  if (cmd_invite_revoke->parsed()) {
+    invite_revoke_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_invite_revoke(invite_revoke_opts, style, out, err));
   }
   return static_cast<int>(CliExitCode::InvalidArguments);
 }
