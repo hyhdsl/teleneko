@@ -52,6 +52,10 @@ void TrackIsolationRouter::set_presence_callbacks(PresenceUpdateFn update_fn,
   presence_query_fn_ = std::move(query_fn);
 }
 
+void TrackIsolationRouter::set_same_user_other_devices_push_callback(SameUserOtherDevicesPushFn fn) {
+  same_user_push_fn_ = std::move(fn);
+}
+
 RoutedFrameResponse TrackIsolationRouter::make_error(ProtocolErrorCode code,
                                                      std::string_view message,
                                                      bool disconnect,
@@ -261,12 +265,49 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       const bool online =
           device_online_check_fn_ ? device_online_check_fn_(res.value->user_id, d.device_id) : false;
       out->set_is_online(online);
+      out->set_last_seen_ms(d.last_seen_ms);
+      out->set_created_at_ms(d.created_at_ms);
     }
     std::string wire;
     resp.SerializeToString(&wire);
     return RoutedFrameResponse{
         FrameTrack::Control,
         FrameMsgType::ControlLookupUserDevices,
+        std::vector<uint8_t>(wire.begin(), wire.end()),
+        false,
+        true,
+    };
+  }
+
+  // Control: prefix/substring search over active registered users (capped at 20).
+  if (header.msg_type == FrameMsgType::ControlSearchUsers) {
+    if (principal.is_guest) {
+      return make_error(ProtocolErrorCode::Forbidden, "guests cannot search users", false,
+                        header.request_id);
+    }
+    teleneko::proto::control::SearchUsersRequest req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size())) ||
+        req.query().empty()) {
+      return make_error(ProtocolErrorCode::BadFrameHeader, "malformed SearchUsersRequest", false,
+                        header.request_id);
+    }
+    const auto res = track_a_.search_users(req.query(), req.limit() == 0 ? 20U : req.limit());
+    if (!res.ok()) {
+      return make_error(res.status.code, res.status.message, false, header.request_id);
+    }
+    teleneko::proto::control::SearchUsersResponse resp;
+    for (const auto& u : *res.value) {
+      auto* item = resp.add_users();
+      item->set_user_id(u.user_id);
+      item->set_username(u.username);
+      item->set_display_name(u.display_name);
+      item->set_avatar_sha256(u.avatar_sha256);
+    }
+    std::string wire;
+    resp.SerializeToString(&wire);
+    return RoutedFrameResponse{
+        FrameTrack::Control,
+        FrameMsgType::ControlSearchUsers,
         std::vector<uint8_t>(wire.begin(), wire.end()),
         false,
         true,

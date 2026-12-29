@@ -82,7 +82,8 @@ class TrackAChatService {
       std::string_view requester_principal_id,
       uint64_t after_chat_seq,
       uint32_t limit,
-      int64_t now_ms);
+      int64_t now_ms,
+      uint64_t before_chat_seq = 0);
 
   /**
    * @brief Recalls a Track A message, moving its ciphertext to `messages_retained` and emitting a signed tombstone.
@@ -183,9 +184,27 @@ class TrackAChatService {
       std::string_view chat_id,
       std::string_view requester_principal_id);
 
-  /// @brief Lists all active Track A chats joined by @p principal_id with read cursors & epoch keys.
+  /// @brief Lists all active Track A chats joined by @p principal_id with read cursors, pins, & unread mentions.
   storage::StorageResult<std::vector<storage::ChatSummaryRecord>> list_chats_for_principal(
-      std::string_view principal_id);
+      std::string_view principal_id,
+      int64_t now_ms = 0);
+
+  /// @brief Case-insensitive prefix/substring search over active registered users (capped at 20).
+  storage::StorageResult<std::vector<storage::UserRecord>> search_users(
+      std::string_view query,
+      uint32_t limit);
+
+  /// @brief Lists discoverable `public_channel` Track A chats matching optional title substring @p query.
+  storage::StorageResult<std::vector<storage::PublicChatSummaryRecord>> list_public_chats(
+      std::string_view query,
+      uint32_t limit);
+
+  /// @brief Self-service join into a `public_channel` Track A chat (enforcing L1/L2 guest policy).
+  storage::StorageResult<storage::ChatSummaryRecord> join_public_chat(
+      std::string_view chat_id,
+      std::string_view principal_id,
+      bool is_guest,
+      int64_t now_ms);
 
   /// @brief Lists active members in @p chat_id if @p requester_principal_id is an active member.
   storage::StorageResult<std::vector<storage::ChatMemberRecord>> list_chat_members(

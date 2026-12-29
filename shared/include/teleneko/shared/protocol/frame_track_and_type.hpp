@@ -48,6 +48,7 @@ enum class FrameMsgType : uint16_t {
   ControlPresenceQuery = 0x000F,       ///< Query RAM-only presence status for a batch of registered users.
   ControlBlockUser = 0x0010,           ///< Block/unblock a registered user or list caller's blocked user IDs.
   ControlAck = 0x0011,                 ///< Generic empty success acknowledgement for operations without a typed response payload.
+  ControlSearchUsers = 0x0012,         ///< Prefix/substring search over active registered users (capped at 20).
 
   // Track A (0x0100..0x01FF)
   TrackASendMessage = 0x0100,          ///< Submit an encrypted Track A message.
@@ -82,6 +83,8 @@ enum class FrameMsgType : uint16_t {
   TrackASetChatMute = 0x011D,          ///< Update caller's own per-chat notification mute preference.
   TrackASetSlowMode = 0x011E,          ///< Configure per-chat slow mode max messages per minute (Admin/Owner).
   TrackAUpdateChatPolicy = 0x011F,     ///< Atomically update unified L2 per-chat policies under L1 ceilings.
+  TrackAListPublicChats = 0x0120,      ///< Discover discoverable `public_channel` Track A chats.
+  TrackAJoinPublicChat = 0x0121,       ///< Self-service join into a `public_channel` Track A chat.
 
   // Track B (0x0200..0x02FF)
   TrackBSessionOffer = 0x0200,         ///< Initiate 1:1 online Track B ephemeral session.

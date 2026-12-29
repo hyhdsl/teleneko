@@ -85,6 +85,11 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageResult<std::vector<ChatSummaryRecord>> list_chats_for_principal(
       std::string_view principal_id) override;
   StorageResult<std::vector<ChatRecord>> list_all_chats(uint32_t limit) override;
+  StorageResult<std::vector<PublicChatSummaryRecord>> list_public_chats(
+      std::string_view query,
+      uint32_t limit) override;
+  StorageResult<std::vector<UserRecord>> search_users(std::string_view query,
+                                                      uint32_t limit) override;
   StorageStatus update_member_read_cursor(std::string_view chat_id,
                                           std::string_view principal_id,
                                           uint64_t last_read_seq,
@@ -111,6 +116,16 @@ class SqliteTrackAStore final : public ITrackAStore {
                                                 uint64_t after_chat_seq,
                                                 int64_t effective_cutoff_ms,
                                                 uint32_t limit) override;
+  StorageResult<SyncPageResult> fetch_sync_page_before(std::string_view chat_id,
+                                                       uint64_t before_chat_seq,
+                                                       int64_t effective_cutoff_ms,
+                                                       uint32_t limit) override;
+  StorageResult<std::vector<std::string>> list_pinned_message_ids(
+      std::string_view chat_id) override;
+  StorageResult<uint64_t> count_unread_mentions(std::string_view chat_id,
+                                                std::string_view principal_id,
+                                                uint64_t last_read_seq,
+                                                int64_t effective_cutoff_ms) override;
   StorageStatus recall_message_atomic(const RecallEventRecord& recall) override;
   StorageStatus set_pinned_flag(std::string_view chat_id,
                                 std::string_view message_id,

@@ -31,8 +31,112 @@ using shared::protocol::CanonicalSerializer;
 using shared::protocol::ProtocolErrorCode;
 
 storage::StorageResult<std::vector<storage::ChatSummaryRecord>>
-TrackAChatService::list_chats_for_principal(std::string_view principal_id) {
-  return store_.list_chats_for_principal(principal_id);
+TrackAChatService::list_chats_for_principal(std::string_view principal_id, int64_t now_ms) {
+  auto res = store_.list_chats_for_principal(principal_id);
+  if (!res.ok()) {
+    return res;
+  }
+  const auto pol = store_.get_policy();
+  const policy::RetentionPolicyConfig rcfg =
+      pol.ok() ? policy::RetentionPolicyConfig{pol.value->default_retention_days,
+                                               pol.value->max_retention_days}
+               : policy::RetentionPolicyConfig{};
+  for (auto& summary : *res.value) {
+    if (auto pins = store_.list_pinned_message_ids(summary.chat.chat_id); pins.ok()) {
+      summary.pinned_message_ids = std::move(*pins.value);
+    }
+    const int64_t cutoff_ms =
+        (now_ms > 0)
+            ? policy::RetentionPolicyEngine::compute_effective_cutoff_ms(
+                  now_ms, rcfg, summary.chat.retention_days_override)
+            : 0;
+    if (auto mentions = store_.count_unread_mentions(
+            summary.chat.chat_id, principal_id, summary.membership.last_read_seq, cutoff_ms);
+        mentions.ok()) {
+      summary.unread_mention_count = *mentions.value;
+    }
+  }
+  return res;
+}
+
+storage::StorageResult<std::vector<storage::UserRecord>> TrackAChatService::search_users(
+    std::string_view query,
+    uint32_t limit) {
+  if (query.empty() || query.size() > 64) {
+    return storage::StorageResult<std::vector<storage::UserRecord>>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "search query must be 1..64 bytes");
+  }
+  return store_.search_users(query, limit);
+}
+
+storage::StorageResult<std::vector<storage::PublicChatSummaryRecord>>
+TrackAChatService::list_public_chats(std::string_view query, uint32_t limit) {
+  if (query.size() > 64) {
+    return storage::StorageResult<std::vector<storage::PublicChatSummaryRecord>>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "query exceeds 64 bytes");
+  }
+  return store_.list_public_chats(query, limit);
+}
+
+storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::join_public_chat(
+    std::string_view chat_id,
+    std::string_view principal_id,
+    bool is_guest,
+    int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+        ProtocolErrorCode::TrackViolation, "Track A public join requires c_<uuidv7>");
+  }
+  const auto chat = store_.find_chat(chat_id);
+  if (!chat.ok()) {
+    return storage::StorageResult<storage::ChatSummaryRecord>::failure(chat.status.code,
+                                                                       chat.status.message);
+  }
+  if (chat.value->chat_type != "public_channel") {
+    return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+        ProtocolErrorCode::Forbidden, "only public_channel chats support self-service join");
+  }
+  if (is_guest) {
+    const auto pol = store_.get_policy();
+    const bool l1_guest = pol.ok() && pol.value->guest_enabled;
+    const bool l2_guest = chat.value->allow_guests_override.value_or(l1_guest);
+    if (!l1_guest || !l2_guest) {
+      return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+          ProtocolErrorCode::GuestDisabled, "guests are not allowed in this public channel");
+    }
+  }
+  const auto existing = store_.find_chat_member(chat_id, principal_id);
+  if (existing.ok() && existing.value->join_state == "active") {
+    storage::ChatSummaryRecord summary;
+    summary.chat = *chat.value;
+    summary.membership = *existing.value;
+    return storage::StorageResult<storage::ChatSummaryRecord>::success(std::move(summary));
+  }
+  const shared::identity::ChatRole assigned =
+      is_guest ? shared::identity::ChatRole::Guest : shared::identity::ChatRole::Member;
+  storage::ChatMemberRecord m;
+  m.chat_id = std::string(chat_id);
+  m.principal_id = std::string(principal_id);
+  m.role = assigned;
+  m.permission_mask = shared::identity::default_permission_mask(assigned);
+  m.joined_epoch = chat.value->current_epoch;
+  m.join_state = "active";
+  m.updated_at_ms = now_ms;
+  if (auto st = store_.upsert_chat_member(m); !st.ok()) {
+    return storage::StorageResult<storage::ChatSummaryRecord>::failure(st.code, st.message);
+  }
+  if (auto audit_st = record_audit_event(
+          principal_id, is_guest ? "guest" : "user", "CHAT_PUBLIC_JOINED", std::string(chat_id),
+          std::nullopt, "{}", now_ms);
+      !audit_st.ok()) {
+    std::fprintf(stderr, "[teleneko][warn] failed to record CHAT_PUBLIC_JOINED audit event: %s\n",
+                 audit_st.message.c_str());
+  }
+  storage::ChatSummaryRecord summary;
+  summary.chat = *chat.value;
+  summary.membership = std::move(m);
+  return storage::StorageResult<storage::ChatSummaryRecord>::success(std::move(summary));
 }
 
 storage::StorageResult<std::vector<storage::ChatMemberRecord>>

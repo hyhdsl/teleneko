@@ -76,6 +76,7 @@ message SyncPageRequest {
   string chat_id = 1;            // c_<uuidv7>
   uint64 after_chat_seq = 2;
   uint32 limit = 3;
+  uint64 before_chat_seq = 4;    // When > 0, fetches up to `limit` items with chat_seq < before_chat_seq (use UINT64_MAX for latest page)
 }
 
 message SyncPageResponse {
@@ -84,6 +85,7 @@ message SyncPageResponse {
   uint64 next_after_chat_seq = 3;
   bool has_more = 4;
   int64 effective_cutoff_ms = 5;
+  uint64 earliest_chat_seq = 6;  // Lowest chat_seq in `items` (0 when empty); pass as `before_chat_seq` to scroll older history
 }
 
 message RecallMessageRequest {
@@ -129,6 +131,8 @@ message ChatSummaryItem {
   int64 my_muted_until_ms = 14;            // Administrative chat mute expiry on caller (0 = not muted)
   uint32 slow_mode_max_msgs_per_min = 15;  // Group slow mode per-member messages/min cap (0 = disabled)
   ChatPolicyPayload policy = 16;           // Full unified L2 per-chat policy snapshot
+  repeated string pinned_message_ids = 17; // Active pinned m_<uuidv7> IDs (most recently pinned first)
+  uint64 unread_mention_count = 18;        // Unread active messages mentioning caller or @all
 }
 
 message ListChatsResponse {
@@ -342,4 +346,31 @@ message UpdateChatPolicyRequest {
 message UpdateChatPolicyResponse {
   string chat_id = 1;                                    // c_<uuidv7>
   ChatPolicyPayload policy = 2;
+}
+
+// Discover public_channel Track A chats (optional title filter, capped at 50).
+message ListPublicChatsRequest {
+  string query = 1;                                      // Optional case-insensitive title substring
+  uint32 limit = 2;                                      // Clamped to 1..50
+}
+
+message PublicChatSummaryItem {
+  string chat_id = 1;                                    // c_<uuidv7>
+  string title = 2;
+  uint64 member_count = 3;
+}
+
+message ListPublicChatsResponse {
+  repeated PublicChatSummaryItem chats = 1;
+}
+
+// Self-service join into a discoverable `public_channel` Track A chat.
+message JoinPublicChatRequest {
+  string chat_id = 1;                                    // c_<uuidv7>
+}
+
+message JoinPublicChatResponse {
+  string chat_id = 1;                                    // c_<uuidv7>
+  uint64 current_epoch = 2;
+  string assigned_role = 3;
 }

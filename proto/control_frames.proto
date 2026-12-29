@@ -74,6 +74,8 @@ message UserDevicePublicInfo {
   bytes sign_ed25519_pub = 3;    // 32 bytes
   bytes dh_x25519_pub = 4;       // 32 bytes
   bool is_online = 5;
+  int64 last_seen_ms = 6;        // Last recorded device activity (UTC epoch ms)
+  int64 created_at_ms = 7;       // Initial device enrollment timestamp (UTC epoch ms)
 }
 
 message UserDeviceLookupResponse {
@@ -167,4 +169,21 @@ message BlockUserRequest {
 
 message BlockUserResponse {
   repeated string blocked_user_ids = 1;
+}
+
+// Prefix/substring search over active registered users (capped at 20 results).
+message SearchUsersRequest {
+  string query = 1;              // Case-insensitive search query (1..64 UTF-8 bytes)
+  uint32 limit = 2;              // Max results (clamped to 1..20)
+}
+
+message UserSearchItem {
+  string user_id = 1;            // u_<uuidv7>
+  string username = 2;
+  string display_name = 3;
+  string avatar_sha256 = 4;
+}
+
+message SearchUsersResponse {
+  repeated UserSearchItem users = 1;
 }

@@ -888,6 +888,18 @@ TlsFrameGateway::TlsFrameGateway(asio::io_context& io_ctx,
       [reg](std::string_view user_id) -> std::string {
         return reg->query_presence(user_id);
       });
+  router_.set_same_user_other_devices_push_callback(
+      [reg](std::string_view principal_id,
+            std::string_view exclude_device_id,
+            FrameMsgType msg_type,
+            std::vector<uint8_t> payload) {
+        std::unordered_set<std::string> self_only{std::string(principal_id)};
+        const auto targets =
+            reg->collect_for_principals(self_only, principal_id, exclude_device_id);
+        for (const auto& target : targets) {
+          target->enqueue_push(FrameTrack::TrackA, msg_type, 0, payload);
+        }
+      });
 }
 
 void TlsFrameGateway::start() {
