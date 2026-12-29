@@ -64,6 +64,19 @@ struct ReplyQuoteInfo {
 };
 
 /**
+ * @brief Optional E2EE forward attribution carried when a message is forwarded.
+ *
+ * Track A messages are strictly immutable after sending (recall + resend only; no in-place
+ * edit). Forwarding re-encrypts a cloned payload for the target Track A chat with this
+ * provenance tag while stripping original reply pointers and group mentions.
+ */
+struct ForwardOrigin {
+  bool is_forwarded = false;       ///< True when this message was forwarded from another message.
+  std::string origin_sender_hint;  ///< Optional display label of the original author (<= 128 bytes).
+  int64_t origin_created_at_ms = 0;///< Optional UTC timestamp of the original message.
+};
+
+/**
  * @brief Canonical structured plaintext payload encrypted inside Track A & Track B messages.
  */
 struct StructuredMessageContent {
@@ -77,6 +90,7 @@ struct StructuredMessageContent {
   int64_t client_sent_at_ms = 0;             ///< Optional client UTC timestamp in milliseconds.
   bool mention_all = false;                  ///< True for `@all` / `@全体成员` (group chats only).
   std::optional<ReplyQuoteInfo> reply_quote; ///< Optional E2EE quote preview matching `reply_to_message_id`.
+  std::optional<ForwardOrigin> forward_origin; ///< Optional E2EE forward attribution metadata.
 };
 
 /**
@@ -133,6 +147,25 @@ class MessageContentCodec {
    */
   static std::optional<StructuredMessageContent> decode(std::span<const uint8_t> bytes,
                                                         std::string* error_out = nullptr);
+
+  /**
+   * @brief Constructs a sanitized forwarded copy of @p original ready to re-encrypt into a target chat.
+   *
+   * Preserves `kind`, `body`, and `attachments`, strips cross-chat `reply_to_message_id`,
+   * `reply_quote`, `mentions`, `mention_all`, and `client_msg_id`, and stamps
+   * `forward_origin` with `is_forwarded = true`.
+   *
+   * @param original              Validated source message content.
+   * @param origin_sender_hint    Optional human-readable author hint (truncated to 128 bytes).
+   * @param origin_created_at_ms  Original message UTC epoch timestamp in milliseconds.
+   * @param forward_sent_at_ms    Timestamp for the newly forwarded message.
+   * @return Sanitized `StructuredMessageContent`, or `std::nullopt` if @p original is invalid.
+   */
+  static std::optional<StructuredMessageContent> build_forwarded_content(
+      const StructuredMessageContent& original,
+      std::string_view origin_sender_hint,
+      int64_t origin_created_at_ms,
+      int64_t forward_sent_at_ms);
 };
 
 }  // namespace teleneko::shared::protocol

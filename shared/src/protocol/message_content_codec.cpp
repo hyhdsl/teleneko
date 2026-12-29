@@ -119,6 +119,11 @@ bool MessageContentCodec::validate(const StructuredMessageContent& content,
       return set_error(error_out, "reply_quote.snippet exceeds 256 bytes");
     }
   }
+  if (content.forward_origin.has_value()) {
+    if (content.forward_origin->origin_sender_hint.size() > 128U) {
+      return set_error(error_out, "forward_origin.origin_sender_hint exceeds 128 bytes");
+    }
+  }
   return true;
 }
 
@@ -142,6 +147,12 @@ std::optional<std::vector<uint8_t>> MessageContentCodec::encode(
     rq->set_target_message_id(content.reply_quote->target_message_id);
     rq->set_target_sender_id(content.reply_quote->target_sender_id);
     rq->set_snippet(content.reply_quote->snippet);
+  }
+  if (content.forward_origin.has_value()) {
+    auto* fo = pb.mutable_forward_origin();
+    fo->set_is_forwarded(content.forward_origin->is_forwarded);
+    fo->set_origin_sender_hint(content.forward_origin->origin_sender_hint);
+    fo->set_origin_created_at_ms(content.forward_origin->origin_created_at_ms);
   }
 
   for (const auto& att : content.attachments) {
@@ -197,6 +208,13 @@ std::optional<StructuredMessageContent> MessageContentCodec::decode(
         .snippet = pb.reply_quote().snippet(),
     };
   }
+  if (pb.has_forward_origin()) {
+    out.forward_origin = ForwardOrigin{
+        .is_forwarded = pb.forward_origin().is_forwarded(),
+        .origin_sender_hint = pb.forward_origin().origin_sender_hint(),
+        .origin_created_at_ms = pb.forward_origin().origin_created_at_ms(),
+    };
+  }
 
   out.attachments.reserve(static_cast<size_t>(pb.attachments_size()));
   for (const auto& att : pb.attachments()) {
@@ -228,6 +246,37 @@ std::optional<StructuredMessageContent> MessageContentCodec::decode(
     return std::nullopt;
   }
   return out;
+}
+
+std::optional<StructuredMessageContent> MessageContentCodec::build_forwarded_content(
+    const StructuredMessageContent& original,
+    std::string_view origin_sender_hint,
+    int64_t origin_created_at_ms,
+    int64_t forward_sent_at_ms) {
+  if (!validate(original, nullptr)) {
+    return std::nullopt;
+  }
+  StructuredMessageContent fwd;
+  fwd.content_version = kCurrentVersion;
+  fwd.kind = original.kind;
+  fwd.body = original.body;
+  fwd.attachments = original.attachments;
+  fwd.client_sent_at_ms = forward_sent_at_ms;
+  // Strip cross-chat reply pointers, quote snippets, and group mentions to prevent
+  // stale references or unintended @all / @user notifications in the destination chat.
+  std::string hint(origin_sender_hint);
+  if (hint.size() > 128U) {
+    hint.resize(128U);
+  }
+  fwd.forward_origin = ForwardOrigin{
+      .is_forwarded = true,
+      .origin_sender_hint = std::move(hint),
+      .origin_created_at_ms = origin_created_at_ms,
+  };
+  if (!validate(fwd, nullptr)) {
+    return std::nullopt;
+  }
+  return fwd;
 }
 
 }  // namespace teleneko::shared::protocol

@@ -101,3 +101,54 @@ message RegisterWithInviteResponse {
   bytes active_tak_x25519_pub = 4;
   bytes server_checkpoint_ed25519_pub = 5;
 }
+
+// Public user profile update request (registered users only).
+message UserProfileUpdateRequest {
+  string display_name = 1;       // UTF-8 display nickname (<= 64 bytes)
+  string avatar_sha256 = 2;      // Optional 64-hex CAS media digest (or empty to clear)
+  string bio = 3;                // Optional UTF-8 user bio (<= 256 bytes)
+}
+
+// Public user profile lookup request (by user_id or username).
+message UserProfileGetRequest {
+  string user_id = 1;            // Optional canonical u_<uuidv7>
+  string username = 2;           // Optional unique username fallback
+}
+
+// Public user profile response payload.
+message UserProfilePayload {
+  string user_id = 1;            // u_<uuidv7>
+  string username = 2;
+  string display_name = 3;
+  string avatar_sha256 = 4;
+  string bio = 5;
+}
+
+// RAM-only presence status update ("online" | "busy" | "away" | "invisible").
+message PresenceUpdateRequest {
+  string status = 1;
+}
+
+// Batch RAM-only presence lookup request (up to 128 user_ids).
+message PresenceQueryRequest {
+  repeated string user_ids = 1;  // u_<uuidv7>
+}
+
+message PresenceItem {
+  string user_id = 1;            // u_<uuidv7>
+  string status = 2;             // "online" | "busy" | "away" | "offline" (invisible is reported as "offline")
+}
+
+message PresenceQueryResponse {
+  repeated PresenceItem items = 1;
+}
+
+// Manage caller's user block list ("block" | "unblock" | "list").
+message BlockUserRequest {
+  string action = 1;             // "block" | "unblock" | "list"
+  string target_user_id = 2;     // Required for "block" / "unblock" (u_<uuidv7>)
+}
+
+message BlockUserResponse {
+  repeated string blocked_user_ids = 1;
+}

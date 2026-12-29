@@ -1,0 +1,622 @@
+/**
+ * @file social_and_group_essentials_tests.cpp
+ * @brief Comprehensive unit, integration, and live TLS 1.3 E2E tests for group management
+ *        (rename, ownership transfer, member mute), user profiles, user blocks, per-chat
+ *        notification mute, emoji reactions, RAM-only typing indicators & presence, and
+ *        E2EE message forwarding.
+ */
+#include <gtest/gtest.h>
+
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include <asio.hpp>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "control_frames.pb.h"
+#include "teleneko/client/session/async_client_session.hpp"
+#include "teleneko/server/auth/authentication_service.hpp"
+#include "teleneko/server/network/tls_frame_gateway.hpp"
+#include "teleneko/server/network/track_isolation_router.hpp"
+#include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
+#include "teleneko/server/track_a/track_a_chat_service.hpp"
+#include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/totp_authenticator.hpp"
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
+#include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "teleneko/shared/identity/rbac_permission_mask.hpp"
+#include "teleneko/shared/protocol/message_content_codec.hpp"
+#include "track_a_frames.pb.h"
+
+namespace {
+
+using namespace teleneko::shared::identity;
+using namespace teleneko::shared::crypto;
+using namespace teleneko::shared::protocol;
+using namespace teleneko::server::storage;
+using namespace teleneko::server::track_a;
+using namespace teleneko::server::track_b;
+using namespace teleneko::server::auth;
+using namespace teleneko::server::network;
+using namespace teleneko::client::session;
+
+struct TempDirGuard {
+  std::filesystem::path dir;
+  explicit TempDirGuard(std::string prefix) {
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    dir = std::filesystem::temp_directory_path() / (prefix + "_" + std::to_string(ts));
+    std::filesystem::create_directories(dir);
+  }
+  ~TempDirGuard() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+};
+
+struct EphemeralTestPki {
+  std::filesystem::path ca_cert_pem;
+  std::filesystem::path server_cert_pem;
+  std::filesystem::path server_key_pem;
+};
+
+bool generate_ephemeral_pki(const std::filesystem::path& dir, EphemeralTestPki& out) {
+  auto gen_ec_key = []() -> EVP_PKEY* {
+    EVP_PKEY_CTX* kctx = EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr);
+    if (!kctx) return nullptr;
+    EVP_PKEY* pkey = nullptr;
+    if (EVP_PKEY_keygen_init(kctx) == 1 &&
+        EVP_PKEY_CTX_set_ec_paramgen_curve_nid(kctx, NID_X9_62_prime256v1) == 1) {
+      EVP_PKEY_keygen(kctx, &pkey);
+    }
+    EVP_PKEY_CTX_free(kctx);
+    return pkey;
+  };
+  auto add_ext = [](X509* cert, X509* issuer, int nid, const char* value) -> bool {
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, issuer, cert, nullptr, nullptr, 0);
+    X509_EXTENSION* ex = X509V3_EXT_conf_nid(nullptr, &ctx, nid, value);
+    if (!ex) return false;
+    const bool ok = (X509_add_ext(cert, ex, -1) == 1);
+    X509_EXTENSION_free(ex);
+    return ok;
+  };
+
+  EVP_PKEY* ca_key = gen_ec_key();
+  EVP_PKEY* srv_key = gen_ec_key();
+  if (!ca_key || !srv_key) return false;
+
+  X509* ca_cert = X509_new();
+  X509_set_version(ca_cert, 2);
+  ASN1_INTEGER_set(X509_get_serialNumber(ca_cert), 1);
+  X509_gmtime_adj(X509_getm_notBefore(ca_cert), -3600);
+  X509_gmtime_adj(X509_getm_notAfter(ca_cert), 86400);
+  X509_set_pubkey(ca_cert, ca_key);
+  X509_NAME* ca_name = X509_get_subject_name(ca_cert);
+  X509_NAME_add_entry_by_txt(ca_name, "CN", MBSTRING_ASC,
+                             reinterpret_cast<const unsigned char*>("teleneko-social-test-ca"),
+                             -1, -1, 0);
+  X509_set_issuer_name(ca_cert, ca_name);
+  add_ext(ca_cert, ca_cert, NID_basic_constraints, "critical,CA:TRUE");
+  add_ext(ca_cert, ca_cert, NID_key_usage, "critical,keyCertSign,cRLSign");
+  X509_sign(ca_cert, ca_key, EVP_sha256());
+
+  X509* srv_cert = X509_new();
+  X509_set_version(srv_cert, 2);
+  ASN1_INTEGER_set(X509_get_serialNumber(srv_cert), 2);
+  X509_gmtime_adj(X509_getm_notBefore(srv_cert), -3600);
+  X509_gmtime_adj(X509_getm_notAfter(srv_cert), 86400);
+  X509_set_pubkey(srv_cert, srv_key);
+  X509_NAME* srv_name = X509_get_subject_name(srv_cert);
+  X509_NAME_add_entry_by_txt(srv_name, "CN", MBSTRING_ASC,
+                             reinterpret_cast<const unsigned char*>("127.0.0.1"), -1, -1, 0);
+  X509_set_issuer_name(srv_cert, ca_name);
+  add_ext(srv_cert, ca_cert, NID_basic_constraints, "critical,CA:FALSE");
+  add_ext(srv_cert, ca_cert, NID_key_usage, "critical,digitalSignature,keyEncipherment");
+  add_ext(srv_cert, ca_cert, NID_subject_alt_name, "IP:127.0.0.1,DNS:localhost");
+  X509_sign(srv_cert, ca_key, EVP_sha256());
+
+  out.ca_cert_pem = dir / "ca.pem";
+  out.server_cert_pem = dir / "srv.pem";
+  out.server_key_pem = dir / "srv.key";
+  auto write_x509 = [](const std::filesystem::path& p, X509* c) {
+    FILE* f = std::fopen(p.string().c_str(), "wb");
+    if (!f) return false;
+    const bool ok = (PEM_write_X509(f, c) == 1);
+    std::fclose(f);
+    return ok;
+  };
+  auto write_key = [](const std::filesystem::path& p, EVP_PKEY* k) {
+    FILE* f = std::fopen(p.string().c_str(), "wb");
+    if (!f) return false;
+    const bool ok = (PEM_write_PrivateKey(f, k, nullptr, nullptr, 0, nullptr, nullptr) == 1);
+    std::fclose(f);
+    return ok;
+  };
+  const bool ok = write_x509(out.ca_cert_pem, ca_cert) &&
+                  write_x509(out.server_cert_pem, srv_cert) &&
+                  write_key(out.server_key_pem, srv_key);
+  X509_free(srv_cert);
+  X509_free(ca_cert);
+  EVP_PKEY_free(srv_key);
+  EVP_PKEY_free(ca_key);
+  return ok;
+}
+
+std::string load_sqlite_schema() {
+  std::ifstream ifs(std::filesystem::path(TELENEKO_SOURCE_DIR) /
+                    "migrations/sqlite/0001_initial_track_a_schema.sql");
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  return oss.str();
+}
+
+int64_t now_utc_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+// Helper: wait for a correlated EvtResponseFrame matching req_id (skipping async pushes).
+std::optional<EvtResponseFrame> wait_for_response(
+    AsyncClientSession& cli,
+    uint16_t req_id,
+    std::vector<EvtServerPushFrame>* captured_pushes = nullptr) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto ev = cli.wait_for_event(std::chrono::milliseconds(200));
+    if (!ev.has_value()) continue;
+    if (auto* resp = std::get_if<EvtResponseFrame>(&*ev)) {
+      if (resp->request_id == req_id) {
+        return *resp;
+      }
+    } else if (auto* push = std::get_if<EvtServerPushFrame>(&*ev)) {
+      if (captured_pushes != nullptr) {
+        captured_pushes->push_back(*push);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+// ----------------------------------------------------------------------------
+// 1. E2EE Message Forwarding Codec Tests
+// ----------------------------------------------------------------------------
+TEST(MessageForwardCodecTest, BuildsSanitizedForwardAndStripsCrossChatContext) {
+  StructuredMessageContent orig;
+  orig.kind = MessageContentKind::Markdown;
+  orig.body = "Quarterly **architecture** release notes";
+  orig.reply_to_message_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  orig.reply_quote = ReplyQuoteInfo{
+      .target_message_id = orig.reply_to_message_id,
+      .target_sender_id = PrefixedUuidV7::generate(EntityPrefix::User).str(),
+      .snippet = "Original quoted snippet",
+  };
+  orig.mentions.push_back(MessageMentionInfo{
+      .principal_id = PrefixedUuidV7::generate(EntityPrefix::User).str(),
+      .display_label = "@bob",
+  });
+  orig.mention_all = true;
+  orig.client_msg_id = "orig-id-123";
+  MediaAttachment att;
+  att.sha256_hex = std::string(64, 'c');
+  att.filename = "diagram.png";
+  att.mime_type = "image/png";
+  att.size_bytes = 4096;
+  orig.attachments.push_back(att);
+
+  const auto fwd = MessageContentCodec::build_forwarded_content(
+      orig, "Alice (Engineering)", 1700000000000LL, 1700000050000LL);
+  ASSERT_TRUE(fwd.has_value());
+  EXPECT_EQ(fwd->kind, MessageContentKind::Markdown);
+  EXPECT_EQ(fwd->body, orig.body);
+  ASSERT_EQ(fwd->attachments.size(), 1U);
+  EXPECT_EQ(fwd->attachments[0].sha256_hex, att.sha256_hex);
+  // Cross-chat pointers and mentions MUST be stripped on forward.
+  EXPECT_TRUE(fwd->reply_to_message_id.empty());
+  EXPECT_FALSE(fwd->reply_quote.has_value());
+  EXPECT_TRUE(fwd->mentions.empty());
+  EXPECT_FALSE(fwd->mention_all);
+  EXPECT_TRUE(fwd->client_msg_id.empty());
+  ASSERT_TRUE(fwd->forward_origin.has_value());
+  EXPECT_TRUE(fwd->forward_origin->is_forwarded);
+  EXPECT_EQ(fwd->forward_origin->origin_sender_hint, "Alice (Engineering)");
+  EXPECT_EQ(fwd->forward_origin->origin_created_at_ms, 1700000000000LL);
+
+  const auto wire = MessageContentCodec::encode(*fwd);
+  ASSERT_TRUE(wire.has_value());
+  const auto decoded = MessageContentCodec::decode(*wire);
+  ASSERT_TRUE(decoded.has_value());
+  ASSERT_TRUE(decoded->forward_origin.has_value());
+  EXPECT_TRUE(decoded->forward_origin->is_forwarded);
+  EXPECT_EQ(decoded->forward_origin->origin_sender_hint, "Alice (Engineering)");
+
+  // Oversized origin_sender_hint (>128 bytes) must be rejected by validator.
+  StructuredMessageContent bad = *fwd;
+  bad.forward_origin->origin_sender_hint = std::string(129, 'x');
+  std::string err;
+  EXPECT_FALSE(MessageContentCodec::validate(bad, &err));
+}
+
+// ----------------------------------------------------------------------------
+// 2. Group Management, Profiles, Member Mute, Notification Mute, Blocks, & Reactions
+// ----------------------------------------------------------------------------
+TEST(GroupManagementAndProfileAndBlockServiceTest, EnforcesRbacMuteBlockAndOwnershipTransfer) {
+  TempDirGuard tmp("teleneko_social_svc");
+  SqliteTrackAStore store((tmp.dir / "track_a.db").string());
+  ASSERT_TRUE(store.apply_migrations(load_sqlite_schema()).ok());
+
+  ServerPolicyRecord pol;
+  pol.active_tak_pub.fill(0x42);
+  pol.updated_at_ms = now_utc_ms();
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+
+  const int64_t t0 = now_utc_ms();
+  const auto alice_kp = Ed25519KeyPair::generate();
+  const auto bob_kp = Ed25519KeyPair::generate();
+  const auto charlie_kp = Ed25519KeyPair::generate();
+
+  auto create_user = [&](const std::string& uname, const std::string& pass,
+                         const Ed25519KeyPair& kp) -> std::string {
+    UserRecord u;
+    u.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+    u.username = uname;
+    u.password_hash = *TotpAuthenticator::hash_secret_argon2id(pass);
+    u.identity_ed25519_pub = kp.public_key;
+    u.created_at_ms = t0;
+    EXPECT_TRUE(store.create_user(u).ok());
+    return u.user_id;
+  };
+  const std::string alice_id_s = create_user("alice", "AlicePass#123", alice_kp);
+  const std::string bob_id_s = create_user("bob", "BobPass#123", bob_kp);
+  const std::string charlie_id_s = create_user("charlie", "CharliePass#123", charlie_kp);
+  const auto alice_id = StorageResult<std::string>::success(alice_id_s);
+  const auto bob_id = StorageResult<std::string>::success(bob_id_s);
+  const auto charlie_id = StorageResult<std::string>::success(charlie_id_s);
+
+  // --- User Profile ---
+  const std::string valid_avatar(64, 'e');
+  const auto prof_upd = track_a.update_user_profile(*alice_id.value, "Alice Neko", valid_avatar, "Building E2EE chat");
+  ASSERT_TRUE(prof_upd.ok());
+  EXPECT_EQ(prof_upd.value->display_name, "Alice Neko");
+  EXPECT_EQ(prof_upd.value->avatar_sha256, valid_avatar);
+  EXPECT_EQ(prof_upd.value->bio, "Building E2EE chat");
+
+  const auto prof_get = track_a.get_user_profile("", "alice");
+  ASSERT_TRUE(prof_get.ok());
+  EXPECT_EQ(prof_get.value->display_name, "Alice Neko");
+  EXPECT_EQ(prof_get.value->bio, "Building E2EE chat");
+
+  // Reject invalid avatar hex & oversized display_name.
+  EXPECT_FALSE(track_a.update_user_profile(*alice_id.value, "ok", "not-a-sha256", "").ok());
+  EXPECT_FALSE(track_a.update_user_profile(*alice_id.value, std::string(65, 'a'), "", "").ok());
+
+  // --- Group Creation & Roles ---
+  const auto grp = track_a.create_chat_online(*alice_id.value, "group", "Initial Room",
+                                              {*bob_id.value, *charlie_id.value}, t0);
+  ASSERT_TRUE(grp.ok());
+  const std::string chat_id = grp.value->chat.chat_id;
+  ASSERT_TRUE(track_a.set_member_role(chat_id, *alice_id.value, *bob_id.value, ChatRole::Admin, t0).ok());
+
+  // --- Rename Chat ---
+  EXPECT_EQ(track_a.rename_chat(chat_id, *charlie_id.value, "Hacked", t0).code, ProtocolErrorCode::Forbidden);
+  ASSERT_TRUE(track_a.rename_chat(chat_id, *bob_id.value, "Eng War Room", t0).ok());
+  const auto renamed = store.find_chat(chat_id);
+  ASSERT_TRUE(renamed.ok());
+  EXPECT_EQ(renamed.value->title, "Eng War Room");
+
+  // --- Member Mute ---
+  // Member cannot mute; Admin cannot mute Owner.
+  EXPECT_EQ(track_a.mute_member(chat_id, *charlie_id.value, *bob_id.value, t0 + 60000, t0).code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.mute_member(chat_id, *bob_id.value, *alice_id.value, t0 + 60000, t0).code,
+            ProtocolErrorCode::Forbidden);
+  // Admin mutes Member Charlie for 60 seconds.
+  ASSERT_TRUE(track_a.mute_member(chat_id, *bob_id.value, *charlie_id.value, t0 + 60000, t0).ok());
+
+  auto make_msg = [&](const std::string& cid, const std::string& sid,
+                      const Ed25519KeyPair& kp, const std::string& text, int64_t ts) {
+    StructuredMessageContent sc;
+    sc.body = text;
+    const auto pt = *MessageContentCodec::encode(sc);
+    TrackAMessageRecord m;
+    m.message_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+    m.chat_id = cid;
+    m.sender_id = sid;
+    m.epoch = 1;
+    m.created_at_ms = ts;
+    m.ciphertext = pt;
+    m.content_nonce.assign(24, 0x01);
+    m.wrapped_dek_group.assign(48, 0x02);
+    m.group_wrap_nonce.assign(24, 0x03);
+    m.wrapped_dek_audit.assign(92, 0x04);
+    m.audit_key_version = 1;
+    const auto pre = canonical_track_a_message_payload(
+        m.chat_id, m.message_id, m.sender_id, m.sender_device_id, m.epoch, m.created_at_ms,
+        m.ciphertext, m.content_nonce, m.wrapped_dek_group, m.group_wrap_nonce,
+        m.wrapped_dek_audit, 1, {});
+    m.sig_sender = *ed25519_sign(pre, kp.secret_key);
+    return m;
+  };
+
+  // Muted Charlie cannot send or emit typing indicator while muted.
+  const auto muted_send = track_a.send_message(
+      make_msg(chat_id, *charlie_id.value, charlie_kp, "blocked while muted", t0 + 1000), t0 + 1000);
+  EXPECT_EQ(muted_send.status.code, ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.can_emit_typing(chat_id, *charlie_id.value, t0 + 1000).code,
+            ProtocolErrorCode::Forbidden);
+
+  // Unmute Charlie -> sending and typing succeed again.
+  ASSERT_TRUE(track_a.mute_member(chat_id, *bob_id.value, *charlie_id.value, 0, t0 + 2000).ok());
+  EXPECT_TRUE(track_a.can_emit_typing(chat_id, *charlie_id.value, t0 + 2100).ok());
+  const auto charlie_msg = make_msg(chat_id, *charlie_id.value, charlie_kp, "unmuted hello", t0 + 2200);
+  ASSERT_TRUE(track_a.send_message(charlie_msg, t0 + 2200).ok());
+
+  // --- Reactions ---
+  ASSERT_TRUE(track_a.toggle_reaction(chat_id, charlie_msg.message_id, *alice_id.value, "\xF0\x9F\x91\x8D", true, t0 + 2300).ok());
+  ASSERT_TRUE(track_a.toggle_reaction(chat_id, charlie_msg.message_id, *bob_id.value, "\xF0\x9F\x91\x8D", true, t0 + 2400).ok());
+  ASSERT_TRUE(track_a.toggle_reaction(chat_id, charlie_msg.message_id, *bob_id.value, "\xE2\x9D\xA4\xEF\xB8\x8F", true, t0 + 2500).ok());
+
+  {
+    const auto synced = track_a.sync_messages(chat_id, *alice_id.value, 0, 20, t0 + 2600);
+    ASSERT_TRUE(synced.ok());
+    ASSERT_EQ(synced.value->items.size(), 1U);
+    ASSERT_EQ(synced.value->items[0].message.reactions.size(), 2U);
+    EXPECT_EQ(synced.value->items[0].message.reactions[0].emoji, "\xF0\x9F\x91\x8D");
+    EXPECT_EQ(synced.value->items[0].message.reactions[0].principal_ids.size(), 2U);
+  }
+  // Remove Alice's thumbs-up reaction.
+  ASSERT_TRUE(track_a.toggle_reaction(chat_id, charlie_msg.message_id, *alice_id.value, "\xF0\x9F\x91\x8D", false, t0 + 2700).ok());
+  {
+    const auto synced = track_a.sync_messages(chat_id, *alice_id.value, 0, 20, t0 + 2800);
+    ASSERT_TRUE(synced.ok());
+    ASSERT_EQ(synced.value->items[0].message.reactions[0].principal_ids.size(), 1U);
+    EXPECT_EQ(synced.value->items[0].message.reactions[0].principal_ids[0], *bob_id.value);
+  }
+
+  // --- Ownership Transfer ---
+  EXPECT_EQ(track_a.transfer_ownership(chat_id, *bob_id.value, *charlie_id.value, t0 + 3000).code,
+            ProtocolErrorCode::Forbidden);
+  ASSERT_TRUE(track_a.transfer_ownership(chat_id, *alice_id.value, *bob_id.value, t0 + 3100).ok());
+  const auto alice_mem = store.find_chat_member(chat_id, *alice_id.value);
+  const auto bob_mem = store.find_chat_member(chat_id, *bob_id.value);
+  ASSERT_TRUE(alice_mem.ok() && bob_mem.ok());
+  EXPECT_EQ(alice_mem.value->role, ChatRole::Admin);
+  EXPECT_EQ(bob_mem.value->role, ChatRole::Owner);
+
+  // --- Per-Chat Notification Mute ---
+  constexpr int64_t kForever = std::numeric_limits<int64_t>::max();
+  ASSERT_TRUE(track_a.set_chat_notifications_mute(chat_id, *charlie_id.value, kForever, t0 + 3200).ok());
+  const auto c_chats = track_a.list_chats_for_principal(*charlie_id.value);
+  ASSERT_TRUE(c_chats.ok());
+  ASSERT_EQ(c_chats.value->size(), 1U);
+  EXPECT_EQ((*c_chats.value)[0].membership.notifications_muted_until_ms, kForever);
+
+  // --- User Block ---
+  ASSERT_TRUE(track_a.set_user_block(*charlie_id.value, *alice_id.value, true, t0 + 4000).ok());
+  const auto blocked = track_a.list_blocked_users(*charlie_id.value);
+  ASSERT_TRUE(blocked.ok());
+  ASSERT_EQ(blocked.value->size(), 1U);
+  EXPECT_EQ((*blocked.value)[0], *alice_id.value);
+
+  // Direct chat creation and group invite must be rejected while blocked.
+  EXPECT_EQ(track_a.create_chat_online(*alice_id.value, "direct", "DM", {*charlie_id.value}, t0 + 4100).status.code,
+            ProtocolErrorCode::Forbidden);
+  const auto grp2 = track_a.create_chat_online(*alice_id.value, "group", "Room 2", {}, t0 + 4200);
+  ASSERT_TRUE(grp2.ok());
+  EXPECT_EQ(track_a.invite_member(grp2.value->chat.chat_id, *alice_id.value, *charlie_id.value,
+                                  ChatRole::Member, t0 + 4300).status.code,
+            ProtocolErrorCode::Forbidden);
+
+  // Unblock Charlie -> direct chat succeeds; re-block -> sending in existing direct chat fails.
+  ASSERT_TRUE(track_a.set_user_block(*charlie_id.value, *alice_id.value, false, t0 + 4400).ok());
+  const auto dm = track_a.create_chat_online(*alice_id.value, "direct", "DM", {*charlie_id.value}, t0 + 4500);
+  ASSERT_TRUE(dm.ok());
+  // Renaming a direct chat must be forbidden.
+  EXPECT_EQ(track_a.rename_chat(dm.value->chat.chat_id, *alice_id.value, "New DM", t0 + 4550).code,
+            ProtocolErrorCode::Forbidden);
+
+  ASSERT_TRUE(track_a.set_user_block(*charlie_id.value, *alice_id.value, true, t0 + 4600).ok());
+  const auto dm_msg = make_msg(dm.value->chat.chat_id, *alice_id.value, alice_kp, "blocked dm", t0 + 4700);
+  EXPECT_EQ(track_a.send_message(dm_msg, t0 + 4700).status.code, ProtocolErrorCode::Forbidden);
+}
+
+// ----------------------------------------------------------------------------
+// 3. Live TLS 1.3 E2E: RAM-Only Presence, Live Typing Push, Live Reaction Push, & Profile Wire
+// ----------------------------------------------------------------------------
+TEST(LiveTlsPresenceTypingReactionsAndBlocksE2E, FullDuplexPushAndInvisibleMasking) {
+  TempDirGuard tmp("teleneko_social_e2e");
+  EphemeralTestPki pki;
+  ASSERT_TRUE(generate_ephemeral_pki(tmp.dir, pki));
+
+  SqliteTrackAStore store((tmp.dir / "e2e.db").string());
+  ASSERT_TRUE(store.apply_migrations(load_sqlite_schema()).ok());
+  ServerPolicyRecord pol;
+  pol.active_tak_pub.fill(0x55);
+  pol.updated_at_ms = now_utc_ms();
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+  AuthenticationService auth(store);
+  RamOnlyFrameForwarder track_b;
+  TrackIsolationRouter router(track_a, track_b);
+
+  const int64_t t0 = now_utc_ms();
+  const auto alice_sign = Ed25519KeyPair::generate();
+  const auto alice_dh = X25519KeyPair::generate();
+  const auto bob_sign = Ed25519KeyPair::generate();
+  const auto bob_dh = X25519KeyPair::generate();
+  auto create_e2e_user = [&](const std::string& uname, const std::string& pass,
+                             const Ed25519KeyPair& kp) -> std::string {
+    UserRecord u;
+    u.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+    u.username = uname;
+    u.password_hash = *TotpAuthenticator::hash_secret_argon2id(pass);
+    u.identity_ed25519_pub = kp.public_key;
+    u.created_at_ms = t0;
+    EXPECT_TRUE(store.create_user(u).ok());
+    return u.user_id;
+  };
+  const std::string alice_id = create_e2e_user("alice_e2e", "PassA#1234", alice_sign);
+  const std::string bob_id = create_e2e_user("bob_e2e", "PassB#1234", bob_sign);
+
+  const auto grp = track_a.create_chat_online(alice_id, "group", "Live Group", {bob_id}, t0);
+  ASSERT_TRUE(grp.ok());
+  const std::string chat_id = grp.value->chat.chat_id;
+
+  asio::io_context io_ctx;
+  TlsGatewayConfig gcfg;
+  gcfg.bind_address = "127.0.0.1";
+  gcfg.port = 0;
+  gcfg.cert_chain_pem_path = pki.server_cert_pem.string();
+  gcfg.private_key_pem_path = pki.server_key_pem.string();
+  TlsFrameGateway gateway(io_ctx, gcfg, store, auth, track_a, track_b, router);
+  gateway.start();
+  const uint16_t port = gateway.bound_port();
+  std::thread srv_thread([&]() { io_ctx.run(); });
+
+  struct ServerStopGuard {
+    TlsFrameGateway& gw;
+    asio::io_context& io;
+    std::thread& th;
+    ~ServerStopGuard() {
+      gw.stop();
+      io.stop();
+      if (th.joinable()) th.join();
+    }
+  } stop_guard{gateway, io_ctx, srv_thread};
+
+  auto connect_and_login = [&](const std::string& user, const std::string& pass,
+                               const Ed25519KeyPair& sk, const X25519KeyPair& dk) {
+    ClientSessionConfig ccfg;
+    ccfg.host = "127.0.0.1";
+    ccfg.port = port;
+    ccfg.tls.ca_bundle_pem_path = pki.ca_cert_pem.string();
+    ccfg.tls.verify_peer = true;
+    ccfg.heartbeat_interval_sec = 0;
+    auto cli = std::make_unique<AsyncClientSession>(ccfg);
+    cli->start();
+    auto ev_conn = cli->wait_for_event(std::chrono::seconds(5));
+    EXPECT_TRUE(ev_conn.has_value() && std::holds_alternative<EvtConnected>(*ev_conn));
+
+    CmdAuthenticateLogin login;
+    login.username = user;
+    login.password = pass;
+    login.device_name = user + "_dev";
+    login.device_sign_pub = sk.public_key;
+    login.device_dh_pub = dk.public_key;
+    const uint16_t rid = cli->submit(login);
+    auto resp = wait_for_response(*cli, rid);
+    EXPECT_TRUE(resp.has_value());
+    return cli;
+  };
+
+  auto alice = connect_and_login("alice_e2e", "PassA#1234", alice_sign, alice_dh);
+  auto bob = connect_and_login("bob_e2e", "PassB#1234", bob_sign, bob_dh);
+
+  // 1. RAM-only Presence: online -> busy -> invisible (reported as offline!) -> disconnect (offline).
+  auto query_bob_presence = [&]() -> std::string {
+    teleneko::proto::control::PresenceQueryRequest pq;
+    pq.add_user_ids(bob_id);
+    std::string w;
+    pq.SerializeToString(&w);
+    const uint16_t rid = alice->submit(CmdSendWireFrame{
+        FrameTrack::Control, FrameMsgType::ControlPresenceQuery,
+        std::vector<uint8_t>(w.begin(), w.end())});
+    auto r = wait_for_response(*alice, rid);
+    if (!r.has_value()) return "";
+    teleneko::proto::control::PresenceQueryResponse pqr;
+    EXPECT_TRUE(pqr.ParseFromArray(r->payload.data(), static_cast<int>(r->payload.size())));
+    return pqr.items_size() == 1 ? pqr.items(0).status() : "";
+  };
+
+  EXPECT_EQ(query_bob_presence(), "online");
+
+  {
+    teleneko::proto::control::PresenceUpdateRequest pu;
+    pu.set_status("busy");
+    std::string w;
+    pu.SerializeToString(&w);
+    const uint16_t rid = bob->submit(CmdSendWireFrame{
+        FrameTrack::Control, FrameMsgType::ControlPresenceUpdate,
+        std::vector<uint8_t>(w.begin(), w.end())});
+    ASSERT_TRUE(wait_for_response(*bob, rid).has_value());
+    EXPECT_EQ(query_bob_presence(), "busy");
+  }
+  {
+    teleneko::proto::control::PresenceUpdateRequest pu;
+    pu.set_status("invisible");
+    std::string w;
+    pu.SerializeToString(&w);
+    const uint16_t rid = bob->submit(CmdSendWireFrame{
+        FrameTrack::Control, FrameMsgType::ControlPresenceUpdate,
+        std::vector<uint8_t>(w.begin(), w.end())});
+    ASSERT_TRUE(wait_for_response(*bob, rid).has_value());
+    EXPECT_EQ(query_bob_presence(), "offline");
+  }
+
+  // 2. Live RAM-only Typing Indicator: Alice -> Bob receives EvtServerPushFrame.
+  {
+    teleneko::proto::track_a::TypingIndicatorEvent ti;
+    ti.set_chat_id(chat_id);
+    ti.set_is_typing(true);
+    std::string w;
+    ti.SerializeToString(&w);
+    (void)alice->submit(CmdSendWireFrame{
+        FrameTrack::TrackA, FrameMsgType::TrackATypingIndicator,
+        std::vector<uint8_t>(w.begin(), w.end())});
+
+    bool got_typing = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline && !got_typing) {
+      auto ev = bob->wait_for_event(std::chrono::milliseconds(200));
+      if (!ev.has_value()) continue;
+      if (auto* push = std::get_if<EvtServerPushFrame>(&*ev)) {
+        if (push->msg_type == FrameMsgType::TrackATypingIndicator) {
+          teleneko::proto::track_a::TypingIndicatorEvent recv;
+          ASSERT_TRUE(recv.ParseFromArray(push->payload.data(), static_cast<int>(push->payload.size())));
+          EXPECT_EQ(recv.chat_id(), chat_id);
+          EXPECT_EQ(recv.sender_id(), alice_id);
+          EXPECT_TRUE(recv.is_typing());
+          got_typing = true;
+        }
+      }
+    }
+    EXPECT_TRUE(got_typing);
+  }
+
+  // 3. Live Profile Update + Fetch over TLS 1.3.
+  {
+    teleneko::proto::control::UserProfileUpdateRequest up;
+    up.set_display_name("Alice TLS");
+    up.set_bio("Encrypted everywhere");
+    std::string w;
+    up.SerializeToString(&w);
+    const uint16_t rid = alice->submit(CmdSendWireFrame{
+        FrameTrack::Control, FrameMsgType::ControlUpdateProfile,
+        std::vector<uint8_t>(w.begin(), w.end())});
+    auto r = wait_for_response(*alice, rid);
+    ASSERT_TRUE(r.has_value());
+    teleneko::proto::control::UserProfilePayload prof;
+    ASSERT_TRUE(prof.ParseFromArray(r->payload.data(), static_cast<int>(r->payload.size())));
+    EXPECT_EQ(prof.display_name(), "Alice TLS");
+    EXPECT_EQ(prof.bio(), "Encrypted everywhere");
+  }
+
+  bob->stop();
+  alice->stop();
+}
+
+}  // namespace

@@ -17,6 +17,7 @@
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
 #include "teleneko/shared/identity/rbac_permission_mask.hpp"
+#include "teleneko/shared/media/media_sha256_path.hpp"
 #include "teleneko/shared/protocol/canonical_serializer.hpp"
 
 namespace teleneko::server::track_a {
@@ -60,6 +61,29 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
       !has_permission(member.value->permission_mask, PermissionBit::SendMessage)) {
     return storage::StorageResult<uint64_t>::failure(
         ProtocolErrorCode::Forbidden, "sender is not an active member with SendMessage permission");
+  }
+  if (member.value->muted_until_ms > now_ms) {
+    return storage::StorageResult<uint64_t>::failure(
+        ProtocolErrorCode::Forbidden, "member is currently muted in this chat");
+  }
+
+  // Enforce user-block isolation on 1:1 direct chats (neither peer may message while blocked).
+  {
+    const auto chat_meta = store_.find_chat(msg.chat_id);
+    if (chat_meta.ok() && chat_meta.value->chat_type == "direct") {
+      const auto members = store_.list_active_chat_members(msg.chat_id);
+      if (members.ok()) {
+        for (const auto& peer : *members.value) {
+          if (peer.principal_id == msg.sender_id) continue;
+          const auto blk1 = store_.is_user_blocked(peer.principal_id, msg.sender_id);
+          const auto blk2 = store_.is_user_blocked(msg.sender_id, peer.principal_id);
+          if ((blk1.ok() && *blk1.value) || (blk2.ok() && *blk2.value)) {
+            return storage::StorageResult<uint64_t>::failure(
+                ProtocolErrorCode::Forbidden, "cannot send direct message due to user block");
+          }
+        }
+      }
+    }
   }
 
   // Enforce Ed25519 sender signature verification over Canonical("teleneko.v1.track_a.msg").
@@ -456,6 +480,13 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
       }
     }
     if (peers.size() == 1U) {
+      // Reject direct chat creation/reuse when either peer has blocked the other.
+      const auto blk1 = store_.is_user_blocked(peers[0], creator_user_id);
+      const auto blk2 = store_.is_user_blocked(creator_user_id, peers[0]);
+      if ((blk1.ok() && *blk1.value) || (blk2.ok() && *blk2.value)) {
+        return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+            ProtocolErrorCode::Forbidden, "cannot open direct chat due to user block");
+      }
       const auto existing_chats = store_.list_chats_for_principal(creator_user_id);
       if (existing_chats.ok()) {
         for (const auto& summary : *existing_chats.value) {
@@ -573,6 +604,13 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
       !shared::identity::is_role_allowed_for_principal(parsed_target->prefix(), role)) {
     return storage::StorageResult<storage::ChatMemberRecord>::failure(
         ProtocolErrorCode::Forbidden, "invalid target principal or disallowed role for principal");
+  }
+  if (parsed_target->is_registered_user()) {
+    const auto blk = store_.is_user_blocked(target_principal_id, actor_user_id);
+    if (blk.ok() && *blk.value) {
+      return storage::StorageResult<storage::ChatMemberRecord>::failure(
+          ProtocolErrorCode::Forbidden, "target user has blocked the inviter");
+    }
   }
   const auto chat = store_.find_chat(chat_id);
   if (!chat.ok()) {
@@ -1018,6 +1056,254 @@ storage::StorageStatus TrackAChatService::record_audit_event(
     last_audit_hash_ = rec.entry_hash;
   }
   return st;
+}
+
+storage::StorageStatus TrackAChatService::rename_chat(std::string_view chat_id,
+                                                      std::string_view actor_user_id,
+                                                      std::string_view new_title,
+                                                      int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
+                                         "rename_chat requires c_<uuidv7>");
+  }
+  if (new_title.empty() || new_title.size() > 128U) {
+    return storage::StorageStatus::error(ProtocolErrorCode::InvalidIdentifier,
+                                         "chat title must be 1..128 bytes");
+  }
+  const auto chat = store_.find_chat(chat_id);
+  if (!chat.ok()) {
+    return chat.status;
+  }
+  if (chat.value->chat_type == "direct") {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "cannot rename a direct chat");
+  }
+  const auto actor = store_.find_chat_member(chat_id, actor_user_id);
+  if (!actor.ok() || actor.value->join_state != "active" ||
+      !has_permission(actor.value->permission_mask, PermissionBit::UpdateAnnouncement)) {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "actor lacks UpdateAnnouncement permission to rename chat");
+  }
+  const auto st = store_.rename_chat(chat_id, new_title);
+  if (st.ok()) {
+    (void)record_audit_event(actor_user_id, "admin", "TRACK_A_CHAT_RENAMED",
+                             std::string(chat_id), std::string(chat_id), "{}", now_ms);
+  }
+  return st;
+}
+
+storage::StorageStatus TrackAChatService::transfer_ownership(std::string_view chat_id,
+                                                             std::string_view current_owner_id,
+                                                             std::string_view new_owner_user_id,
+                                                             int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
+                                         "transfer_ownership requires c_<uuidv7>");
+  }
+  if (current_owner_id == new_owner_user_id) {
+    return storage::StorageStatus::error(ProtocolErrorCode::InvalidIdentifier,
+                                         "cannot transfer ownership to yourself");
+  }
+  const auto parsed_target = PrefixedUuidV7::parse(new_owner_user_id);
+  if (!parsed_target.has_value() || !parsed_target->is_registered_user()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "new owner must be a registered u_<uuidv7> user");
+  }
+  const auto chat = store_.find_chat(chat_id);
+  if (!chat.ok()) {
+    return chat.status;
+  }
+  if (chat.value->chat_type == "direct") {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "cannot transfer ownership of a direct chat");
+  }
+  const auto st = store_.transfer_chat_ownership_atomic(chat_id, current_owner_id,
+                                                        new_owner_user_id, now_ms);
+  if (st.ok()) {
+    (void)record_audit_event(current_owner_id, "admin", "TRACK_A_OWNERSHIP_TRANSFERRED",
+                             std::string(chat_id), std::string(new_owner_user_id), "{}", now_ms);
+  }
+  return st;
+}
+
+storage::StorageStatus TrackAChatService::mute_member(std::string_view chat_id,
+                                                      std::string_view actor_user_id,
+                                                      std::string_view target_principal_id,
+                                                      int64_t muted_until_ms,
+                                                      int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
+                                         "mute_member requires c_<uuidv7>");
+  }
+  if (actor_user_id == target_principal_id) {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "cannot mute yourself");
+  }
+  const auto actor = store_.find_chat_member(chat_id, actor_user_id);
+  if (!actor.ok() || actor.value->join_state != "active" ||
+      !has_permission(actor.value->permission_mask, PermissionBit::KickMembers)) {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "actor lacks moderation permission to mute members");
+  }
+  const auto target = store_.find_chat_member(chat_id, target_principal_id);
+  if (!target.ok() || target.value->join_state != "active") {
+    return storage::StorageStatus::error(ProtocolErrorCode::NotFound,
+                                         "target active member not found");
+  }
+  if (static_cast<uint8_t>(actor.value->role) <= static_cast<uint8_t>(target.value->role)) {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "cannot mute a member with equal or higher role");
+  }
+  const auto st = store_.set_member_muted_until(chat_id, target_principal_id,
+                                                muted_until_ms < 0 ? 0 : muted_until_ms, now_ms);
+  if (st.ok()) {
+    (void)record_audit_event(
+        actor_user_id, "admin",
+        muted_until_ms > now_ms ? "TRACK_A_MEMBER_MUTED" : "TRACK_A_MEMBER_UNMUTED",
+        std::string(chat_id), std::string(target_principal_id),
+        "{\"muted_until_ms\":" + std::to_string(muted_until_ms) + "}", now_ms);
+  }
+  return st;
+}
+
+storage::StorageStatus TrackAChatService::set_chat_notifications_mute(
+    std::string_view chat_id,
+    std::string_view principal_id,
+    int64_t muted_until_ms,
+    int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
+                                         "chat notification mute requires c_<uuidv7>");
+  }
+  return store_.set_member_notifications_muted_until(
+      chat_id, principal_id, muted_until_ms < 0 ? 0 : muted_until_ms, now_ms);
+}
+
+storage::StorageStatus TrackAChatService::toggle_reaction(std::string_view chat_id,
+                                                          std::string_view message_id,
+                                                          std::string_view principal_id,
+                                                          std::string_view emoji,
+                                                          bool add,
+                                                          int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
+                                         "reactions require Track A c_<uuidv7>");
+  }
+  const auto parsed_msg = PrefixedUuidV7::parse(message_id);
+  if (!parsed_msg.has_value() || parsed_msg->prefix() != EntityPrefix::Message) {
+    return storage::StorageStatus::error(ProtocolErrorCode::InvalidIdentifier,
+                                         "invalid message_id");
+  }
+  if (emoji.empty() || emoji.size() > 32U) {
+    return storage::StorageStatus::error(ProtocolErrorCode::InvalidIdentifier,
+                                         "emoji token must be 1..32 UTF-8 bytes");
+  }
+  const auto member = store_.find_chat_member(chat_id, principal_id);
+  if (!member.ok() || member.value->join_state != "active") {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "caller is not an active member of this chat");
+  }
+  // Verify target message exists and has not been recalled.
+  const auto target_msg = store_.find_message_sender(chat_id, message_id);
+  if (!target_msg.ok()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::NotFound,
+                                         "target message not found or already recalled");
+  }
+  return store_.toggle_message_reaction(chat_id, message_id, principal_id, emoji, add, now_ms);
+}
+
+storage::StorageStatus TrackAChatService::can_emit_typing(std::string_view chat_id,
+                                                          std::string_view principal_id,
+                                                          int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
+                                         "typing indicator requires c_<uuidv7>");
+  }
+  const auto member = store_.find_chat_member(chat_id, principal_id);
+  if (!member.ok() || member.value->join_state != "active" ||
+      !has_permission(member.value->permission_mask, PermissionBit::SendMessage)) {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "caller cannot send typing indicator in this chat");
+  }
+  if (member.value->muted_until_ms > now_ms) {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "muted member cannot emit typing indicator");
+  }
+  return storage::StorageStatus::success();
+}
+
+storage::StorageResult<storage::UserRecord> TrackAChatService::update_user_profile(
+    std::string_view user_id,
+    std::string_view display_name,
+    std::string_view avatar_sha256,
+    std::string_view bio) {
+  const auto parsed_user = PrefixedUuidV7::parse(user_id);
+  if (!parsed_user.has_value() || !parsed_user->is_registered_user()) {
+    return storage::StorageResult<storage::UserRecord>::failure(
+        ProtocolErrorCode::Forbidden, "profile updates require a registered u_<uuidv7> user");
+  }
+  if (display_name.size() > 64U) {
+    return storage::StorageResult<storage::UserRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "display_name exceeds 64 bytes");
+  }
+  if (bio.size() > 256U) {
+    return storage::StorageResult<storage::UserRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "bio exceeds 256 bytes");
+  }
+  if (!avatar_sha256.empty() && !shared::media::is_valid_sha256_hex(avatar_sha256)) {
+    return storage::StorageResult<storage::UserRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "avatar_sha256 must be empty or 64 lowercase hex chars");
+  }
+  if (auto st = store_.update_user_profile(user_id, display_name, avatar_sha256, bio); !st.ok()) {
+    return storage::StorageResult<storage::UserRecord>::failure(st.code, st.message);
+  }
+  return store_.find_user_by_id(user_id);
+}
+
+storage::StorageResult<storage::UserRecord> TrackAChatService::get_user_profile(
+    std::string_view user_id,
+    std::string_view username) {
+  auto res = !user_id.empty() ? store_.find_user_by_id(user_id)
+                              : store_.find_user_by_username(username);
+  if (!res.ok() || res.value->status != "active") {
+    return storage::StorageResult<storage::UserRecord>::failure(
+        ProtocolErrorCode::NotFound, "active user not found");
+  }
+  return res;
+}
+
+storage::StorageStatus TrackAChatService::set_user_block(std::string_view blocker_user_id,
+                                                         std::string_view target_user_id,
+                                                         bool block,
+                                                         int64_t now_ms) {
+  const auto p_blocker = PrefixedUuidV7::parse(blocker_user_id);
+  const auto p_target = PrefixedUuidV7::parse(target_user_id);
+  if (!p_blocker.has_value() || !p_blocker->is_registered_user() ||
+      !p_target.has_value() || !p_target->is_registered_user()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::InvalidIdentifier,
+                                         "block operations require registered u_<uuidv7> users");
+  }
+  if (blocker_user_id == target_user_id) {
+    return storage::StorageStatus::error(ProtocolErrorCode::InvalidIdentifier,
+                                         "cannot block yourself");
+  }
+  return store_.set_user_block(blocker_user_id, target_user_id, block, now_ms);
+}
+
+storage::StorageResult<std::vector<std::string>> TrackAChatService::list_blocked_users(
+    std::string_view blocker_user_id) {
+  const auto p_blocker = PrefixedUuidV7::parse(blocker_user_id);
+  if (!p_blocker.has_value() || !p_blocker->is_registered_user()) {
+    return storage::StorageResult<std::vector<std::string>>::failure(
+        ProtocolErrorCode::Forbidden, "block list requires a registered u_<uuidv7> user");
+  }
+  return store_.list_blocked_users(blocker_user_id);
 }
 
 }  // namespace teleneko::server::track_a

@@ -80,13 +80,61 @@ struct OnlineSessionRegistry {
 
   void remove(const TlsClientSession* raw_ptr) {
     std::lock_guard<std::mutex> lock(mu);
+    std::unordered_set<std::string> removed_principals;
     sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
-                                  [raw_ptr](const OnlineSessionEntry& e) {
+                                  [raw_ptr, &removed_principals](const OnlineSessionEntry& e) {
                                     auto sp = e.session.lock();
-                                    return !sp || sp.get() == raw_ptr;
+                                    if (!sp || sp.get() == raw_ptr) {
+                                      removed_principals.insert(e.principal_id);
+                                      return true;
+                                    }
+                                    return false;
                                   }),
                    sessions.end());
+    // Clear RAM-only presence overrides once a user has zero remaining live sessions.
+    for (const auto& pid : removed_principals) {
+      bool still_online = false;
+      for (const auto& e : sessions) {
+        if (e.principal_id == pid && !e.session.expired()) {
+          still_online = true;
+          break;
+        }
+      }
+      if (!still_online) {
+        presence_overrides.erase(pid);
+      }
+    }
   }
+
+  void set_presence(std::string_view user_id, std::string_view status) {
+    std::lock_guard<std::mutex> lock(mu);
+    presence_overrides[std::string(user_id)] = std::string(status);
+  }
+
+  std::string query_presence(std::string_view user_id) {
+    std::lock_guard<std::mutex> lock(mu);
+    bool online = false;
+    for (const auto& entry : sessions) {
+      if (entry.principal_id == user_id && !entry.session.expired()) {
+        online = true;
+        break;
+      }
+    }
+    if (!online) {
+      return "offline";
+    }
+    const auto it = presence_overrides.find(std::string(user_id));
+    if (it == presence_overrides.end()) {
+      return "online";
+    }
+    // Invisible status is strictly reported as "offline" to peers.
+    if (it->second == "invisible") {
+      return "offline";
+    }
+    return it->second;
+  }
+
+  std::unordered_map<std::string, std::string> presence_overrides;
 
   std::vector<std::shared_ptr<TlsClientSession>> collect_for_principals(
       const std::unordered_set<std::string>& allowed_principals,
@@ -681,6 +729,13 @@ TlsFrameGateway::TlsFrameGateway(asio::io_context& io_ctx,
   router_.set_device_online_check_callback(
       [reg](std::string_view user_id, std::string_view device_id) -> bool {
         return !reg->collect_for_device(user_id, device_id).empty();
+      });
+  router_.set_presence_callbacks(
+      [reg](std::string_view user_id, std::string_view status) {
+        reg->set_presence(user_id, status);
+      },
+      [reg](std::string_view user_id) -> std::string {
+        return reg->query_presence(user_id);
       });
 }
 

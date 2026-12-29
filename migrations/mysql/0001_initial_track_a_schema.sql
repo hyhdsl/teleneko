@@ -25,7 +25,10 @@ CREATE TABLE IF NOT EXISTS users (
   totp_last_step BIGINT NOT NULL DEFAULT 0,
   recovery_codes_hash_json JSON NOT NULL,
   status ENUM('active', 'disabled', 'locked') NOT NULL DEFAULT 'active',
-  created_at_ms BIGINT NOT NULL
+  created_at_ms BIGINT NOT NULL,
+  display_name VARCHAR(128) NOT NULL DEFAULT '',
+  avatar_sha256 VARCHAR(64) NOT NULL DEFAULT '',
+  bio VARCHAR(512) NOT NULL DEFAULT ''
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS devices (
@@ -73,6 +76,8 @@ CREATE TABLE IF NOT EXISTS chat_members (
   wrapped_epoch_key_for_devices MEDIUMBLOB NULL,
   last_read_seq BIGINT UNSIGNED NOT NULL DEFAULT 0,
   updated_at_ms BIGINT NOT NULL,
+  muted_until_ms BIGINT NOT NULL DEFAULT 0,
+  notifications_muted_until_ms BIGINT NOT NULL DEFAULT 0,
   PRIMARY KEY (chat_id, principal_id),
   CONSTRAINT fk_chat_members_chat FOREIGN KEY (chat_id) REFERENCES chats(chat_id) ON DELETE CASCADE,
   CHECK (NOT (principal_id LIKE 'g_%' AND role IN ('owner', 'admin', 'moderator'))),
@@ -224,4 +229,26 @@ CREATE TABLE IF NOT EXISTS invite_tokens (
   note VARCHAR(255) NOT NULL DEFAULT '',
   created_at_ms BIGINT NOT NULL,
   INDEX idx_invite_tokens_expires (expires_at_ms)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS message_reactions (
+  chat_id VARCHAR(40) NOT NULL,
+  message_id VARCHAR(40) NOT NULL,
+  principal_id VARCHAR(40) NOT NULL CHECK (principal_id LIKE 'u_%' OR principal_id LIKE 'g_%'),
+  emoji VARCHAR(32) NOT NULL,
+  created_at_ms BIGINT NOT NULL,
+  PRIMARY KEY (chat_id, message_id, principal_id, emoji),
+  INDEX idx_message_reactions_msg (chat_id, message_id),
+  CONSTRAINT fk_reactions_chat FOREIGN KEY (chat_id) REFERENCES chats(chat_id) ON DELETE CASCADE,
+  CONSTRAINT fk_reactions_msg FOREIGN KEY (message_id) REFERENCES messages(message_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS user_blocks (
+  blocker_user_id VARCHAR(40) NOT NULL,
+  blocked_user_id VARCHAR(40) NOT NULL,
+  created_at_ms BIGINT NOT NULL,
+  PRIMARY KEY (blocker_user_id, blocked_user_id),
+  CHECK (blocker_user_id <> blocked_user_id),
+  CONSTRAINT fk_blocks_blocker FOREIGN KEY (blocker_user_id) REFERENCES users(user_id) ON DELETE CASCADE,
+  CONSTRAINT fk_blocks_blocked FOREIGN KEY (blocked_user_id) REFERENCES users(user_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

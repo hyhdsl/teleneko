@@ -266,6 +266,103 @@ class TrackAChatService {
       std::string_view username);
 
   /**
+   * @brief Renames a Track A group/channel/room (`chats.title`).
+   *
+   * Requires `UpdateAnnouncement` RBAC permission (Admin/Owner) and forbids renaming `direct` chats.
+   *
+   * @param chat_id        Target Track A chat (`c_<uuidv7>`).
+   * @param actor_user_id  Authenticated Admin/Owner (`u_<uuidv7>`).
+   * @param new_title      Non-empty UTF-8 title (<= 128 bytes).
+   * @param now_ms         Action timestamp (UTC epoch ms).
+   */
+  storage::StorageStatus rename_chat(std::string_view chat_id,
+                                     std::string_view actor_user_id,
+                                     std::string_view new_title,
+                                     int64_t now_ms);
+
+  /**
+   * @brief Atomically transfers Track A chat ownership to another active registered member.
+   *
+   * Demotes @p current_owner_id to `Admin` and promotes @p new_owner_user_id to `Owner`.
+   * Forbids `direct` chats, guest targets, and self-transfer.
+   */
+  storage::StorageStatus transfer_ownership(std::string_view chat_id,
+                                            std::string_view current_owner_id,
+                                            std::string_view new_owner_user_id,
+                                            int64_t now_ms);
+
+  /**
+   * @brief Temporarily mutes (`muted_until_ms > now_ms`) or unmutes (`0`) a lower-privileged member.
+   *
+   * Requires `KickMembers` permission (Moderator/Admin/Owner) and strictly enforces
+   * `actor.role > target.role`.
+   */
+  storage::StorageStatus mute_member(std::string_view chat_id,
+                                     std::string_view actor_user_id,
+                                     std::string_view target_principal_id,
+                                     int64_t muted_until_ms,
+                                     int64_t now_ms);
+
+  /**
+   * @brief Updates the caller's own per-chat notification mute preference (`notifications_muted_until_ms`).
+   */
+  storage::StorageStatus set_chat_notifications_mute(std::string_view chat_id,
+                                                     std::string_view principal_id,
+                                                     int64_t muted_until_ms,
+                                                     int64_t now_ms);
+
+  /**
+   * @brief Adds or removes an emoji reaction on an active (non-recalled) Track A message.
+   *
+   * Enforces active chat membership, non-empty emoji (`<= 32` UTF-8 bytes), and verifies
+   * the target message exists and has not been recalled.
+   */
+  storage::StorageStatus toggle_reaction(std::string_view chat_id,
+                                         std::string_view message_id,
+                                         std::string_view principal_id,
+                                         std::string_view emoji,
+                                         bool add,
+                                         int64_t now_ms);
+
+  /**
+   * @brief Checks whether @p principal_id is allowed to emit a RAM-only typing indicator in @p chat_id.
+   *
+   * Performs zero database writes; rejects non-members, non-Track A IDs, and muted members.
+   */
+  storage::StorageStatus can_emit_typing(std::string_view chat_id,
+                                         std::string_view principal_id,
+                                         int64_t now_ms);
+
+  /**
+   * @brief Updates a registered user's public profile (`display_name`, `avatar_sha256`, `bio`).
+   */
+  storage::StorageResult<storage::UserRecord> update_user_profile(
+      std::string_view user_id,
+      std::string_view display_name,
+      std::string_view avatar_sha256,
+      std::string_view bio);
+
+  /**
+   * @brief Retrieves a registered user's public profile by `user_id` or `username`.
+   */
+  storage::StorageResult<storage::UserRecord> get_user_profile(std::string_view user_id,
+                                                               std::string_view username);
+
+  /**
+   * @brief Blocks or unblocks another registered user (`u_<uuidv7>`) for @p blocker_user_id.
+   */
+  storage::StorageStatus set_user_block(std::string_view blocker_user_id,
+                                        std::string_view target_user_id,
+                                        bool block,
+                                        int64_t now_ms);
+
+  /**
+   * @brief Lists all `u_<uuidv7>` user IDs currently blocked by @p blocker_user_id.
+   */
+  storage::StorageResult<std::vector<std::string>> list_blocked_users(
+      std::string_view blocker_user_id);
+
+  /**
    * @brief Appends a hash-chained tamper-evident entry to `audit_logs`.
    *
    * Rejects any `target_chat_id` referencing Track B (`s_*`) to preserve zero-trace isolation.

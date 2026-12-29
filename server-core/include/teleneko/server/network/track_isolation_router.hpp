@@ -75,6 +75,18 @@ class TrackIsolationRouter {
       std::string_view device_id)>;
 
   /**
+   * @brief Callback updating a registered user's RAM-only presence status.
+   */
+  using PresenceUpdateFn = std::function<void(
+      std::string_view user_id,
+      std::string_view status)>;
+
+  /**
+   * @brief Callback querying a registered user's RAM-only presence (`invisible` -> `"offline"`).
+   */
+  using PresenceQueryFn = std::function<std::string(std::string_view user_id)>;
+
+  /**
    * @brief Constructs the isolation router with Track A, Track B, and optional CAS media services.
    *
    * @param track_a    Track A persistent chat service (must outlive router).
@@ -137,6 +149,11 @@ class TrackIsolationRouter {
    */
   void set_device_online_check_callback(DeviceOnlineCheckFn fn);
 
+  /**
+   * @brief Registers RAM-only presence update and query callbacks (wired by `TlsFrameGateway`).
+   */
+  void set_presence_callbacks(PresenceUpdateFn update_fn, PresenceQueryFn query_fn);
+
  private:
   track_a::TrackAChatService& track_a_;             ///< Track A chat service.
   track_b::RamOnlyFrameForwarder& track_b_;         ///< Track B RAM-only forwarder.
@@ -145,6 +162,8 @@ class TrackIsolationRouter {
   TrackAPushFanoutFn track_a_push_fanout_;          ///< Optional live Track A online push callback.
   DeviceDisconnectFn device_disconnect_fn_;         ///< Optional live session kick callback on device revoke.
   DeviceOnlineCheckFn device_online_check_fn_;      ///< Optional online-device presence query callback.
+  PresenceUpdateFn presence_update_fn_;             ///< Optional RAM-only presence setter.
+  PresenceQueryFn presence_query_fn_;               ///< Optional RAM-only presence query callback.
 };
 
 }  // namespace teleneko::server::network
