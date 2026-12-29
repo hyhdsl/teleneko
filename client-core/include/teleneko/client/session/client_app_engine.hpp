@@ -95,6 +95,8 @@ struct ChatSummaryView {
   std::string my_role;
   uint64_t my_permission_mask = 0;
   std::vector<std::string> pinned_message_ids;
+  std::string latest_announcement_id;
+  std::vector<uint8_t> latest_announcement_blob;
   int64_t notifications_muted_until_ms = 0;
   int64_t my_muted_until_ms = 0;
   uint32_t slow_mode_max_msgs_per_min = 0;
@@ -257,6 +259,26 @@ struct TrackBVolatileNotice {
 };
 
 /**
+ * @brief RAM-only read-and-burn receipt pushed by the bound Track B peer (`TrackBBurnAck`).
+ */
+struct TrackBBurnAckNotice {
+  std::string session_id;
+  uint32_t msg_num = 0;
+  int64_t burned_at_ms = 0;
+};
+
+/**
+ * @brief Metadata handle for a completed RAM-only Track B ephemeral media payload.
+ */
+struct TrackBVolatileMediaNotice {
+  std::string session_id;
+  std::string stream_id;
+  size_t total_bytes = 0;
+  uint32_t burn_after_read_sec = 30;
+  int64_t received_at_ms = 0;
+};
+
+/**
  * @brief Thread-safe point-in-time UI state snapshot consumed by FTXUI renderers.
  */
 struct ClientUiSnapshot {
@@ -278,6 +300,10 @@ struct ClientUiSnapshot {
   std::vector<TrackBSessionSummaryView> track_b_sessions;
   /// Unread Track B burn-after-read handles awaiting `read_and_burn_track_b_message()`.
   std::vector<TrackBVolatileNotice> track_b_unread_notices;
+  /// Completed RAM-only Track B ephemeral media handles awaiting `read_and_burn_track_b_media()`.
+  std::vector<TrackBVolatileMediaNotice> track_b_unread_media;
+  /// RAM-only read-and-burn acknowledgements received from Track B peers (`TrackBBurnAck`).
+  std::vector<TrackBBurnAckNotice> track_b_burn_acks;
 };
 
 /**
@@ -585,6 +611,25 @@ class ClientAppEngine {
       uint64_t volatile_id);
 
   /**
+   * @brief Encrypts and streams an ephemeral RAM-only media payload over Track B
+   *        (`TrackBEphemeralMediaChunk`, <= 8 MiB total, 256 KiB chunks, never persisted).
+   * @return Generated `stream_id` identifying this ephemeral media transfer.
+   */
+  EngineResult<std::string> send_track_b_ephemeral_media(
+      const std::string& session_id,
+      std::span<const uint8_t> plaintext_bytes,
+      uint32_t burn_after_read_sec = 30,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Reads a completed RAM-only Track B ephemeral media payload once, burns it from RAM,
+   *        and sends a `TrackBBurnAck` receipt to the bound peer.
+   */
+  EngineResult<shared::crypto::SecureByteBuffer> read_and_burn_track_b_media(
+      const std::string& session_id,
+      const std::string& stream_id);
+
+  /**
    * @brief Sweeps and zeroes all expired Track B volatile messages across active sessions.
    */
   size_t sweep_expired_track_b_messages();
@@ -780,13 +825,29 @@ class ClientAppEngine {
     int64_t created_at_ms = 0;
   };
 
+  struct PendingTrackBMediaStream {
+    uint32_t next_chunk_index = 0;
+    std::vector<uint8_t> assembled;
+    int64_t started_at_ms = 0;
+  };
+
+  struct CompletedTrackBMedia {
+    shared::crypto::SecureByteBuffer plaintext;
+    uint32_t burn_after_read_sec = 30;
+    int64_t received_at_ms = 0;
+  };
+
   struct ActiveTrackBSessionEntry {
     std::string session_id;
     std::string peer_user_id;
     std::string peer_device_id;
     bool is_initiator = false;
     crypto::TrackBDoubleRatchetSession ratchet;
+    shared::crypto::SecureByteBuffer media_key;
     std::vector<TrackBVolatileNotice> unread_notices;
+    std::vector<TrackBBurnAckNotice> burn_acks;
+    std::unordered_map<std::string, PendingTrackBMediaStream> pending_media_streams;
+    std::unordered_map<std::string, CompletedTrackBMedia> completed_media;
   };
 
   void on_session_event(const ClientEvent& ev);
