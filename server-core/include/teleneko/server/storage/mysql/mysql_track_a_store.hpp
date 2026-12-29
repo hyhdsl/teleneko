@@ -30,6 +30,10 @@ struct MysqlConnectionConfig {
   std::string password;               ///< Database login password.
   std::string database = "teleneko";  ///< Target MySQL database/schema name.
   bool require_tls = false;           ///< When true, enforces TLS for the MySQL client connection.
+  std::string ssl_ca_pem;             ///< Optional PEM CA bundle path to verify the MySQL server certificate.
+  std::string ssl_cert_pem;           ///< Optional PEM client certificate path for MySQL mTLS authentication.
+  std::string ssl_key_pem;            ///< Optional PEM client private key path paired with `ssl_cert_pem`.
+  bool ssl_verify_server_cert = true; ///< When true and `ssl_ca_pem` is set, verifies server certificate/hostname.
 };
 
 /**

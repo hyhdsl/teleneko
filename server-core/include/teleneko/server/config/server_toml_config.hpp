@@ -30,6 +30,11 @@ struct ServerRuntimeConfig {
   std::string mysql_user = "teleneko";               ///< MySQL authentication username.
   std::string mysql_password;                        ///< MySQL authentication password.
   std::string mysql_db = "teleneko";                 ///< MySQL schema/database name.
+  bool mysql_require_tls = false;                    ///< Enforce TLS for server-to-MySQL transport.
+  std::string mysql_ssl_ca_pem;                      ///< Optional PEM CA bundle for verifying MySQL server cert.
+  std::string mysql_ssl_cert_pem;                    ///< Optional PEM client certificate for MySQL mTLS.
+  std::string mysql_ssl_key_pem;                     ///< Optional PEM client private key for MySQL mTLS.
+  bool mysql_ssl_verify_server_cert = true;          ///< Verify MySQL server certificate when `mysql_ssl_ca_pem` is set.
 
   // [tls]
   std::string tls_bind = "0.0.0.0";  ///< Bind IP address for the TLS 1.3 binary frame gateway.

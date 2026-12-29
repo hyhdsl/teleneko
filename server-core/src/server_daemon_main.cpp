@@ -182,6 +182,10 @@ int main(int argc, char** argv) {
   std::string cli_mysql_user;
   std::string cli_mysql_password;
   std::string cli_mysql_db;
+  bool cli_mysql_require_tls = false;
+  std::string cli_mysql_ssl_ca;
+  std::string cli_mysql_ssl_cert;
+  std::string cli_mysql_ssl_key;
   std::string cli_media_root;
 
   std::string cli_tls_bind;
@@ -212,6 +216,14 @@ int main(int argc, char** argv) {
   auto* opt_muser = app.add_option("--mysql-user", cli_mysql_user, "MySQL 8.0 user");
   auto* opt_mpass = app.add_option("--mysql-password", cli_mysql_password, "MySQL 8.0 password");
   auto* opt_mdb = app.add_option("--mysql-db", cli_mysql_db, "MySQL 8.0 database name");
+  auto* opt_mtls = app.add_flag("--mysql-require-tls", cli_mysql_require_tls,
+                                "Enforce TLS for MySQL 8.0 transport (env: TELENEKO_MYSQL_REQUIRE_TLS)");
+  auto* opt_mca = app.add_option("--mysql-ssl-ca", cli_mysql_ssl_ca,
+                                 "Optional PEM CA bundle for MySQL 8.0 server verification");
+  auto* opt_mcert = app.add_option("--mysql-ssl-cert", cli_mysql_ssl_cert,
+                                   "Optional PEM client certificate for MySQL 8.0 mTLS");
+  auto* opt_mkey = app.add_option("--mysql-ssl-key", cli_mysql_ssl_key,
+                                  "Optional PEM client private key for MySQL 8.0 mTLS");
   auto* opt_media = app.add_option("--media-root", cli_media_root, "Track A CAS media root directory");
   auto* opt_tbind = app.add_option("--tls-bind", cli_tls_bind, "TLS 1.3 binary gateway bind address");
   auto* opt_tport = app.add_option("--tls-port", cli_tls_port, "TLS 1.3 binary gateway port");
@@ -256,6 +268,10 @@ int main(int argc, char** argv) {
   if (opt_muser->count() > 0) cfg.mysql_user = cli_mysql_user;
   if (opt_mpass->count() > 0) cfg.mysql_password = cli_mysql_password;
   if (opt_mdb->count() > 0) cfg.mysql_db = cli_mysql_db;
+  if (opt_mtls->count() > 0) cfg.mysql_require_tls = cli_mysql_require_tls;
+  if (opt_mca->count() > 0) cfg.mysql_ssl_ca_pem = cli_mysql_ssl_ca;
+  if (opt_mcert->count() > 0) cfg.mysql_ssl_cert_pem = cli_mysql_ssl_cert;
+  if (opt_mkey->count() > 0) cfg.mysql_ssl_key_pem = cli_mysql_ssl_key;
   if (opt_media->count() > 0) cfg.media_root = cli_media_root;
   if (opt_tbind->count() > 0) cfg.tls_bind = cli_tls_bind;
   if (opt_tport->count() > 0) cfg.tls_port = cli_tls_port;
@@ -298,6 +314,11 @@ int main(int argc, char** argv) {
     mcfg.user = cfg.mysql_user;
     mcfg.password = cfg.mysql_password;
     mcfg.database = cfg.mysql_db;
+    mcfg.require_tls = cfg.mysql_require_tls;
+    mcfg.ssl_ca_pem = cfg.mysql_ssl_ca_pem;
+    mcfg.ssl_cert_pem = cfg.mysql_ssl_cert_pem;
+    mcfg.ssl_key_pem = cfg.mysql_ssl_key_pem;
+    mcfg.ssl_verify_server_cert = cfg.mysql_ssl_verify_server_cert;
     auto mysql_store = std::make_unique<teleneko::server::storage::MysqlTrackAStore>(mcfg);
     if (!mysql_store->is_connected()) {
       logger.fatal("storage", "mysql_connect_failed",

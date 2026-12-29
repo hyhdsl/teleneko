@@ -37,6 +37,13 @@ bool load_server_config_toml(const std::filesystem::path& path,
   if (auto v = parsed.get_string("storage.mysql_user")) out_cfg.mysql_user = *v;
   if (auto v = parsed.get_string("storage.mysql_password")) out_cfg.mysql_password = *v;
   if (auto v = parsed.get_string("storage.mysql_db")) out_cfg.mysql_db = *v;
+  if (auto v = parsed.get_bool("storage.mysql_require_tls")) out_cfg.mysql_require_tls = *v;
+  if (auto v = parsed.get_string("storage.mysql_ssl_ca_pem")) out_cfg.mysql_ssl_ca_pem = *v;
+  if (auto v = parsed.get_string("storage.mysql_ssl_cert_pem")) out_cfg.mysql_ssl_cert_pem = *v;
+  if (auto v = parsed.get_string("storage.mysql_ssl_key_pem")) out_cfg.mysql_ssl_key_pem = *v;
+  if (auto v = parsed.get_bool("storage.mysql_ssl_verify_server_cert")) {
+    out_cfg.mysql_ssl_verify_server_cert = *v;
+  }
 
   // [tls] section for the TLS 1.3 binary frame gateway.
   if (auto v = parsed.get_string("tls.bind")) out_cfg.tls_bind = *v;
@@ -95,6 +102,12 @@ void apply_server_config_env(ServerRuntimeConfig& cfg) {
   if (auto v = env_str("TELENEKO_MYSQL_USER"); !v.empty()) cfg.mysql_user = v;
   if (auto v = env_str("TELENEKO_MYSQL_PASSWORD"); !v.empty()) cfg.mysql_password = v;
   if (auto v = env_str("TELENEKO_MYSQL_DB"); !v.empty()) cfg.mysql_db = v;
+  if (auto v = env_str("TELENEKO_MYSQL_REQUIRE_TLS"); !v.empty()) {
+    cfg.mysql_require_tls = (v == "1" || v == "true" || v == "TRUE" || v == "yes");
+  }
+  if (auto v = env_str("TELENEKO_MYSQL_SSL_CA"); !v.empty()) cfg.mysql_ssl_ca_pem = v;
+  if (auto v = env_str("TELENEKO_MYSQL_SSL_CERT"); !v.empty()) cfg.mysql_ssl_cert_pem = v;
+  if (auto v = env_str("TELENEKO_MYSQL_SSL_KEY"); !v.empty()) cfg.mysql_ssl_key_pem = v;
   if (auto v = env_str("TELENEKO_TLS_CERT"); !v.empty()) cfg.tls_cert_pem = v;
   if (auto v = env_str("TELENEKO_TLS_KEY"); !v.empty()) cfg.tls_key_pem = v;
   if (auto v = env_str("TELENEKO_MAX_CONNECTIONS"); !v.empty()) {
