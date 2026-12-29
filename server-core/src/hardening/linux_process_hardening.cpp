@@ -37,7 +37,17 @@ ProcessHardeningResult apply_linux_process_hardening(bool request_mlock) noexcep
     res.diagnostic += "; ";
   }
 
-  // 3. Best-effort mlockall() to pin current and future memory pages in RAM (prevent swap-out).
+  // 3. Enforce PR_SET_NO_NEW_PRIVS so neither this process nor any child can ever gain privileges
+  //    via setuid/setgid binaries or filesystem capabilities.
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0) {
+    res.no_new_privs_enabled = true;
+  } else {
+    res.diagnostic += "prctl(PR_SET_NO_NEW_PRIVS=1) failed: ";
+    res.diagnostic += std::strerror(errno);
+    res.diagnostic += "; ";
+  }
+
+  // 4. Best-effort mlockall() to pin current and future memory pages in RAM (prevent swap-out).
   if (request_mlock) {
     res.mlock_attempted = true;
     if (mlockall(MCL_CURRENT | MCL_FUTURE) == 0) {

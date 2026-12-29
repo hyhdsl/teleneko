@@ -17,6 +17,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -43,6 +44,8 @@
 #include "teleneko/server/api/review_http_api.hpp"
 #include "teleneko/server/audit/offline_audit_decryptor.hpp"
 #include "teleneko/server/auth/authentication_service.hpp"
+#include "teleneko/server/config/server_toml_config.hpp"
+#include "teleneko/server/hardening/linux_process_hardening.hpp"
 #include "teleneko/server/network/auth_rate_limiter.hpp"
 #include "teleneko/server/network/tls_frame_gateway.hpp"
 #include "teleneko/server/network/track_isolation_router.hpp"
@@ -1708,6 +1711,222 @@ TEST(CoreResilienceCoverageGapTest, CoverageGapAuthLimiterMcpCasAndTomlEdgeCases
     EXPECT_FALSE(TomlConfigParser::parse_string("[]\n").ok);
     EXPECT_FALSE(TomlConfigParser::parse_string("[bad sec!]\n").ok);
   }
+}
+
+// =============================================================================
+// 8. In-Server Security Hardening: Scoped Control Tokens, HTTPS mTLS,
+//    PR_SET_NO_NEW_PRIVS, and MySQL TLS/mTLS Config Wiring
+// =============================================================================
+TEST(CoreResilienceSecurityTest, InternalSecurityScopedTokensMtlsNoNewPrivsAndMysqlTlsConfig) {
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   ("teleneko_res_sec_" + PrefixedUuidV7::generate(EntityPrefix::ChatA).str());
+  std::filesystem::create_directories(tmp);
+
+  // Generate Server PKI + a separate untrusted CA for mTLS negative assertions.
+  EphemeralTestPki srv_pki;
+  ASSERT_TRUE(generate_ephemeral_pki(tmp, srv_pki));
+  const auto untrusted_dir = tmp / "untrusted";
+  std::filesystem::create_directories(untrusted_dir);
+  EphemeralTestPki untrusted_pki;
+  ASSERT_TRUE(generate_ephemeral_pki(untrusted_dir, untrusted_pki));
+
+  // (a) Verify ServerTomlConfig parses all new MySQL TLS/mTLS & scoped control-plane fields.
+  {
+    const auto cfg_path = tmp / "hardened.toml";
+    std::ofstream ofs(cfg_path);
+    ofs << "[storage]\n"
+        << "mysql_host = \"10.0.0.5\"\n"
+        << "mysql_port = 3306\n"
+        << "mysql_require_tls = true\n"
+        << "mysql_ssl_ca_pem = \"/etc/teleneko/mysql-ca.pem\"\n"
+        << "mysql_ssl_cert_pem = \"/etc/teleneko/mysql-client.pem\"\n"
+        << "mysql_ssl_key_pem = \"/etc/teleneko/mysql-client.key\"\n"
+        << "mysql_ssl_verify_server_cert = true\n"
+        << "[control_plane]\n"
+        << "review_bearer_token = \"rev-secret-1\"\n"
+        << "mcp_bearer_token = \"mcp-secret-2\"\n"
+        << "tls_client_ca_pem = \"/etc/teleneko/client-ca.pem\"\n";
+    ofs.close();
+
+    teleneko::server::config::ServerRuntimeConfig rcfg;
+    std::string err;
+    ASSERT_TRUE(teleneko::server::config::load_server_config_toml(cfg_path, rcfg, &err)) << err;
+    EXPECT_TRUE(rcfg.mysql_require_tls);
+    EXPECT_EQ(rcfg.mysql_ssl_ca_pem, "/etc/teleneko/mysql-ca.pem");
+    EXPECT_EQ(rcfg.mysql_ssl_cert_pem, "/etc/teleneko/mysql-client.pem");
+    EXPECT_EQ(rcfg.mysql_ssl_key_pem, "/etc/teleneko/mysql-client.key");
+    EXPECT_TRUE(rcfg.mysql_ssl_verify_server_cert);
+    EXPECT_EQ(rcfg.control_review_bearer_token, "rev-secret-1");
+    EXPECT_EQ(rcfg.control_mcp_bearer_token, "mcp-secret-2");
+    EXPECT_EQ(rcfg.control_tls_client_ca_pem, "/etc/teleneko/client-ca.pem");
+  }
+
+  // (b) Scoped Bearer tokens (review_bearer_token vs mcp_bearer_token) + mandatory HTTPS mTLS.
+  {
+    SqliteTrackAStore store((tmp / "sec.db").string());
+    ASSERT_TRUE(store.is_open());
+    ASSERT_TRUE(store.apply_migrations(load_sqlite_schema()).ok());
+    const int64_t t0 = 1'726'600'000'000LL;
+    const std::string chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+    const std::string rev_uid = PrefixedUuidV7::generate(EntityPrefix::User).str();
+    ASSERT_TRUE(store
+                    .create_chat(ChatRecord{chat_id, "group", "SecGroup", 1, std::nullopt,
+                                            std::nullopt, {}, {}, t0})
+                    .ok());
+    UserRecord rev_u;
+    rev_u.user_id = rev_uid;
+    rev_u.username = "sec_reviewer";
+    rev_u.password_hash = "unused";
+    rev_u.identity_ed25519_pub = Ed25519KeyPair::generate().public_key;
+    rev_u.created_at_ms = t0;
+    ASSERT_TRUE(store.create_user(rev_u).ok());
+    ASSERT_TRUE(store
+                    .upsert_chat_member(ChatMemberRecord{
+                        chat_id, rev_uid, ChatRole::Owner, default_permission_mask(ChatRole::Owner),
+                        1, "active", {}, t0})
+                    .ok());
+
+    TrackAChatService track_a(store, Ed25519KeyPair::generate());
+    std::array<uint8_t, 32> leaf{};
+    leaf.fill(0x99);
+    ASSERT_TRUE(track_a.create_signed_checkpoint(chat_id, 1, 1, {leaf}, t0).ok());
+
+    ReviewHttpApi review_api(store, track_a);
+    McpServerAdapter mcp_adapter(store, track_a);
+
+    // mTLS config without server cert/key MUST fail fast with exception.
+    {
+      asio::io_context bad_io;
+      ControlPlaneHttpConfig bad_cfg;
+      bad_cfg.tls_client_ca_pem_path = srv_pki.ca_cert_pem.string();
+      EXPECT_THROW(ControlPlaneHttpServer(bad_io, bad_cfg, review_api, mcp_adapter),
+                   std::runtime_error);
+    }
+
+    asio::io_context io_ctx;
+    ControlPlaneHttpConfig hcfg;
+    hcfg.bind_address = "127.0.0.1";
+    hcfg.port = 0;
+    hcfg.review_bearer_token = "only-for-review-777";
+    hcfg.mcp_bearer_token = "only-for-mcp-888";
+    hcfg.tls_cert_pem_path = srv_pki.server_cert_pem.string();
+    hcfg.tls_key_pem_path = srv_pki.server_key_pem.string();
+    hcfg.tls_client_ca_pem_path = srv_pki.ca_cert_pem.string();
+
+    ControlPlaneHttpServer http_srv(io_ctx, hcfg, review_api, mcp_adapter);
+    http_srv.start();
+    const uint16_t port = http_srv.bound_port();
+    ASSERT_NE(port, 0U);
+    std::thread srv_thread([&io_ctx]() { io_ctx.run(); });
+
+    // (b1) TLS 1.3 client WITHOUT a client certificate MUST be rejected by mTLS server.
+    {
+      asio::io_context cio;
+      asio::ssl::context cctx(asio::ssl::context::tls_client);
+      SSL_CTX_set_min_proto_version(cctx.native_handle(), TLS1_3_VERSION);
+      cctx.load_verify_file(srv_pki.ca_cert_pem.string());
+      asio::ssl::stream<asio::ip::tcp::socket> s(cio, cctx);
+      s.lowest_layer().connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), port));
+      asio::error_code ec;
+      s.handshake(asio::ssl::stream_base::client, ec);
+      if (!ec) {
+        const std::string req = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        asio::write(s, asio::buffer(req), ec);
+        char buf[64];
+        const size_t n = s.read_some(asio::buffer(buf), ec);
+        EXPECT_EQ(n, 0U);
+      }
+      EXPECT_TRUE(ec) << "mTLS server MUST reject client presenting no certificate";
+    }
+
+    // (b2) TLS 1.3 client presenting an UNTRUSTED client certificate MUST be rejected.
+    {
+      asio::io_context cio;
+      asio::ssl::context cctx(asio::ssl::context::tls_client);
+      SSL_CTX_set_min_proto_version(cctx.native_handle(), TLS1_3_VERSION);
+      cctx.load_verify_file(srv_pki.ca_cert_pem.string());
+      cctx.use_certificate_chain_file(untrusted_pki.server_cert_pem.string());
+      cctx.use_private_key_file(untrusted_pki.server_key_pem.string(), asio::ssl::context::pem);
+      asio::ssl::stream<asio::ip::tcp::socket> s(cio, cctx);
+      s.lowest_layer().connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), port));
+      asio::error_code ec;
+      s.handshake(asio::ssl::stream_base::client, ec);
+      if (!ec) {
+        const std::string req = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        asio::write(s, asio::buffer(req), ec);
+        char buf[64];
+        const size_t n = s.read_some(asio::buffer(buf), ec);
+        EXPECT_EQ(n, 0U);
+      }
+      EXPECT_TRUE(ec) << "mTLS server MUST reject untrusted client certificate";
+    }
+
+    // Helper: sends an mTLS request using a trusted CA-signed client certificate.
+    auto send_mtls = [&](const std::string& raw_http) -> std::string {
+      asio::io_context cio;
+      asio::ssl::context cctx(asio::ssl::context::tls_client);
+      SSL_CTX_set_min_proto_version(cctx.native_handle(), TLS1_3_VERSION);
+      cctx.load_verify_file(srv_pki.ca_cert_pem.string());
+      cctx.use_certificate_chain_file(srv_pki.server_cert_pem.string());
+      cctx.use_private_key_file(srv_pki.server_key_pem.string(), asio::ssl::context::pem);
+      asio::ssl::stream<asio::ip::tcp::socket> s(cio, cctx);
+      s.lowest_layer().connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), port));
+      s.handshake(asio::ssl::stream_base::client);
+      asio::write(s, asio::buffer(raw_http));
+      std::string out;
+      char buf[4096];
+      asio::error_code ec;
+      for (;;) {
+        const size_t n = s.read_some(asio::buffer(buf), ec);
+        if (n > 0) out.append(buf, n);
+        if (ec) break;
+      }
+      return out;
+    };
+
+    // (b3) Cross-scope token rejection: MCP token on /v1/review/* -> 401; review token on /mcp -> 401.
+    const std::string review_path = "/v1/review/chats/" + chat_id + "/checkpoints/latest";
+    const std::string mcp_body = R"({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})";
+
+    const std::string mcp_on_review = send_mtls(
+        "GET " + review_path +
+        " HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer only-for-mcp-888\r\n"
+        "X-Teleneko-Reviewer: " + rev_uid + "\r\n\r\n");
+    EXPECT_NE(mcp_on_review.find("HTTP/1.1 401 Unauthorized"), std::string::npos);
+
+    const std::string review_on_mcp = send_mtls(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer only-for-review-777\r\n"
+        "Content-Length: " + std::to_string(mcp_body.size()) + "\r\n\r\n" + mcp_body);
+    EXPECT_NE(review_on_mcp.find("HTTP/1.1 401 Unauthorized"), std::string::npos);
+
+    // (b4) Matching scoped tokens succeed with 200 OK over mTLS.
+    const std::string ok_review = send_mtls(
+        "GET " + review_path +
+        " HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer only-for-review-777\r\n"
+        "X-Teleneko-Reviewer: " + rev_uid + "\r\n\r\n");
+    EXPECT_NE(ok_review.find("HTTP/1.1 200 OK"), std::string::npos);
+
+    const std::string ok_mcp = send_mtls(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer only-for-mcp-888\r\n"
+        "Content-Length: " + std::to_string(mcp_body.size()) + "\r\n\r\n" + mcp_body);
+    EXPECT_NE(ok_mcp.find("HTTP/1.1 200 OK"), std::string::npos);
+
+    asio::post(io_ctx, [&http_srv]() { http_srv.stop(); });
+    io_ctx.stop();
+    srv_thread.join();
+  }
+
+  // (c) Verify apply_linux_process_hardening() enables PR_SET_NO_NEW_PRIVS in kernel.
+  {
+    const auto h = teleneko::server::hardening::apply_linux_process_hardening(false);
+    EXPECT_TRUE(h.core_dump_disabled);
+    EXPECT_TRUE(h.dumpable_cleared);
+    EXPECT_TRUE(h.no_new_privs_enabled);
+    EXPECT_EQ(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0), 1);
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
 }
 
 }  // namespace

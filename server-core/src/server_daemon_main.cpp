@@ -182,6 +182,10 @@ int main(int argc, char** argv) {
   std::string cli_mysql_user;
   std::string cli_mysql_password;
   std::string cli_mysql_db;
+  bool cli_mysql_require_tls = false;
+  std::string cli_mysql_ssl_ca;
+  std::string cli_mysql_ssl_cert;
+  std::string cli_mysql_ssl_key;
   std::string cli_media_root;
 
   std::string cli_tls_bind;
@@ -192,8 +196,11 @@ int main(int argc, char** argv) {
   std::string cli_control_bind;
   uint16_t cli_control_port = 8443;
   std::string cli_control_token;
+  std::string cli_control_review_token;
+  std::string cli_control_mcp_token;
   std::string cli_control_tls_cert;
   std::string cli_control_tls_key;
+  std::string cli_control_tls_client_ca;
 
   std::string cli_checkpoint_key;
   std::string cli_totp_kek;
@@ -212,6 +219,14 @@ int main(int argc, char** argv) {
   auto* opt_muser = app.add_option("--mysql-user", cli_mysql_user, "MySQL 8.0 user");
   auto* opt_mpass = app.add_option("--mysql-password", cli_mysql_password, "MySQL 8.0 password");
   auto* opt_mdb = app.add_option("--mysql-db", cli_mysql_db, "MySQL 8.0 database name");
+  auto* opt_mtls = app.add_flag("--mysql-require-tls", cli_mysql_require_tls,
+                                "Enforce TLS for MySQL 8.0 transport (env: TELENEKO_MYSQL_REQUIRE_TLS)");
+  auto* opt_mca = app.add_option("--mysql-ssl-ca", cli_mysql_ssl_ca,
+                                 "Optional PEM CA bundle for MySQL 8.0 server verification");
+  auto* opt_mcert = app.add_option("--mysql-ssl-cert", cli_mysql_ssl_cert,
+                                   "Optional PEM client certificate for MySQL 8.0 mTLS");
+  auto* opt_mkey = app.add_option("--mysql-ssl-key", cli_mysql_ssl_key,
+                                  "Optional PEM client private key for MySQL 8.0 mTLS");
   auto* opt_media = app.add_option("--media-root", cli_media_root, "Track A CAS media root directory");
   auto* opt_tbind = app.add_option("--tls-bind", cli_tls_bind, "TLS 1.3 binary gateway bind address");
   auto* opt_tport = app.add_option("--tls-port", cli_tls_port, "TLS 1.3 binary gateway port");
@@ -220,11 +235,17 @@ int main(int argc, char** argv) {
   auto* opt_cbind = app.add_option("--control-bind", cli_control_bind, "Control-plane HTTP bind address");
   auto* opt_cport = app.add_option("--control-port", cli_control_port, "Control-plane HTTP port");
   auto* opt_ctoken = app.add_option("--control-token", cli_control_token,
-                                    "Control-plane Bearer token (env: TELENEKO_CONTROL_TOKEN)");
+                                    "Control-plane legacy shared Bearer token (env: TELENEKO_CONTROL_TOKEN)");
+  auto* opt_crtoken = app.add_option("--control-review-token", cli_control_review_token,
+                                     "Control-plane Bearer token scoped to /v1/review/* (env: TELENEKO_CONTROL_REVIEW_TOKEN)");
+  auto* opt_cmtoken = app.add_option("--control-mcp-token", cli_control_mcp_token,
+                                     "Control-plane Bearer token scoped to /mcp (env: TELENEKO_CONTROL_MCP_TOKEN)");
   auto* opt_ccert = app.add_option("--control-tls-cert", cli_control_tls_cert,
                                    "Optional control-plane HTTPS certificate chain PEM path");
   auto* opt_ckey = app.add_option("--control-tls-key", cli_control_tls_key,
                                   "Optional control-plane HTTPS private key PEM path");
+  auto* opt_cca = app.add_option("--control-tls-client-ca", cli_control_tls_client_ca,
+                                 "Optional PEM CA bundle enabling mandatory mTLS client cert auth on control plane");
   auto* opt_ckpt = app.add_option("--checkpoint-key", cli_checkpoint_key,
                                   "Persistent Ed25519 checkpoint signing key file (env: TELENEKO_CHECKPOINT_KEY)");
   auto* opt_tkek = app.add_option("--totp-kek-file", cli_totp_kek,
@@ -256,6 +277,10 @@ int main(int argc, char** argv) {
   if (opt_muser->count() > 0) cfg.mysql_user = cli_mysql_user;
   if (opt_mpass->count() > 0) cfg.mysql_password = cli_mysql_password;
   if (opt_mdb->count() > 0) cfg.mysql_db = cli_mysql_db;
+  if (opt_mtls->count() > 0) cfg.mysql_require_tls = cli_mysql_require_tls;
+  if (opt_mca->count() > 0) cfg.mysql_ssl_ca_pem = cli_mysql_ssl_ca;
+  if (opt_mcert->count() > 0) cfg.mysql_ssl_cert_pem = cli_mysql_ssl_cert;
+  if (opt_mkey->count() > 0) cfg.mysql_ssl_key_pem = cli_mysql_ssl_key;
   if (opt_media->count() > 0) cfg.media_root = cli_media_root;
   if (opt_tbind->count() > 0) cfg.tls_bind = cli_tls_bind;
   if (opt_tport->count() > 0) cfg.tls_port = cli_tls_port;
@@ -264,8 +289,11 @@ int main(int argc, char** argv) {
   if (opt_cbind->count() > 0) cfg.control_bind = cli_control_bind;
   if (opt_cport->count() > 0) cfg.control_port = cli_control_port;
   if (opt_ctoken->count() > 0) cfg.control_bearer_token = cli_control_token;
+  if (opt_crtoken->count() > 0) cfg.control_review_bearer_token = cli_control_review_token;
+  if (opt_cmtoken->count() > 0) cfg.control_mcp_bearer_token = cli_control_mcp_token;
   if (opt_ccert->count() > 0) cfg.control_tls_cert_pem = cli_control_tls_cert;
   if (opt_ckey->count() > 0) cfg.control_tls_key_pem = cli_control_tls_key;
+  if (opt_cca->count() > 0) cfg.control_tls_client_ca_pem = cli_control_tls_client_ca;
   if (opt_ckpt->count() > 0) cfg.checkpoint_key_path = cli_checkpoint_key;
   if (opt_tkek->count() > 0) cfg.totp_kek_path = cli_totp_kek;
   if (opt_lfmt->count() > 0) {
@@ -287,7 +315,8 @@ int main(int argc, char** argv) {
   }
   logger.info("hardening", "linux_hardening_applied",
               {{"core_dump_disabled", harden.core_dump_disabled},
-               {"dumpable_cleared", harden.dumpable_cleared}});
+               {"dumpable_cleared", harden.dumpable_cleared},
+               {"no_new_privs_enabled", harden.no_new_privs_enabled}});
 
   // Initialize Track A persistent backend: MySQL 8.0+ when mysql_host is configured, else SQLite3.
   std::unique_ptr<teleneko::server::storage::ITrackAStore> store;
@@ -298,6 +327,11 @@ int main(int argc, char** argv) {
     mcfg.user = cfg.mysql_user;
     mcfg.password = cfg.mysql_password;
     mcfg.database = cfg.mysql_db;
+    mcfg.require_tls = cfg.mysql_require_tls;
+    mcfg.ssl_ca_pem = cfg.mysql_ssl_ca_pem;
+    mcfg.ssl_cert_pem = cfg.mysql_ssl_cert_pem;
+    mcfg.ssl_key_pem = cfg.mysql_ssl_key_pem;
+    mcfg.ssl_verify_server_cert = cfg.mysql_ssl_verify_server_cert;
     auto mysql_store = std::make_unique<teleneko::server::storage::MysqlTrackAStore>(mcfg);
     if (!mysql_store->is_connected()) {
       logger.fatal("storage", "mysql_connect_failed",
@@ -369,8 +403,11 @@ int main(int argc, char** argv) {
   hcfg.bind_address = cfg.control_bind;
   hcfg.port = cfg.control_port;
   hcfg.bearer_token = cfg.control_bearer_token;
+  hcfg.review_bearer_token = cfg.control_review_bearer_token;
+  hcfg.mcp_bearer_token = cfg.control_mcp_bearer_token;
   hcfg.tls_cert_pem_path = cfg.control_tls_cert_pem;
   hcfg.tls_key_pem_path = cfg.control_tls_key_pem;
+  hcfg.tls_client_ca_pem_path = cfg.control_tls_client_ca_pem;
   teleneko::server::api::ControlPlaneHttpServer control_http(io_ctx, hcfg, review_api, mcp_adapter);
 
   // Optional periodic Track A background maintenance (retention prune + CAS GC + Merkle checkpoints).

@@ -69,6 +69,10 @@ std::string generate_request_id() {
 std::unique_ptr<asio::ssl::context> maybe_create_control_tls_context(
     const ControlPlaneHttpConfig& cfg) {
   if (cfg.tls_cert_pem_path.empty() || cfg.tls_key_pem_path.empty()) {
+    if (!cfg.tls_client_ca_pem_path.empty()) {
+      throw std::runtime_error(
+          "control-plane mTLS (tls_client_ca_pem_path) requires tls_cert_pem_path and tls_key_pem_path");
+    }
     return nullptr;
   }
   auto ctx = std::make_unique<asio::ssl::context>(asio::ssl::context::tls_server);
@@ -81,6 +85,10 @@ std::unique_ptr<asio::ssl::context> maybe_create_control_tls_context(
   }
   ctx->use_certificate_chain_file(cfg.tls_cert_pem_path);
   ctx->use_private_key_file(cfg.tls_key_pem_path, asio::ssl::context::pem);
+  if (!cfg.tls_client_ca_pem_path.empty()) {
+    ctx->load_verify_file(cfg.tls_client_ca_pem_path);
+    ctx->set_verify_mode(asio::ssl::verify_peer | asio::ssl::verify_fail_if_no_peer_cert);
+  }
   return ctx;
 }
 
@@ -110,11 +118,14 @@ ControlPlaneHttpServer::ControlPlaneHttpServer(asio::io_context& io_ctx,
       review_api_(review_api),
       mcp_adapter_(mcp_adapter),
       bearer_token_(cfg.bearer_token),
+      review_bearer_token_(cfg.review_bearer_token),
+      mcp_bearer_token_(cfg.mcp_bearer_token),
       ssl_ctx_(maybe_create_control_tls_context(cfg)),
       request_timeout_sec_(cfg.request_timeout_sec) {}
 
-bool ControlPlaneHttpServer::verify_bearer_auth(std::string_view authorization_header) const noexcept {
-  if (bearer_token_.empty()) {
+bool ControlPlaneHttpServer::verify_bearer_token(std::string_view authorization_header,
+                                                 std::string_view expected_token) noexcept {
+  if (expected_token.empty()) {
     return true;
   }
   static constexpr std::string_view kPrefix = "Bearer ";
@@ -129,10 +140,10 @@ bool ControlPlaneHttpServer::verify_bearer_auth(std::string_view authorization_h
     }
   }
   const std::string_view supplied = authorization_header.substr(kPrefix.size());
-  if (supplied.size() != bearer_token_.size()) {
+  if (supplied.size() != expected_token.size()) {
     return false;
   }
-  return sodium_memcmp(supplied.data(), bearer_token_.data(), bearer_token_.size()) == 0;
+  return sodium_memcmp(supplied.data(), expected_token.data(), expected_token.size()) == 0;
 }
 
 void ControlPlaneHttpServer::start() {
@@ -175,13 +186,42 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
     return HttpApiResponse{200, {{"status", "ok"}}};
   }
 
-  // Enforce Bearer token authentication on all review and MCP routes when configured.
-  if (!verify_bearer_auth(auth_header)) {
-    return make_http_error(401, "UNAUTHORIZED", "missing or invalid bearer token", request_id);
+  // Enforce route-scoped least-privilege Bearer token authentication when configured:
+  // - `/mcp` requires `mcp_bearer_token_` (falling back to legacy `bearer_token_`).
+  // - `/v1/review/*` requires `review_bearer_token_` (falling back to legacy `bearer_token_`).
+  // - Unknown routes reject unauthenticated callers when any control token is configured.
+  const auto segs = split_path(target);
+  const bool is_mcp_route = (method == "POST" && target == "/mcp");
+  const bool is_review_route =
+      (segs.size() >= 2 && segs[0] == "v1" && segs[1] == "review");
+
+  if (is_mcp_route) {
+    const std::string_view expected =
+        !mcp_bearer_token_.empty() ? std::string_view(mcp_bearer_token_)
+                                   : std::string_view(bearer_token_);
+    if (!verify_bearer_token(auth_header, expected)) {
+      return make_http_error(401, "UNAUTHORIZED", "missing or invalid MCP bearer token", request_id);
+    }
+  } else if (is_review_route) {
+    const std::string_view expected =
+        !review_bearer_token_.empty() ? std::string_view(review_bearer_token_)
+                                      : std::string_view(bearer_token_);
+    if (!verify_bearer_token(auth_header, expected)) {
+      return make_http_error(401, "UNAUTHORIZED", "missing or invalid review bearer token",
+                             request_id);
+    }
+  } else if (!bearer_token_.empty() || !review_bearer_token_.empty() || !mcp_bearer_token_.empty()) {
+    const bool ok_any =
+        (!bearer_token_.empty() && verify_bearer_token(auth_header, bearer_token_)) ||
+        (!review_bearer_token_.empty() && verify_bearer_token(auth_header, review_bearer_token_)) ||
+        (!mcp_bearer_token_.empty() && verify_bearer_token(auth_header, mcp_bearer_token_));
+    if (!ok_any) {
+      return make_http_error(401, "UNAUTHORIZED", "missing or invalid bearer token", request_id);
+    }
   }
 
   // Streamable HTTP JSON-RPC 2.0 MCP endpoint (Track A only; Track B hard-filtered).
-  if (method == "POST" && target == "/mcp") {
+  if (is_mcp_route) {
     try {
       const auto req_json = nlohmann::json::parse(body.begin(), body.end());
       const std::string_view actor = actor_header.empty() ? "mcp_http_client" : actor_header;
@@ -203,7 +243,6 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
   }
 
   // Controlled Track A audit review routes (ReviewHttpApi enforces s_* -> 403).
-  const auto segs = split_path(target);
   // GET /v1/review/chats/<chat_id>/retained/<message_id>
   if (method == "GET" && segs.size() == 6 && segs[0] == "v1" && segs[1] == "review" &&
       segs[2] == "chats" && segs[4] == "retained") {

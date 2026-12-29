@@ -138,9 +138,20 @@ MysqlTrackAStore::MysqlTrackAStore(const MysqlConnectionConfig& cfg) {
     return;
   }
   mysql_options(conn_, MYSQL_SET_CHARSET_NAME, "utf8mb4");
-  if (cfg.require_tls) {
+  if (cfg.require_tls || !cfg.ssl_ca_pem.empty() || !cfg.ssl_cert_pem.empty()) {
     my_bool enforce = 1;
     mysql_optionsv(conn_, MYSQL_OPT_SSL_ENFORCE, &enforce);
+  }
+  if (!cfg.ssl_ca_pem.empty()) {
+    mysql_optionsv(conn_, MYSQL_OPT_SSL_CA, cfg.ssl_ca_pem.c_str());
+    my_bool verify = cfg.ssl_verify_server_cert ? 1 : 0;
+    mysql_optionsv(conn_, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify);
+  }
+  if (!cfg.ssl_cert_pem.empty()) {
+    mysql_optionsv(conn_, MYSQL_OPT_SSL_CERT, cfg.ssl_cert_pem.c_str());
+  }
+  if (!cfg.ssl_key_pem.empty()) {
+    mysql_optionsv(conn_, MYSQL_OPT_SSL_KEY, cfg.ssl_key_pem.c_str());
   }
   if (mysql_real_connect(conn_,
                          cfg.host.c_str(),
