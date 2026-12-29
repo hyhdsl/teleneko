@@ -165,7 +165,7 @@ TEST(M3SignatureVerificationTest, RejectsTamperedTrackAAndForgedTrackBBindSignat
   const auto ok_offer_resp = env.router.dispatch(
       alice_p, offer_hdr,
       std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()), now);
-  EXPECT_EQ(ok_offer_resp.msg_type, FrameMsgType::ControlHeartbeat);
+  EXPECT_EQ(ok_offer_resp.msg_type, FrameMsgType::ControlAck);
   EXPECT_EQ(env.track_b.active_session_count(), 1U);
 
   // Track B SessionBindAccept: forged rejected, valid accepted
@@ -199,7 +199,7 @@ TEST(M3SignatureVerificationTest, RejectsTamperedTrackAAndForgedTrackBBindSignat
                 bob_p, acc_hdr,
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()),
                 now + 10).msg_type,
-            FrameMsgType::ControlHeartbeat);
+            FrameMsgType::ControlAck);
 
   // 4. Revoked device cannot send Track A messages
   ASSERT_TRUE(env.auth.revoke_user_device(alice_id, alice_dev_id, now + 20).ok());

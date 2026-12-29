@@ -144,7 +144,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       if (fwd_rc != ProtocolErrorCode::Ok) {
         return make_error(fwd_rc, shared::protocol::error_code_name(fwd_rc));
       }
-      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
+      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
     }
 
     if (header.msg_type == FrameMsgType::TrackBSessionAccept) {
@@ -180,7 +180,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       if (rc != ProtocolErrorCode::Ok) {
         return make_error(rc, shared::protocol::error_code_name(rc));
       }
-      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
+      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
     }
 
     if (header.msg_type == FrameMsgType::TrackBRatchetMessage) {
@@ -194,7 +194,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       if (rc != ProtocolErrorCode::Ok) {
         return make_error(rc, shared::protocol::error_code_name(rc));
       }
-      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
+      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
     }
 
     if (header.msg_type == FrameMsgType::TrackBEphemeralMediaChunk) {
@@ -208,7 +208,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       if (rc != ProtocolErrorCode::Ok) {
         return make_error(rc, shared::protocol::error_code_name(rc));
       }
-      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
+      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
     }
 
     if (header.msg_type == FrameMsgType::TrackBBurnAck) {
@@ -222,7 +222,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       if (rc != ProtocolErrorCode::Ok) {
         return make_error(rc, shared::protocol::error_code_name(rc));
       }
-      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlHeartbeat, {}, false, true};
+      return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
     }
 
     return make_error(ProtocolErrorCode::TrackViolation, "unsupported Track B frame type");
@@ -294,7 +294,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     }
     return RoutedFrameResponse{
         FrameTrack::Control,
-        FrameMsgType::ControlHeartbeat,
+        FrameMsgType::ControlAck,
         {},
         revoking_self,
         true,

@@ -389,8 +389,10 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
 
     if (hdr.track != FrameTrack::Control) {
       const auto err = TrackIsolationRouter::make_error(
-          ProtocolErrorCode::AuthenticationFailed, "first frame must be Control login/guest", true);
-      queue_write_on_strand(pack_wire_frame(err.track, err.msg_type, 0, err.payload));
+          ProtocolErrorCode::AuthenticationFailed, "first frame must be Control login/guest", true,
+          hdr.request_id);
+      queue_write_on_strand(
+          pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
       co_return false;
     }
 
@@ -503,8 +505,10 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       }
       const auto lease_res = auth_svc_.issue_guest_lease(req.display_name(), eph_pub, now);
       if (!lease_res.ok()) {
-        const auto err = TrackIsolationRouter::make_error(lease_res.status.code, lease_res.status.message, true);
-        queue_write_on_strand(pack_wire_frame(err.track, err.msg_type, 0, err.payload));
+        const auto err = TrackIsolationRouter::make_error(
+            lease_res.status.code, lease_res.status.message, true, hdr.request_id);
+        queue_write_on_strand(
+            pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
         co_return false;
       }
       principal_ = auth::AuthenticatedPrincipal{lease_res.value->guest_id, {}, true};
