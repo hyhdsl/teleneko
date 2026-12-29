@@ -45,16 +45,17 @@ int64_t now_utc_ms() {
 /// Offloads a synchronous CPU-intensive callable (e.g., Argon2id verification) onto @p pool
 /// without blocking the calling Asio I/O event loop, resuming on the caller's coroutine executor.
 template <typename Fn>
-auto offload_to_worker_pool(asio::thread_pool& pool, Fn&& fn)
-    -> asio::awaitable<std::invoke_result_t<std::decay_t<Fn>>> {
-  using Result = std::invoke_result_t<std::decay_t<Fn>>;
-  auto caller_exec = co_await asio::this_coro::executor;
-  co_return co_await asio::async_initiate<decltype(asio::use_awaitable), void(Result)>(
-      [&pool, caller_exec, work = std::forward<Fn>(fn)](auto handler) mutable {
+auto offload_to_worker_pool(asio::thread_pool& pool, Fn fn) {
+  using Result = std::invoke_result_t<Fn>;
+  auto work_ptr = std::make_shared<Fn>(std::move(fn));
+  return asio::async_initiate<decltype(asio::use_awaitable), void(Result)>(
+      [&pool, work_ptr = std::move(work_ptr)](auto handler) mutable {
+        auto caller_exec = asio::get_associated_executor(handler);
         auto h_ptr = std::make_shared<decltype(handler)>(std::move(handler));
         asio::post(pool,
-                   [caller_exec, work = std::move(work), h_ptr = std::move(h_ptr)]() mutable {
-                     Result res = work();
+                   [caller_exec = std::move(caller_exec), work_ptr = std::move(work_ptr),
+                    h_ptr = std::move(h_ptr)]() mutable {
+                     Result res = (*work_ptr)();
                      asio::post(caller_exec,
                                 [h_ptr = std::move(h_ptr), res = std::move(res)]() mutable {
                                   std::move (*h_ptr)(std::move(res));
@@ -453,19 +454,36 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       }
 
       // Offload CPU-heavy Argon2id password verification off the I/O event loop thread.
-      const auto auth_res =
-          auth_worker_pool_
-              ? co_await offload_to_worker_pool(
-                    *auth_worker_pool_,
-                    [this, username = req.username(), pwd = req.password_proof(),
-                     totp = req.totp_code(), dev_id = req.device_id(),
-                     dev_name = req.device_name(), sign_pub, dh_pub, now]() {
-                      return auth_svc_.authenticate_user(username, pwd, totp, dev_id, dev_name,
-                                                         sign_pub, dh_pub, now);
-                    })
-              : auth_svc_.authenticate_user(req.username(), req.password_proof(), req.totp_code(),
-                                            req.device_id(), req.device_name(), sign_pub, dh_pub,
-                                            now);
+      storage::StorageResult<auth::AuthenticatedPrincipal> auth_res =
+          storage::StorageResult<auth::AuthenticatedPrincipal>::failure(
+              ProtocolErrorCode::InternalError, "uninitialized");
+      if (auth_worker_pool_) {
+        struct LoginWork {
+          auth::AuthenticationService* svc;
+          std::string username;
+          std::string pwd;
+          std::string totp;
+          std::string dev_id;
+          std::string dev_name;
+          std::array<uint8_t, 32> sign_pub;
+          std::array<uint8_t, 32> dh_pub;
+          int64_t now;
+        };
+        auto work = std::make_shared<LoginWork>(LoginWork{
+            &auth_svc_, req.username(), req.password_proof(), req.totp_code(),
+            req.device_id(), req.device_name(), sign_pub, dh_pub, now});
+        auto fn = [work]() {
+          return work->svc->authenticate_user(work->username, work->pwd, work->totp,
+                                              work->dev_id, work->dev_name, work->sign_pub,
+                                              work->dh_pub, work->now);
+        };
+        auto aw = offload_to_worker_pool(*auth_worker_pool_, std::move(fn));
+        auth_res = co_await std::move(aw);
+      } else {
+        auth_res = auth_svc_.authenticate_user(req.username(), req.password_proof(),
+                                               req.totp_code(), req.device_id(),
+                                               req.device_name(), sign_pub, dh_pub, now);
+      }
       if (!auth_res.ok()) {
         if (rate_limiter_) {
           rate_limiter_->record_failure(ip_key, now);
@@ -617,15 +635,28 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
           storage::StorageResult<auth::AuthenticatedPrincipal>::failure(
               ProtocolErrorCode::InternalError, "uninitialized");
       if (auth_worker_pool_) {
-        auto pair_res = co_await offload_to_worker_pool(
-            *auth_worker_pool_,
-            [this, invite = req.invite_token(), username = req.username(),
-             pwd = req.password_proof(), dev_name = req.device_name(), sign_pub, dh_pub, now]() {
-              std::string cid;
-              auto r = auth_svc_.register_user_with_invite(invite, username, pwd, dev_name,
-                                                           sign_pub, dh_pub, now, &cid);
-              return std::make_pair(std::move(r), std::move(cid));
-            });
+        struct RegisterWork {
+          auth::AuthenticationService* svc;
+          std::string invite;
+          std::string username;
+          std::string pwd;
+          std::string dev_name;
+          std::array<uint8_t, 32> sign_pub;
+          std::array<uint8_t, 32> dh_pub;
+          int64_t now;
+        };
+        auto work = std::make_shared<RegisterWork>(RegisterWork{
+            &auth_svc_, req.invite_token(), req.username(), req.password_proof(),
+            req.device_name(), sign_pub, dh_pub, now});
+        auto fn = [work]() {
+          std::string cid;
+          auto r = work->svc->register_user_with_invite(
+              work->invite, work->username, work->pwd, work->dev_name, work->sign_pub,
+              work->dh_pub, work->now, &cid);
+          return std::make_pair(std::move(r), std::move(cid));
+        };
+        auto aw = offload_to_worker_pool(*auth_worker_pool_, std::move(fn));
+        auto pair_res = co_await std::move(aw);
         reg_res = std::move(pair_res.first);
         consumed_invite_id = std::move(pair_res.second);
       } else {
