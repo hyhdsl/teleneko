@@ -9,6 +9,7 @@
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 
 #include <algorithm>
+#include <unordered_set>
 
 #include "teleneko/server/policy/retention_policy_engine.hpp"
 #include "teleneko/shared/crypto/epoch_key_distributor.hpp"
@@ -136,7 +137,9 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
   }
 
   // Validate @mentions and @all: strictly group/channel/room only (forbidden in direct chats),
-  // plus atomic per-user per-group daily quota enforcement for @all.
+  // deduplicate mentioned principal IDs preserving order, and enforce per-user per-group
+  // daily quota for @all.
+  std::vector<std::string> dedup_mentions;
   if (!msg.mentioned_principal_ids.empty() || msg.mention_all) {
     const auto chat_res = store_.find_chat(msg.chat_id);
     if (!chat_res.ok()) {
@@ -150,6 +153,8 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
       return storage::StorageResult<uint64_t>::failure(
           ProtocolErrorCode::InvalidIdentifier, "mentioned_principal_ids exceeds maximum of 64");
     }
+    std::unordered_set<std::string> seen_mentions;
+    dedup_mentions.reserve(msg.mentioned_principal_ids.size());
     for (const auto& pid : msg.mentioned_principal_ids) {
       const auto parsed_pid = PrefixedUuidV7::parse(pid);
       if (!parsed_pid.has_value()) {
@@ -163,6 +168,9 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
       if (!parsed_pid->is_registered_user() && !parsed_pid->is_guest()) {
         return storage::StorageResult<uint64_t>::failure(
             ProtocolErrorCode::InvalidIdentifier, "mentioned principal_id must be u_* or g_*");
+      }
+      if (seen_mentions.insert(pid).second) {
+        dedup_mentions.push_back(pid);
       }
     }
     if (msg.mention_all) {
@@ -188,6 +196,9 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
 
   // Auto-populate Merkle leaf hash deterministically when caller leaves it all-zero.
   storage::TrackAMessageRecord persisted_msg = msg;
+  if (!dedup_mentions.empty()) {
+    persisted_msg.mentioned_principal_ids = std::move(dedup_mentions);
+  }
   const bool leaf_is_zero = std::all_of(
       persisted_msg.merkle_leaf_hash.begin(), persisted_msg.merkle_leaf_hash.end(),
       [](uint8_t b) { return b == 0; });
@@ -975,6 +986,9 @@ storage::StorageStatus TrackAChatService::record_audit_event(
     std::optional<std::string> target_entity_id,
     std::string metadata_json,
     int64_t now_ms) {
+  // Serialize hash-chain tip calculation and persistence across concurrent threads,
+  // updating `last_audit_hash_` only after the database commit succeeds.
+  std::lock_guard<std::mutex> lock(audit_chain_mutex_);
   storage::AuditLogRecord rec;
   rec.audit_id = PrefixedUuidV7::generate(EntityPrefix::AuditLog).str();
   rec.actor_id = std::string(actor_id);
@@ -986,7 +1000,7 @@ storage::StorageStatus TrackAChatService::record_audit_event(
   rec.prev_log_hash = last_audit_hash_;
   rec.created_at_ms = now_ms;
 
-  // Compute SHA-256 hash-chain link over canonical audit fields and update cached chain tip.
+  // Compute SHA-256 hash-chain link over canonical audit fields.
   CanonicalSerializer ser("teleneko.v1.audit.log");
   ser.write_string(rec.audit_id);
   ser.write_string(rec.actor_id);
@@ -998,9 +1012,12 @@ storage::StorageStatus TrackAChatService::record_audit_event(
   ser.write_fixed_bytes(rec.prev_log_hash);
   ser.write_i64(rec.created_at_ms);
   rec.entry_hash = shared::crypto::sha256_digest(ser.span());
-  last_audit_hash_ = rec.entry_hash;
 
-  return store_.append_audit_log(rec);
+  const auto st = store_.append_audit_log(rec);
+  if (st.ok()) {
+    last_audit_hash_ = rec.entry_hash;
+  }
+  return st;
 }
 
 }  // namespace teleneko::server::track_a
