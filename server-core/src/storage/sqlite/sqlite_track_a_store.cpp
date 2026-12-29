@@ -129,8 +129,8 @@ StorageResult<ServerPolicyRecord> SqliteTrackAStore::get_policy() {
   StmtGuard g;
   const char* sql =
       "SELECT guest_enabled, guest_ttl_sec, default_retention_days, max_retention_days, "
-      "active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit "
-      "FROM server_policies WHERE policy_id = 1";
+      "active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit, "
+      "self_recall_window_sec FROM server_policies WHERE policy_id = 1";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<ServerPolicyRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -146,6 +146,7 @@ StorageResult<ServerPolicyRecord> SqliteTrackAStore::get_policy() {
   rec.active_tak_pub = col_fixed_blob<32>(g.stmt, 5);
   rec.updated_at_ms = sqlite3_column_int64(g.stmt, 6);
   rec.mention_all_daily_limit = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 7));
+  rec.self_recall_window_sec = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 8));
   return StorageResult<ServerPolicyRecord>::success(std::move(rec));
 }
 
@@ -154,13 +155,15 @@ StorageStatus SqliteTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   StmtGuard g;
   const char* sql =
       "INSERT INTO server_policies (policy_id, guest_enabled, guest_ttl_sec, default_retention_days, "
-      "max_retention_days, active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit) "
-      "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?) "
+      "max_retention_days, active_audit_key_version, active_tak_pub, updated_at_ms, "
+      "mention_all_daily_limit, self_recall_window_sec) "
+      "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
       "ON CONFLICT(policy_id) DO UPDATE SET "
       "guest_enabled=excluded.guest_enabled, guest_ttl_sec=excluded.guest_ttl_sec, "
       "default_retention_days=excluded.default_retention_days, max_retention_days=excluded.max_retention_days, "
       "active_audit_key_version=excluded.active_audit_key_version, active_tak_pub=excluded.active_tak_pub, "
-      "updated_at_ms=excluded.updated_at_ms, mention_all_daily_limit=excluded.mention_all_daily_limit";
+      "updated_at_ms=excluded.updated_at_ms, mention_all_daily_limit=excluded.mention_all_daily_limit, "
+      "self_recall_window_sec=excluded.self_recall_window_sec";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -172,6 +175,7 @@ StorageStatus SqliteTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   bind_blob(g.stmt, 6, p.active_tak_pub.data(), p.active_tak_pub.size());
   sqlite3_bind_int64(g.stmt, 7, p.updated_at_ms);
   sqlite3_bind_int64(g.stmt, 8, p.mention_all_daily_limit);
+  sqlite3_bind_int64(g.stmt, 9, p.self_recall_window_sec);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -730,7 +734,8 @@ StorageResult<std::pair<std::string, int64_t>> SqliteTrackAStore::find_message_s
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
   const char* sql =
-      "SELECT sender_id, created_at_ms FROM messages WHERE chat_id = ? AND message_id = ?";
+      "SELECT sender_id, created_at_ms FROM messages "
+      "WHERE chat_id = ? AND message_id = ? AND is_recalled = 0";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<std::pair<std::string, int64_t>>::failure(
         ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -1004,9 +1009,11 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_vie
       "m.created_at_ms, m.is_recalled, m.ciphertext, m.content_nonce, m.wrapped_dek_group, "
       "m.group_wrap_nonce, m.wrapped_dek_audit, m.audit_key_version, m.sig_sender, m.merkle_leaf_hash, "
       "r.recall_event_id, r.actor_id, r.actor_role, r.reason_code, r.recalled_at_ms, r.tombstone_sig, r.tombstone_leaf_hash, "
-      "m.reply_to_message_id, m.mentioned_principal_ids_json, m.mention_all "
+      "m.reply_to_message_id, m.mentioned_principal_ids_json, m.mention_all, "
+      "CASE WHEN m.reply_to_message_id IS NOT NULL AND (p.message_id IS NULL OR p.is_recalled = 1) THEN 1 ELSE 0 END "
       "FROM messages m "
       "LEFT JOIN recall_events r ON r.target_message_id = m.message_id "
+      "LEFT JOIN messages p ON p.message_id = m.reply_to_message_id "
       "WHERE m.chat_id = ? AND m.chat_seq > ? AND m.created_at_ms >= ? "
       "ORDER BY m.chat_seq ASC LIMIT ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &q.stmt, nullptr) != SQLITE_OK) {
@@ -1056,6 +1063,7 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_vie
       }
     }
     m.mention_all = sqlite3_column_int(q.stmt, 25) != 0;
+    m.reply_target_recalled = sqlite3_column_int(q.stmt, 26) != 0;
 
     if (!m.is_recalled) {
       m.ciphertext = col_blob(q.stmt, 8);

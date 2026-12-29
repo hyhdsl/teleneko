@@ -134,6 +134,7 @@ struct PolicySetOptions {
   std::optional<uint32_t> default_retention_days;  ///< Optional global default retention window.
   std::optional<uint32_t> max_retention_days;      ///< Optional global maximum retention ceiling.
   std::optional<uint32_t> mention_all_daily_limit; ///< Optional per-user per-group daily `@all` limit (`0` disables).
+  std::optional<uint32_t> self_recall_window_sec;  ///< Optional member self-recall window in seconds (`0` disables; default 120).
 };
 
 // --- audit subcommands ---
