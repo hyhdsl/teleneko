@@ -1,0 +1,930 @@
+/**
+ * @file client_app_engine_extensions.cpp
+ * @brief Control-plane extras, Track A governance/media/Merkle/GPG, and Track B Double Ratchet
+ *        session lifecycle methods for `ClientAppEngine`.
+ */
+
+#include <sodium.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+
+#include "control_frames.pb.h"
+#include "media_frames.pb.h"
+#include "teleneko/client/session/client_app_engine.hpp"
+#include "teleneko/shared/crypto/aead_cipher.hpp"
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
+#include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "track_a_frames.pb.h"
+#include "track_b_frames.pb.h"
+
+namespace teleneko::client::session {
+
+namespace {
+
+using shared::crypto::AuditPolicyConfig;
+using shared::crypto::AuditPolicyMode;
+using shared::crypto::AuditorPublicKey;
+using shared::crypto::Ed25519KeyPair;
+using shared::crypto::SecureByteBuffer;
+using shared::crypto::X25519KeyPair;
+using shared::crypto::XChaCha20Poly1305Cipher;
+using shared::identity::EntityPrefix;
+using shared::identity::PrefixedUuidV7;
+using shared::protocol::FrameMsgType;
+using shared::protocol::FrameTrack;
+using shared::protocol::MediaAttachment;
+using shared::protocol::MessageContentCodec;
+using shared::protocol::ProtocolErrorCode;
+
+constexpr size_t kMaxSingleUploadMediaBytes = 7U * 1024U * 1024U;
+constexpr uint32_t kMediaDownloadChunkBytes = 256U * 1024U;
+constexpr std::string_view kMediaFileAad = "teleneko.v1.media.file";
+constexpr std::string_view kTrackBRootSalt = "teleneko.v1.track_b.root";
+
+int64_t now_utc_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+template <typename ProtoMsg>
+std::vector<uint8_t> serialize_proto(const ProtoMsg& msg) {
+  std::string wire;
+  if (!msg.SerializeToString(&wire)) return {};
+  return std::vector<uint8_t>(wire.begin(), wire.end());
+}
+
+template <typename ProtoMsg>
+bool parse_proto(const std::vector<uint8_t>& bytes, ProtoMsg& out) {
+  return out.ParseFromArray(bytes.data(), static_cast<int>(bytes.size()));
+}
+
+SecureByteBuffer derive_ed25519_sk(const std::array<uint8_t, 32>& seed,
+                                   std::array<uint8_t, 32>& out_pk) {
+  if (sodium_init() < 0) return SecureByteBuffer{};
+  SecureByteBuffer sk(Ed25519KeyPair::kSecretKeyBytes);
+  if (crypto_sign_ed25519_seed_keypair(out_pk.data(), sk.data(), seed.data()) != 0) {
+    return SecureByteBuffer{};
+  }
+  return sk;
+}
+
+ChatPolicyView policy_from_proto(const teleneko::proto::track_a::ChatPolicyPayload& p) {
+  ChatPolicyView v;
+  if (p.has_retention_days_override()) v.retention_days_override = p.retention_days_override();
+  v.slow_mode_max_msgs_per_min = p.slow_mode_max_msgs_per_min();
+  if (p.has_mention_all_daily_limit_override()) {
+    v.mention_all_daily_limit_override = p.mention_all_daily_limit_override();
+  }
+  if (p.has_allow_guests_override()) v.allow_guests_override = p.allow_guests_override();
+  v.allow_media_upload = p.allow_media_upload();
+  v.allow_member_invite = p.allow_member_invite();
+  v.extra_policy_json = p.extra_policy_json();
+  return v;
+}
+
+}  // namespace
+
+// ============================================================================
+// Control Plane Completeness
+// ============================================================================
+
+EngineResult<AuthSessionInfo> ClientAppEngine::login_as_guest(
+    const std::string& display_name,
+    std::chrono::milliseconds timeout) {
+  teleneko::proto::control::GuestLeaseRequest req;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    ensure_device_keys_locked();
+    req.set_display_name(display_name);
+    req.set_ephemeral_ed25519_pub(device_sign_pub_.data(), device_sign_pub_.size());
+  }
+
+  const auto rpc = send_rpc_frame(FrameTrack::Control, FrameMsgType::ControlGuestLeaseRequest,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<AuthSessionInfo>::failure(rpc.code, rpc.error);
+
+  teleneko::proto::control::GuestLeaseResponse resp;
+  if (!parse_proto(rpc.value->payload, resp)) {
+    return EngineResult<AuthSessionInfo>::failure(ProtocolErrorCode::BadFrameHeader,
+                                                  "malformed GuestLeaseResponse");
+  }
+
+  AuditPolicyConfig policy;
+  policy.mode = shared::crypto::parse_audit_policy_mode(resp.audit_policy_mode())
+                    .value_or(AuditPolicyMode::Single);
+  if (resp.active_audit_auditors_size() > 0) {
+    for (const auto& a : resp.active_audit_auditors()) {
+      if (a.tak_x25519_pub().size() != 32U) continue;
+      AuditorPublicKey apk;
+      apk.auditor_id = a.auditor_id();
+      std::memcpy(apk.public_key.data(), a.tak_x25519_pub().data(), 32U);
+      policy.auditors.push_back(std::move(apk));
+    }
+  } else if (resp.active_tak_x25519_pub().size() == 32U) {
+    AuditorPublicKey apk;
+    apk.auditor_id = "default";
+    std::memcpy(apk.public_key.data(), resp.active_tak_x25519_pub().data(), 32U);
+    policy.auditors.push_back(std::move(apk));
+  }
+
+  AuthSessionInfo info;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    authenticated_ = true;
+    is_guest_ = true;
+    has_authenticated_once_ = false;  // Guests do not retain password credentials for re-auth.
+    user_id_ = resp.guest_id();
+    username_ = display_name;
+    device_id_.clear();
+    device_name_ = "guest";
+    active_audit_key_version_ = resp.active_audit_key_version();
+    if (shared::crypto::validate_audit_policy_config(policy)) {
+      active_audit_policy_ = std::move(policy);
+    }
+    last_status_message_ = "authenticated as guest";
+
+    info.user_id = user_id_;
+    info.username = username_;
+    info.is_guest = true;
+    info.guest_expires_at_ms = resp.expires_at_ms();
+    info.active_audit_key_version = active_audit_key_version_;
+    info.audit_policy_mode = active_audit_policy_.mode;
+    info.auditor_count = active_audit_policy_.auditors.size();
+  }
+  notify_ui();
+  return EngineResult<AuthSessionInfo>::success(std::move(info));
+}
+
+EngineResult<UserDeviceDirectoryView> ClientAppEngine::lookup_user_devices(
+    const std::string& user_id,
+    const std::string& username,
+    std::chrono::milliseconds timeout) {
+  teleneko::proto::control::UserDeviceLookupRequest req;
+  req.set_user_id(user_id);
+  req.set_username(username);
+  const auto rpc = send_rpc_frame(FrameTrack::Control, FrameMsgType::ControlLookupUserDevices,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<UserDeviceDirectoryView>::failure(rpc.code, rpc.error);
+
+  teleneko::proto::control::UserDeviceLookupResponse resp;
+  if (!parse_proto(rpc.value->payload, resp)) {
+    return EngineResult<UserDeviceDirectoryView>::failure(ProtocolErrorCode::BadFrameHeader,
+                                                          "malformed UserDeviceLookupResponse");
+  }
+
+  UserDeviceDirectoryView out;
+  out.user_id = resp.user_id();
+  out.username = resp.username();
+  out.devices.reserve(static_cast<size_t>(resp.devices_size()));
+  for (const auto& d : resp.devices()) {
+    UserDeviceView dv;
+    dv.device_id = d.device_id();
+    dv.device_name = d.device_name();
+    if (d.sign_ed25519_pub().size() == 32U) {
+      std::memcpy(dv.sign_ed25519_pub.data(), d.sign_ed25519_pub().data(), 32U);
+    }
+    if (d.dh_x25519_pub().size() == 32U) {
+      std::memcpy(dv.dh_x25519_pub.data(), d.dh_x25519_pub().data(), 32U);
+    }
+    dv.is_online = d.is_online();
+    dv.last_seen_ms = d.last_seen_ms();
+    dv.created_at_ms = d.created_at_ms();
+    out.devices.push_back(std::move(dv));
+  }
+  return EngineResult<UserDeviceDirectoryView>::success(std::move(out));
+}
+
+EngineResult<EmptyOk> ClientAppEngine::revoke_device(const std::string& target_device_id,
+                                                     const std::string& totp_code,
+                                                     std::chrono::milliseconds timeout) {
+  teleneko::proto::control::DeviceRevokeRequest req;
+  req.set_target_device_id(target_device_id);
+  req.set_totp_code(totp_code);
+  const auto rpc = send_rpc_frame(FrameTrack::Control, FrameMsgType::ControlDeviceRevoke,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<EmptyOk> ClientAppEngine::change_password(const std::string& current_password,
+                                                       const std::string& new_password,
+                                                       const std::string& totp_code,
+                                                       std::chrono::milliseconds timeout) {
+  teleneko::proto::control::ChangePasswordRequest req;
+  req.set_current_password_proof(current_password);
+  req.set_new_password_proof(new_password);
+  req.set_totp_code(totp_code);
+  const auto rpc = send_rpc_frame(FrameTrack::Control, FrameMsgType::ControlChangePassword,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (stored_creds_.valid) {
+      stored_creds_.password = new_password;
+    }
+  }
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+// ============================================================================
+// Track A Governance, Forwarding, Media CAS, Merkle & GPG
+// ============================================================================
+
+EngineResult<EmptyOk> ClientAppEngine::set_member_role(const std::string& chat_id,
+                                                       const std::string& target_principal_id,
+                                                       const std::string& new_role,
+                                                       std::chrono::milliseconds timeout) {
+  teleneko::proto::track_a::SetMemberRoleRequest req;
+  req.set_chat_id(chat_id);
+  req.set_target_principal_id(target_principal_id);
+  req.set_new_role(new_role);
+  const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackASetMemberRole,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<EmptyOk> ClientAppEngine::transfer_ownership(const std::string& chat_id,
+                                                          const std::string& target_user_id,
+                                                          std::chrono::milliseconds timeout) {
+  teleneko::proto::track_a::TransferOwnershipRequest req;
+  req.set_chat_id(chat_id);
+  req.set_target_user_id(target_user_id);
+  const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackATransferOwnership,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  (void)refresh_chats(timeout);
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<EmptyOk> ClientAppEngine::mute_member(const std::string& chat_id,
+                                                   const std::string& target_principal_id,
+                                                   int64_t muted_until_ms,
+                                                   std::chrono::milliseconds timeout) {
+  teleneko::proto::track_a::MuteMemberRequest req;
+  req.set_chat_id(chat_id);
+  req.set_target_principal_id(target_principal_id);
+  req.set_muted_until_ms(muted_until_ms);
+  const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAMuteMember,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<EmptyOk> ClientAppEngine::set_chat_mute(const std::string& chat_id,
+                                                     int64_t muted_until_ms,
+                                                     std::chrono::milliseconds timeout) {
+  teleneko::proto::track_a::SetChatMuteRequest req;
+  req.set_chat_id(chat_id);
+  req.set_muted_until_ms(muted_until_ms);
+  const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackASetChatMute,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto it = chats_.find(chat_id);
+    if (it != chats_.end()) {
+      it->second.notifications_muted_until_ms = muted_until_ms;
+    }
+  }
+  notify_ui();
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<EmptyOk> ClientAppEngine::set_slow_mode(const std::string& chat_id,
+                                                     uint32_t max_msgs_per_min,
+                                                     std::chrono::milliseconds timeout) {
+  teleneko::proto::track_a::SetSlowModeRequest req;
+  req.set_chat_id(chat_id);
+  req.set_max_msgs_per_min(max_msgs_per_min);
+  const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackASetSlowMode,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto it = chats_.find(chat_id);
+    if (it != chats_.end()) {
+      it->second.slow_mode_max_msgs_per_min = max_msgs_per_min;
+    }
+  }
+  notify_ui();
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<ChatPolicyView> ClientAppEngine::update_chat_policy(
+    const std::string& chat_id,
+    const ChatPolicyUpdateInput& update,
+    std::chrono::milliseconds timeout) {
+  teleneko::proto::track_a::UpdateChatPolicyRequest req;
+  req.set_chat_id(chat_id);
+  if (update.retention_days_override.has_value()) {
+    req.set_retention_days_override(*update.retention_days_override);
+  }
+  req.set_reset_retention_days_override(update.reset_retention_days_override);
+  if (update.slow_mode_max_msgs_per_min.has_value()) {
+    req.set_slow_mode_max_msgs_per_min(*update.slow_mode_max_msgs_per_min);
+  }
+  if (update.mention_all_daily_limit_override.has_value()) {
+    req.set_mention_all_daily_limit_override(*update.mention_all_daily_limit_override);
+  }
+  req.set_reset_mention_all_daily_limit_override(update.reset_mention_all_daily_limit_override);
+  if (update.allow_guests_override.has_value()) {
+    req.set_allow_guests_override(*update.allow_guests_override);
+  }
+  req.set_reset_allow_guests_override(update.reset_allow_guests_override);
+  if (update.allow_media_upload.has_value()) {
+    req.set_allow_media_upload(*update.allow_media_upload);
+  }
+  if (update.allow_member_invite.has_value()) {
+    req.set_allow_member_invite(*update.allow_member_invite);
+  }
+  if (update.extra_policy_json.has_value()) {
+    req.set_extra_policy_json(*update.extra_policy_json);
+  }
+
+  const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAUpdateChatPolicy,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<ChatPolicyView>::failure(rpc.code, rpc.error);
+
+  teleneko::proto::track_a::UpdateChatPolicyResponse resp;
+  if (!parse_proto(rpc.value->payload, resp)) {
+    return EngineResult<ChatPolicyView>::failure(ProtocolErrorCode::BadFrameHeader,
+                                                 "malformed UpdateChatPolicyResponse");
+  }
+  (void)refresh_chats(timeout);
+  return EngineResult<ChatPolicyView>::success(policy_from_proto(resp.policy()));
+}
+
+EngineResult<EmptyOk> ClientAppEngine::set_announcement(
+    const std::string& chat_id,
+    const std::vector<uint8_t>& announcement_blob,
+    const std::vector<uint8_t>& announcement_sig,
+    std::chrono::milliseconds timeout) {
+  teleneko::proto::track_a::AnnouncementSetRequest req;
+  req.set_chat_id(chat_id);
+  req.set_announcement_id(PrefixedUuidV7::generate(EntityPrefix::Message).str());
+  req.set_announcement_blob(announcement_blob.data(), announcement_blob.size());
+  if (!announcement_sig.empty()) {
+    req.set_announcement_sig(announcement_sig.data(), announcement_sig.size());
+  }
+  const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAAnnouncementSet,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<SendMessageResult> ClientAppEngine::forward_track_a_message(
+    const std::string& from_chat_id,
+    const std::string& message_id,
+    const std::string& to_chat_id,
+    std::string_view origin_sender_hint,
+    std::chrono::milliseconds timeout) {
+  const auto orig = message_index_.find_message(from_chat_id, message_id);
+  if (!orig.has_value() || orig->is_recalled || !orig->decrypted_ok) {
+    return EngineResult<SendMessageResult>::failure(
+        ProtocolErrorCode::NotFound, "source message not found or not decrypted in local cache");
+  }
+  const auto fwd = MessageContentCodec::build_forwarded_content(
+      orig->content,
+      origin_sender_hint.empty() ? std::string_view(orig->sender_id) : origin_sender_hint,
+      orig->created_at_ms, now_utc_ms());
+  if (!fwd.has_value()) {
+    return EngineResult<SendMessageResult>::failure(ProtocolErrorCode::BadFrameHeader,
+                                                    "failed to build forwarded message payload");
+  }
+  return send_track_a_message(to_chat_id, *fwd, timeout);
+}
+
+EngineResult<MediaAttachment> ClientAppEngine::upload_track_a_media(
+    const std::string& chat_id,
+    std::span<const uint8_t> plaintext_bytes,
+    const std::string& filename,
+    const std::string& mime_type,
+    uint32_t width,
+    uint32_t height,
+    std::chrono::milliseconds timeout) {
+  if (plaintext_bytes.empty()) {
+    return EngineResult<MediaAttachment>::failure(ProtocolErrorCode::BadFrameHeader,
+                                                  "cannot upload empty media payload");
+  }
+  if (sodium_init() < 0) {
+    return EngineResult<MediaAttachment>::failure(ProtocolErrorCode::InternalError,
+                                                  "libsodium init failed");
+  }
+
+  uint64_t epoch = 1;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto it = chats_.find(chat_id);
+    if (it != chats_.end()) epoch = it->second.current_epoch;
+  }
+
+  std::array<uint8_t, 32> file_key{};
+  randombytes_buf(file_key.data(), file_key.size());
+  const auto file_nonce = XChaCha20Poly1305Cipher::generate_nonce();
+  const std::span<const uint8_t> aad(reinterpret_cast<const uint8_t*>(kMediaFileAad.data()),
+                                     kMediaFileAad.size());
+  const auto ciphertext =
+      XChaCha20Poly1305Cipher::encrypt(file_key, file_nonce, plaintext_bytes, aad);
+  if (!ciphertext.has_value()) {
+    sodium_memzero(file_key.data(), file_key.size());
+    return EngineResult<MediaAttachment>::failure(ProtocolErrorCode::InternalError,
+                                                  "XChaCha20-Poly1305 media encryption failed");
+  }
+
+  const std::string sha256_hex = shared::crypto::sha256_hex(*ciphertext);
+  const uint64_t total_size = static_cast<uint64_t>(ciphertext->size());
+  if (total_size > kMaxSingleUploadMediaBytes) {
+    sodium_memzero(file_key.data(), file_key.size());
+    return EngineResult<MediaAttachment>::failure(
+        ProtocolErrorCode::PayloadTooLarge,
+        "encrypted media blob exceeds 7 MiB Track A CAS frame limit");
+  }
+
+  teleneko::proto::media::MediaUploadChunkRequest req;
+  req.set_chat_id(chat_id);
+  req.set_epoch(epoch);
+  req.set_sha256_hex(sha256_hex);
+  req.set_total_size_bytes(total_size);
+  req.set_chunk_offset(0);
+  req.set_chunk_data(ciphertext->data(), ciphertext->size());
+  req.set_mime_hint(mime_type);
+
+  const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAMediaUploadChunk,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) {
+    sodium_memzero(file_key.data(), file_key.size());
+    return EngineResult<MediaAttachment>::failure(rpc.code, rpc.error);
+  }
+  teleneko::proto::media::MediaUploadChunkAck ack;
+  if (!parse_proto(rpc.value->payload, ack) || ack.sha256_hex() != sha256_hex) {
+    sodium_memzero(file_key.data(), file_key.size());
+    return EngineResult<MediaAttachment>::failure(ProtocolErrorCode::InvalidSignature,
+                                                  "MediaUploadChunkAck SHA-256 mismatch");
+  }
+
+  MediaAttachment att;
+  att.sha256_hex = sha256_hex;
+  att.file_key = file_key;
+  att.file_nonce = file_nonce;
+  att.filename = filename;
+  att.mime_type = mime_type;
+  att.size_bytes = static_cast<uint64_t>(plaintext_bytes.size());
+  att.width = width;
+  att.height = height;
+  sodium_memzero(file_key.data(), file_key.size());
+  return EngineResult<MediaAttachment>::success(std::move(att));
+}
+
+EngineResult<SecureByteBuffer> ClientAppEngine::download_track_a_media(
+    const std::string& chat_id,
+    const MediaAttachment& attachment,
+    std::chrono::milliseconds timeout) {
+  std::vector<uint8_t> ciphertext;
+  uint64_t offset = 0;
+  bool done = false;
+
+  while (!done) {
+    teleneko::proto::media::MediaDownloadRequest req;
+    req.set_chat_id(chat_id);
+    req.set_sha256_hex(attachment.sha256_hex);
+    req.set_offset(offset);
+    req.set_max_bytes(kMediaDownloadChunkBytes);
+
+    const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAMediaDownloadRequest,
+                                    serialize_proto(req), timeout);
+    if (!rpc.ok) return EngineResult<SecureByteBuffer>::failure(rpc.code, rpc.error);
+
+    teleneko::proto::media::MediaDownloadChunkResponse resp;
+    if (!parse_proto(rpc.value->payload, resp)) {
+      return EngineResult<SecureByteBuffer>::failure(ProtocolErrorCode::BadFrameHeader,
+                                                     "malformed MediaDownloadChunkResponse");
+    }
+    const auto& chunk = resp.chunk_data();
+    ciphertext.insert(ciphertext.end(), chunk.begin(), chunk.end());
+    offset += static_cast<uint64_t>(chunk.size());
+    done = resp.is_final_chunk() || chunk.empty();
+  }
+
+  if (shared::crypto::sha256_hex(ciphertext) != attachment.sha256_hex) {
+    return EngineResult<SecureByteBuffer>::failure(ProtocolErrorCode::InvalidSignature,
+                                                   "downloaded CAS blob SHA-256 mismatch");
+  }
+
+  const std::span<const uint8_t> aad(reinterpret_cast<const uint8_t*>(kMediaFileAad.data()),
+                                     kMediaFileAad.size());
+  auto plain = XChaCha20Poly1305Cipher::decrypt(attachment.file_key, attachment.file_nonce,
+                                                ciphertext, aad);
+  if (!plain.has_value()) {
+    return EngineResult<SecureByteBuffer>::failure(ProtocolErrorCode::InvalidSignature,
+                                                   "E2EE media decryption failed");
+  }
+  return EngineResult<SecureByteBuffer>::success(std::move(*plain));
+}
+
+EngineResult<state::ClientCheckpointView> ClientAppEngine::verify_chat_checkpoint(
+    const std::string& chat_id,
+    std::chrono::milliseconds timeout) {
+  teleneko::proto::track_a::CheckpointFetchRequest req;
+  req.set_chat_id(chat_id);
+  const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackACheckpointFetch,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<state::ClientCheckpointView>::failure(rpc.code, rpc.error);
+
+  teleneko::proto::track_a::MerkleCheckpointPayload resp;
+  if (!parse_proto(rpc.value->payload, resp)) {
+    return EngineResult<state::ClientCheckpointView>::failure(ProtocolErrorCode::BadFrameHeader,
+                                                              "malformed MerkleCheckpointPayload");
+  }
+  if (resp.prev_checkpoint_hash().size() != 32U || resp.merkle_root().size() != 32U ||
+      resp.server_sig().size() != 64U) {
+    return EngineResult<state::ClientCheckpointView>::failure(ProtocolErrorCode::InvalidSignature,
+                                                              "invalid checkpoint digest/sig size");
+  }
+
+  state::ClientCheckpointView view;
+  view.chat_id = resp.chat_id();
+  view.checkpoint_seq = resp.checkpoint_seq();
+  view.epoch = resp.epoch();
+  view.range_start_seq = resp.range_start_seq();
+  view.range_end_seq = resp.range_end_seq();
+  std::memcpy(view.prev_checkpoint_hash.data(), resp.prev_checkpoint_hash().data(), 32U);
+  std::memcpy(view.merkle_root.data(), resp.merkle_root().data(), 32U);
+  std::memcpy(view.server_sig.data(), resp.server_sig().data(), 64U);
+  view.created_at_ms = resp.created_at_ms();
+
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  const state::MerkleCheckpointVerifier verifier(server_checkpoint_pub_);
+  std::optional<state::ClientCheckpointView> prev;
+  if (const auto it = verified_checkpoints_.find(chat_id); it != verified_checkpoints_.end()) {
+    if (view.checkpoint_seq == it->second.checkpoint_seq + 1U) {
+      prev = it->second;
+    } else if (view.checkpoint_seq < it->second.checkpoint_seq) {
+      return EngineResult<state::ClientCheckpointView>::failure(
+          ProtocolErrorCode::InvalidSignature, "server checkpoint rollback detected");
+    }
+  }
+  if (!verifier.verify_checkpoint(view, prev)) {
+    return EngineResult<state::ClientCheckpointView>::failure(
+        ProtocolErrorCode::InvalidSignature, "Merkle checkpoint signature or hash-chain invalid");
+  }
+  verified_checkpoints_[chat_id] = view;
+  return EngineResult<state::ClientCheckpointView>::success(std::move(view));
+}
+
+EngineResult<crypto::GpgVerifyResult> ClientAppEngine::verify_message_gpg_signature(
+    const std::string& sender_user_id,
+    const shared::protocol::StructuredMessageContent& content,
+    std::chrono::milliseconds timeout) {
+  const auto prof = get_profile(sender_user_id, "", timeout);
+  if (!prof.ok) return EngineResult<crypto::GpgVerifyResult>::failure(prof.code, prof.error);
+  const auto res = crypto::GpgDetachedSigner::verify_message_content(
+      content, prof.value->gpg_public_key_armored, prof.value->gpg_key_fingerprint);
+  return EngineResult<crypto::GpgVerifyResult>::success(res);
+}
+
+// ============================================================================
+// Track B (1:1 Online-Only, Device-Bound, RAM-Only Burn-After-Read)
+// ============================================================================
+
+EngineResult<std::string> ClientAppEngine::initiate_track_b_session(
+    const std::string& peer_user_id,
+    const std::string& peer_device_id,
+    std::chrono::milliseconds timeout) {
+  const std::string session_id = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
+  const int64_t created_at_ms = now_utc_ms();
+
+  teleneko::proto::track_b::SessionBindOffer offer;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!authenticated_ || is_guest_ || device_id_.empty()) {
+      return EngineResult<std::string>::failure(
+          ProtocolErrorCode::TrackBGuestForbidden,
+          "Track B requires an authenticated registered user device");
+    }
+    auto eph = X25519KeyPair::generate();
+    std::array<uint8_t, 32> pk_tmp{};
+    const auto ed_sk = derive_ed25519_sk(device_sign_seed_, pk_tmp);
+    const auto pre = shared::crypto::canonical_track_b_bind_offer_payload(
+        session_id, user_id_, device_id_, peer_user_id, peer_device_id, eph.public_key,
+        created_at_ms);
+    const auto sig = shared::crypto::ed25519_sign(pre, ed_sk);
+    if (!sig.has_value()) {
+      return EngineResult<std::string>::failure(ProtocolErrorCode::InternalError,
+                                                "failed to sign Track B SessionBindOffer");
+    }
+
+    offer.set_session_id(session_id);
+    offer.set_initiator_user_id(user_id_);
+    offer.set_initiator_device_id(device_id_);
+    offer.set_peer_user_id(peer_user_id);
+    offer.set_peer_device_id(peer_device_id);
+    offer.set_ephemeral_x25519_pub(eph.public_key.data(), eph.public_key.size());
+    offer.set_created_at_ms(created_at_ms);
+    offer.set_bind_sig(sig->data(), sig->size());
+
+    track_b_pending_offers_.emplace(
+        session_id, PendingTrackBOffer{session_id, peer_user_id, peer_device_id, std::move(eph)});
+  }
+
+  const auto rpc = send_rpc_frame(FrameTrack::TrackB, FrameMsgType::TrackBSessionOffer,
+                                  serialize_proto(offer), timeout);
+  if (!rpc.ok) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    track_b_pending_offers_.erase(session_id);
+    return EngineResult<std::string>::failure(rpc.code, rpc.error);
+  }
+  notify_ui();
+  return EngineResult<std::string>::success(session_id);
+}
+
+EngineResult<EmptyOk> ClientAppEngine::accept_track_b_session(
+    const std::string& session_id,
+    std::chrono::milliseconds timeout) {
+  const int64_t accepted_at_ms = now_utc_ms();
+  teleneko::proto::track_b::SessionBindAccept accept;
+
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!authenticated_ || is_guest_ || device_id_.empty()) {
+      return EngineResult<EmptyOk>::failure(
+          ProtocolErrorCode::TrackBGuestForbidden,
+          "Track B requires an authenticated registered user device");
+    }
+    const auto it = track_b_incoming_offers_.find(session_id);
+    if (it == track_b_incoming_offers_.end()) {
+      return EngineResult<EmptyOk>::failure(ProtocolErrorCode::NotFound,
+                                            "no pending incoming Track B offer for session_id");
+    }
+    const IncomingTrackBOffer inc = it->second;
+
+    auto resp_eph = X25519KeyPair::generate();
+    const auto shared_dh =
+        shared::crypto::x25519_shared_secret(resp_eph.secret_key, inc.initiator_ephemeral_pub);
+    if (!shared_dh.has_value()) {
+      return EngineResult<EmptyOk>::failure(ProtocolErrorCode::InvalidSignature,
+                                            "Track B X25519 key agreement failed");
+    }
+    const auto root_key = shared::crypto::hkdf_sha256(
+        shared_dh->span(),
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kTrackBRootSalt.data()),
+                                 kTrackBRootSalt.size()),
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(session_id.data()),
+                                 session_id.size()),
+        32U);
+    if (!root_key.has_value()) {
+      return EngineResult<EmptyOk>::failure(ProtocolErrorCode::InternalError,
+                                            "Track B root key derivation failed");
+    }
+
+    const auto resp_pub = resp_eph.public_key;
+    auto ratchet = crypto::TrackBDoubleRatchetSession::create_responder(
+        session_id, user_id_, device_id_, inc.initiator_user_id, inc.initiator_device_id,
+        SecureByteBuffer(root_key->span()), std::move(resp_eph));
+    if (!ratchet.has_value()) {
+      return EngineResult<EmptyOk>::failure(ProtocolErrorCode::InternalError,
+                                            "failed to initialize Track B responder ratchet");
+    }
+
+    std::array<uint8_t, 32> pk_tmp{};
+    const auto ed_sk = derive_ed25519_sk(device_sign_seed_, pk_tmp);
+    const auto pre = shared::crypto::canonical_track_b_bind_accept_payload(
+        session_id, user_id_, device_id_, resp_pub, accepted_at_ms);
+    const auto sig = shared::crypto::ed25519_sign(pre, ed_sk);
+    if (!sig.has_value()) {
+      return EngineResult<EmptyOk>::failure(ProtocolErrorCode::InternalError,
+                                            "failed to sign Track B SessionBindAccept");
+    }
+
+    accept.set_session_id(session_id);
+    accept.set_peer_user_id(user_id_);
+    accept.set_peer_device_id(device_id_);
+    accept.set_ephemeral_x25519_pub(resp_pub.data(), resp_pub.size());
+    accept.set_accepted_at_ms(accepted_at_ms);
+    accept.set_bind_sig(sig->data(), sig->size());
+
+    track_b_incoming_offers_.erase(it);
+    track_b_sessions_.emplace(
+        session_id, ActiveTrackBSessionEntry{session_id, inc.initiator_user_id,
+                                             inc.initiator_device_id, false, std::move(*ratchet),
+                                             {}});
+  }
+
+  const auto rpc = send_rpc_frame(FrameTrack::TrackB, FrameMsgType::TrackBSessionAccept,
+                                  serialize_proto(accept), timeout);
+  if (!rpc.ok) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    track_b_sessions_.erase(session_id);
+    return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  }
+  notify_ui();
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<uint32_t> ClientAppEngine::send_track_b_message(
+    const std::string& session_id,
+    std::span<const uint8_t> plaintext,
+    uint32_t burn_after_read_sec,
+    std::chrono::milliseconds timeout) {
+  teleneko::proto::track_b::RatchetMessageFrame frame;
+  uint32_t msg_num = 0;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto it = track_b_sessions_.find(session_id);
+    if (it == track_b_sessions_.end()) {
+      return EngineResult<uint32_t>::failure(ProtocolErrorCode::NotFound,
+                                             "Track B session is not active");
+    }
+    const auto pkt = it->second.ratchet.encrypt_message(plaintext, burn_after_read_sec);
+    if (!pkt.has_value()) {
+      return EngineResult<uint32_t>::failure(ProtocolErrorCode::InternalError,
+                                             "Track B Double Ratchet encryption failed");
+    }
+    msg_num = pkt->msg_num;
+    frame.set_session_id(pkt->session_id);
+    frame.set_ratchet_dh_pub(pkt->dh_pub.data(), pkt->dh_pub.size());
+    frame.set_prev_chain_len(0);
+    frame.set_msg_num(pkt->msg_num);
+    frame.set_nonce(pkt->nonce.data(), pkt->nonce.size());
+    frame.set_ciphertext(pkt->ciphertext.data(), pkt->ciphertext.size());
+    frame.set_burn_after_read_sec(pkt->burn_after_read_sec);
+  }
+
+  const auto rpc = send_rpc_frame(FrameTrack::TrackB, FrameMsgType::TrackBRatchetMessage,
+                                  serialize_proto(frame), timeout);
+  if (!rpc.ok) return EngineResult<uint32_t>::failure(rpc.code, rpc.error);
+  return EngineResult<uint32_t>::success(msg_num);
+}
+
+EngineResult<SecureByteBuffer> ClientAppEngine::read_and_burn_track_b_message(
+    const std::string& session_id,
+    uint64_t volatile_id) {
+  const int64_t now_ms = now_utc_ms();
+  uint32_t msg_num = 0;
+  std::optional<SecureByteBuffer> plain;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto it = track_b_sessions_.find(session_id);
+    if (it == track_b_sessions_.end()) {
+      return EngineResult<SecureByteBuffer>::failure(ProtocolErrorCode::NotFound,
+                                                     "Track B session not found");
+    }
+    plain = it->second.ratchet.read_and_burn(volatile_id, now_ms);
+    auto& notices = it->second.unread_notices;
+    for (auto nit = notices.begin(); nit != notices.end(); ++nit) {
+      if (nit->volatile_id == volatile_id) {
+        msg_num = nit->msg_num;
+        notices.erase(nit);
+        break;
+      }
+    }
+  }
+  if (!plain.has_value()) {
+    return EngineResult<SecureByteBuffer>::failure(ProtocolErrorCode::NotFound,
+                                                   "Track B message already burned or expired");
+  }
+
+  // Relay burn-after-read acknowledgement in RAM to the bound peer.
+  teleneko::proto::track_b::BurnAckFrame ack;
+  ack.set_session_id(session_id);
+  ack.set_msg_num(msg_num);
+  ack.set_burned_at_ms(now_ms);
+  CmdSendWireFrame cmd;
+  cmd.track = FrameTrack::TrackB;
+  cmd.msg_type = FrameMsgType::TrackBBurnAck;
+  cmd.payload = serialize_proto(ack);
+  (void)session_->submit(std::move(cmd));
+
+  notify_ui();
+  return EngineResult<SecureByteBuffer>::success(std::move(*plain));
+}
+
+size_t ClientAppEngine::sweep_expired_track_b_messages() {
+  const int64_t now_ms = now_utc_ms();
+  size_t total = 0;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    for (auto& [sid, entry] : track_b_sessions_) {
+      total += entry.ratchet.sweep_expired_messages(now_ms);
+      auto& notices = entry.unread_notices;
+      notices.erase(
+          std::remove_if(notices.begin(), notices.end(),
+                         [now_ms](const TrackBVolatileNotice& n) {
+                           return n.received_at_ms +
+                                      static_cast<int64_t>(n.burn_after_read_sec) * 1000LL <=
+                                  now_ms;
+                         }),
+          notices.end());
+    }
+  }
+  if (total > 0) notify_ui();
+  return total;
+}
+
+void ClientAppEngine::wipe_all_track_b_sessions() {
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    for (auto& [sid, entry] : track_b_sessions_) {
+      entry.ratchet.emergency_shutdown_wipe();
+      entry.unread_notices.clear();
+    }
+    track_b_sessions_.clear();
+    track_b_pending_offers_.clear();
+    track_b_incoming_offers_.clear();
+  }
+  notify_ui();
+}
+
+void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
+  if (push.msg_type == FrameMsgType::TrackBSessionOffer) {
+    teleneko::proto::track_b::SessionBindOffer offer;
+    if (!parse_proto(push.payload, offer) || offer.ephemeral_x25519_pub().size() != 32U) return;
+    IncomingTrackBOffer inc;
+    inc.session_id = offer.session_id();
+    inc.initiator_user_id = offer.initiator_user_id();
+    inc.initiator_device_id = offer.initiator_device_id();
+    std::memcpy(inc.initiator_ephemeral_pub.data(), offer.ephemeral_x25519_pub().data(), 32U);
+    inc.created_at_ms = offer.created_at_ms();
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      track_b_incoming_offers_[inc.session_id] = std::move(inc);
+    }
+    notify_ui();
+  } else if (push.msg_type == FrameMsgType::TrackBSessionAccept) {
+    teleneko::proto::track_b::SessionBindAccept accept;
+    if (!parse_proto(push.payload, accept) || accept.ephemeral_x25519_pub().size() != 32U) return;
+    std::array<uint8_t, 32> peer_eph_pub{};
+    std::memcpy(peer_eph_pub.data(), accept.ephemeral_x25519_pub().data(), 32U);
+
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      const auto it = track_b_pending_offers_.find(accept.session_id());
+      if (it == track_b_pending_offers_.end()) return;
+
+      const auto shared_dh =
+          shared::crypto::x25519_shared_secret(it->second.own_ephemeral.secret_key, peer_eph_pub);
+      if (!shared_dh.has_value()) return;
+      const auto root_key = shared::crypto::hkdf_sha256(
+          shared_dh->span(),
+          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kTrackBRootSalt.data()),
+                                   kTrackBRootSalt.size()),
+          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(accept.session_id().data()),
+                                   accept.session_id().size()),
+          32U);
+      if (!root_key.has_value()) return;
+
+      auto ratchet = crypto::TrackBDoubleRatchetSession::create_initiator(
+          accept.session_id(), user_id_, device_id_, it->second.peer_user_id,
+          it->second.peer_device_id, SecureByteBuffer(root_key->span()), peer_eph_pub);
+      if (!ratchet.has_value()) return;
+
+      const std::string peer_uid = it->second.peer_user_id;
+      const std::string peer_did = it->second.peer_device_id;
+      track_b_pending_offers_.erase(it);
+      track_b_sessions_.emplace(
+          accept.session_id(),
+          ActiveTrackBSessionEntry{accept.session_id(), peer_uid, peer_did, true,
+                                   std::move(*ratchet), {}});
+    }
+    notify_ui();
+  } else if (push.msg_type == FrameMsgType::TrackBRatchetMessage) {
+    teleneko::proto::track_b::RatchetMessageFrame frame;
+    if (!parse_proto(push.payload, frame) || frame.ratchet_dh_pub().size() != 32U ||
+        frame.nonce().size() != 24U) {
+      return;
+    }
+    crypto::TrackBRatchetPacket pkt;
+    pkt.session_id = frame.session_id();
+    std::memcpy(pkt.dh_pub.data(), frame.ratchet_dh_pub().data(), 32U);
+    pkt.msg_num = frame.msg_num();
+    std::memcpy(pkt.nonce.data(), frame.nonce().data(), 24U);
+    pkt.ciphertext.assign(frame.ciphertext().begin(), frame.ciphertext().end());
+    pkt.burn_after_read_sec = frame.burn_after_read_sec();
+
+    const int64_t now_ms = now_utc_ms();
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      auto it = track_b_sessions_.find(pkt.session_id);
+      if (it == track_b_sessions_.end()) return;
+      const auto vid = it->second.ratchet.decrypt_into_volatile_buffer(pkt, now_ms);
+      if (!vid.has_value()) return;
+      it->second.unread_notices.push_back(
+          TrackBVolatileNotice{pkt.session_id, *vid, pkt.msg_num, pkt.burn_after_read_sec, now_ms});
+    }
+    notify_ui();
+  } else if (push.msg_type == FrameMsgType::TrackBShutdownWipe) {
+    wipe_all_track_b_sessions();
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      last_status_message_ = "Track B sessions wiped by server shutdown broadcast";
+    }
+    notify_ui();
+  }
+}
+
+}  // namespace teleneko::client::session
