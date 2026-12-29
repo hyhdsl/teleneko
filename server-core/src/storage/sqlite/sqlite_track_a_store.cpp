@@ -496,8 +496,10 @@ StorageStatus SqliteTrackAStore::create_chat(const ChatRecord& c) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
   const char* sql =
-      "INSERT INTO chats (chat_id, chat_type, title, current_epoch, retention_days_override, created_at_ms) "
-      "VALUES (?, ?, ?, ?, ?, ?)";
+      "INSERT INTO chats (chat_id, chat_type, title, current_epoch, retention_days_override, "
+      "created_at_ms, slow_mode_max_msgs_per_min, mention_all_daily_limit_override, "
+      "allow_guests_override, allow_media_upload, allow_member_invite, extra_policy_json) "
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -511,6 +513,20 @@ StorageStatus SqliteTrackAStore::create_chat(const ChatRecord& c) {
     sqlite3_bind_null(g.stmt, 5);
   }
   sqlite3_bind_int64(g.stmt, 6, c.created_at_ms);
+  sqlite3_bind_int64(g.stmt, 7, static_cast<int64_t>(c.slow_mode_max_msgs_per_min));
+  if (c.mention_all_daily_limit_override.has_value()) {
+    sqlite3_bind_int64(g.stmt, 8, static_cast<int64_t>(*c.mention_all_daily_limit_override));
+  } else {
+    sqlite3_bind_null(g.stmt, 8);
+  }
+  if (c.allow_guests_override.has_value()) {
+    sqlite3_bind_int64(g.stmt, 9, *c.allow_guests_override ? 1 : 0);
+  } else {
+    sqlite3_bind_null(g.stmt, 9);
+  }
+  sqlite3_bind_int64(g.stmt, 10, c.allow_media_upload ? 1 : 0);
+  sqlite3_bind_int64(g.stmt, 11, c.allow_member_invite ? 1 : 0);
+  bind_text(g.stmt, 12, c.extra_policy_json.empty() ? std::string_view("{}") : c.extra_policy_json);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -523,7 +539,8 @@ StorageResult<ChatRecord> SqliteTrackAStore::find_chat(std::string_view chat_id)
   const char* sql =
       "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, "
       "announcement_id, announcement_blob, announcement_sig, created_at_ms, "
-      "slow_mode_max_msgs_per_min FROM chats WHERE chat_id = ?";
+      "slow_mode_max_msgs_per_min, mention_all_daily_limit_override, allow_guests_override, "
+      "allow_media_upload, allow_member_invite, extra_policy_json FROM chats WHERE chat_id = ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<ChatRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -546,6 +563,16 @@ StorageResult<ChatRecord> SqliteTrackAStore::find_chat(std::string_view chat_id)
   c.announcement_sig = col_blob(g.stmt, 7);
   c.created_at_ms = sqlite3_column_int64(g.stmt, 8);
   c.slow_mode_max_msgs_per_min = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 9));
+  if (sqlite3_column_type(g.stmt, 10) != SQLITE_NULL) {
+    c.mention_all_daily_limit_override = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 10));
+  }
+  if (sqlite3_column_type(g.stmt, 11) != SQLITE_NULL) {
+    c.allow_guests_override = (sqlite3_column_int64(g.stmt, 11) != 0);
+  }
+  c.allow_media_upload = (sqlite3_column_int64(g.stmt, 12) != 0);
+  c.allow_member_invite = (sqlite3_column_int64(g.stmt, 13) != 0);
+  c.extra_policy_json = col_text(g.stmt, 14);
+  if (c.extra_policy_json.empty()) c.extra_policy_json = "{}";
   return StorageResult<ChatRecord>::success(std::move(c));
 }
 
@@ -655,7 +682,9 @@ StorageResult<std::vector<ChatSummaryRecord>> SqliteTrackAStore::list_chats_for_
       "m.role, m.permission_mask, m.joined_epoch, m.join_state, m.wrapped_epoch_key_for_devices, "
       "m.updated_at_ms, m.last_read_seq, "
       "COALESCE((SELECT MAX(msg.chat_seq) FROM messages msg WHERE msg.chat_id = c.chat_id), 0), "
-      "m.muted_until_ms, m.notifications_muted_until_ms, c.slow_mode_max_msgs_per_min "
+      "m.muted_until_ms, m.notifications_muted_until_ms, c.slow_mode_max_msgs_per_min, "
+      "c.mention_all_daily_limit_override, c.allow_guests_override, c.allow_media_upload, "
+      "c.allow_member_invite, c.extra_policy_json "
       "FROM chat_members m JOIN chats c ON c.chat_id = m.chat_id "
       "WHERE m.principal_id = ? AND m.join_state = 'active' ORDER BY c.created_at_ms DESC";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -692,6 +721,17 @@ StorageResult<std::vector<ChatSummaryRecord>> SqliteTrackAStore::list_chats_for_
     s.membership.muted_until_ms = sqlite3_column_int64(g.stmt, 17);
     s.membership.notifications_muted_until_ms = sqlite3_column_int64(g.stmt, 18);
     s.chat.slow_mode_max_msgs_per_min = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 19));
+    if (sqlite3_column_type(g.stmt, 20) != SQLITE_NULL) {
+      s.chat.mention_all_daily_limit_override =
+          static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 20));
+    }
+    if (sqlite3_column_type(g.stmt, 21) != SQLITE_NULL) {
+      s.chat.allow_guests_override = (sqlite3_column_int64(g.stmt, 21) != 0);
+    }
+    s.chat.allow_media_upload = (sqlite3_column_int64(g.stmt, 22) != 0);
+    s.chat.allow_member_invite = (sqlite3_column_int64(g.stmt, 23) != 0);
+    s.chat.extra_policy_json = col_text(g.stmt, 24);
+    if (s.chat.extra_policy_json.empty()) s.chat.extra_policy_json = "{}";
     out.push_back(std::move(s));
   }
   return StorageResult<std::vector<ChatSummaryRecord>>::success(std::move(out));
@@ -1971,6 +2011,49 @@ StorageStatus SqliteTrackAStore::update_chat_slow_mode(std::string_view chat_id,
   }
   sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(max_msgs_per_min));
   bind_text(g.stmt, 2, chat_id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "chat not found");
+  }
+  return StorageStatus::success();
+}
+
+StorageStatus SqliteTrackAStore::update_chat_policy(std::string_view chat_id,
+                                                    const ChatPolicyRecord& policy) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "UPDATE chats SET retention_days_override = ?, slow_mode_max_msgs_per_min = ?, "
+      "mention_all_daily_limit_override = ?, allow_guests_override = ?, "
+      "allow_media_upload = ?, allow_member_invite = ?, extra_policy_json = ? "
+      "WHERE chat_id = ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (policy.retention_days_override.has_value()) {
+    sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(*policy.retention_days_override));
+  } else {
+    sqlite3_bind_null(g.stmt, 1);
+  }
+  sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(policy.slow_mode_max_msgs_per_min));
+  if (policy.mention_all_daily_limit_override.has_value()) {
+    sqlite3_bind_int64(g.stmt, 3,
+                       static_cast<sqlite3_int64>(*policy.mention_all_daily_limit_override));
+  } else {
+    sqlite3_bind_null(g.stmt, 3);
+  }
+  if (policy.allow_guests_override.has_value()) {
+    sqlite3_bind_int64(g.stmt, 4, *policy.allow_guests_override ? 1 : 0);
+  } else {
+    sqlite3_bind_null(g.stmt, 4);
+  }
+  sqlite3_bind_int64(g.stmt, 5, policy.allow_media_upload ? 1 : 0);
+  sqlite3_bind_int64(g.stmt, 6, policy.allow_member_invite ? 1 : 0);
+  bind_text(g.stmt, 7,
+            policy.extra_policy_json.empty() ? std::string_view("{}") : policy.extra_policy_json);
+  bind_text(g.stmt, 8, chat_id);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }

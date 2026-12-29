@@ -143,6 +143,41 @@ struct InviteTokenRecord {
 };
 
 /**
+ * @brief Unified L2 per-chat policy configuration bounded by L1 tenant `ServerPolicyRecord` ceilings.
+ *
+ * Nullable (`std::optional`) fields inherit the tenant-wide L1 default when unset (`std::nullopt`).
+ * All ceiling constraints (`L2 <= L1`) are enforced by `TrackAChatService::update_chat_policy()`.
+ */
+struct ChatPolicyRecord {
+  std::optional<uint32_t> retention_days_override;           ///< Per-chat retention override in days (`<= L1 max_retention_days`).
+  uint32_t slow_mode_max_msgs_per_min = 0;                   ///< Per-normal-member 60s send cap (`0` disables slow mode).
+  std::optional<uint32_t> mention_all_daily_limit_override;  ///< Per-chat `@all` UTC daily cap (`0` disables; `<= L1 limit`).
+  std::optional<bool> allow_guests_override;                 ///< Per-chat guest allowance (cannot be `true` when L1 `guest_enabled` is false).
+  bool allow_media_upload = true;                            ///< When `false`, blocks messages with non-empty `media_sha256_refs`.
+  bool allow_member_invite = false;                          ///< When `true`, active `Member` role may invite new `Member`s.
+  std::string extra_policy_json = "{}";                      ///< Forward-compatible JSON object (`<= 4096` bytes) for custom L2 flags.
+};
+
+/**
+ * @brief Partial-update patch applied to a Track A chat's L2 `ChatPolicyRecord`.
+ *
+ * Only populated `std::optional` fields or explicit `clear_*` flags are modified;
+ * omitted fields retain their currently persisted values.
+ */
+struct ChatPolicyPatch {
+  std::optional<uint32_t> retention_days_override;
+  bool clear_retention_days_override = false;
+  std::optional<uint32_t> slow_mode_max_msgs_per_min;
+  std::optional<uint32_t> mention_all_daily_limit_override;
+  bool clear_mention_all_daily_limit_override = false;
+  std::optional<bool> allow_guests_override;
+  bool clear_allow_guests_override = false;
+  std::optional<bool> allow_media_upload;
+  std::optional<bool> allow_member_invite;
+  std::optional<std::string> extra_policy_json;
+};
+
+/**
  * @brief Persistent Track A chat room/channel metadata (`chats` table).
  */
 struct ChatRecord {
@@ -156,6 +191,24 @@ struct ChatRecord {
   std::vector<uint8_t> announcement_sig;        ///< Ed25519 signature over the announcement payload.
   int64_t created_at_ms = 0;                    ///< Chat creation timestamp (UTC epoch ms).
   uint32_t slow_mode_max_msgs_per_min = 0;      ///< Per-chat slow mode cap (messages/min per normal member; 0 = disabled).
+  std::optional<uint32_t> mention_all_daily_limit_override; ///< Optional L2 `@all` daily cap (`<= L1 limit`; `0` disables).
+  std::optional<bool> allow_guests_override;    ///< Optional L2 guest toggle (cannot exceed L1 `guest_enabled`).
+  bool allow_media_upload = true;               ///< Whether messages carrying media refs are permitted in this chat.
+  bool allow_member_invite = false;             ///< Whether regular `Member`s (excluding guests) may invite peers.
+  std::string extra_policy_json = "{}";         ///< Forward-compatible L2 JSON extension object (`<= 4 KiB`).
+
+  /** @brief Projects the L2 policy columns of this `ChatRecord` into a unified `ChatPolicyRecord`. */
+  ChatPolicyRecord policy() const {
+    return ChatPolicyRecord{
+        retention_days_override,
+        slow_mode_max_msgs_per_min,
+        mention_all_daily_limit_override,
+        allow_guests_override,
+        allow_media_upload,
+        allow_member_invite,
+        extra_policy_json.empty() ? std::string("{}") : extra_policy_json,
+    };
+  }
 };
 
 /**
@@ -588,6 +641,9 @@ class ITrackAStore {
   /// @brief Updates a Track A chat's per-minute slow mode limit (`0` disables slow mode).
   virtual StorageStatus update_chat_slow_mode(std::string_view chat_id,
                                               uint32_t max_msgs_per_min) = 0;
+  /// @brief Atomically persists all unified L2 `ChatPolicyRecord` columns on a Track A chat.
+  virtual StorageStatus update_chat_policy(std::string_view chat_id,
+                                           const ChatPolicyRecord& policy) = 0;
   /// @brief Counts messages sent by @p sender_id in @p chat_id with `created_at_ms > since_ms`.
   virtual StorageResult<uint32_t> count_recent_messages_by_sender(std::string_view chat_id,
                                                                   std::string_view sender_id,

@@ -67,7 +67,12 @@ CREATE TABLE IF NOT EXISTS chats (
   announcement_blob BLOB,
   announcement_sig BLOB,
   created_at_ms INTEGER NOT NULL,
-  slow_mode_max_msgs_per_min INTEGER NOT NULL DEFAULT 0 CHECK (slow_mode_max_msgs_per_min >= 0)
+  slow_mode_max_msgs_per_min INTEGER NOT NULL DEFAULT 0 CHECK (slow_mode_max_msgs_per_min >= 0),
+  mention_all_daily_limit_override INTEGER CHECK (mention_all_daily_limit_override IS NULL OR mention_all_daily_limit_override >= 0),
+  allow_guests_override INTEGER CHECK (allow_guests_override IS NULL OR allow_guests_override IN (0, 1)),
+  allow_media_upload INTEGER NOT NULL DEFAULT 1 CHECK (allow_media_upload IN (0, 1)),
+  allow_member_invite INTEGER NOT NULL DEFAULT 0 CHECK (allow_member_invite IN (0, 1)),
+  extra_policy_json TEXT NOT NULL DEFAULT '{}'
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS chat_members (
