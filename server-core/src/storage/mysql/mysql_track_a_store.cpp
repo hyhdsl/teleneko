@@ -129,42 +129,71 @@ std::vector<shared::crypto::AuditorPublicKey> deserialize_auditors_json(std::str
 
 }  // namespace
 
-MysqlTrackAStore::MysqlTrackAStore(const MysqlConnectionConfig& cfg) {
-  // Initialize Connector/C handle with utf8mb4, optional mandatory TLS, and
+MysqlTrackAStore::MysqlTrackAStore(const MysqlConnectionConfig& cfg) : cfg_(cfg) {
+  (void)connect_unlocked();
+}
+
+bool MysqlTrackAStore::connect_unlocked() {
+  if (conn_ != nullptr) {
+    mysql_close(conn_);
+    conn_ = nullptr;
+  }
+  in_transaction_ = false;
+  connect_error_.clear();
+
+  // Initialize Connector/C handle with utf8mb4, optional mandatory TLS/mTLS, and
   // CLIENT_MULTI_STATEMENTS for applying DDL migration scripts cleanly.
   conn_ = mysql_init(nullptr);
   if (conn_ == nullptr) {
     connect_error_ = "mysql_init failed";
-    return;
+    return false;
   }
   mysql_options(conn_, MYSQL_SET_CHARSET_NAME, "utf8mb4");
-  if (cfg.require_tls || !cfg.ssl_ca_pem.empty() || !cfg.ssl_cert_pem.empty()) {
+  if (cfg_.require_tls || !cfg_.ssl_ca_pem.empty() || !cfg_.ssl_cert_pem.empty()) {
     my_bool enforce = 1;
     mysql_optionsv(conn_, MYSQL_OPT_SSL_ENFORCE, &enforce);
   }
-  if (!cfg.ssl_ca_pem.empty()) {
-    mysql_optionsv(conn_, MYSQL_OPT_SSL_CA, cfg.ssl_ca_pem.c_str());
-    my_bool verify = cfg.ssl_verify_server_cert ? 1 : 0;
+  if (!cfg_.ssl_ca_pem.empty()) {
+    mysql_optionsv(conn_, MYSQL_OPT_SSL_CA, cfg_.ssl_ca_pem.c_str());
+    my_bool verify = cfg_.ssl_verify_server_cert ? 1 : 0;
     mysql_optionsv(conn_, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify);
   }
-  if (!cfg.ssl_cert_pem.empty()) {
-    mysql_optionsv(conn_, MYSQL_OPT_SSL_CERT, cfg.ssl_cert_pem.c_str());
+  if (!cfg_.ssl_cert_pem.empty()) {
+    mysql_optionsv(conn_, MYSQL_OPT_SSL_CERT, cfg_.ssl_cert_pem.c_str());
   }
-  if (!cfg.ssl_key_pem.empty()) {
-    mysql_optionsv(conn_, MYSQL_OPT_SSL_KEY, cfg.ssl_key_pem.c_str());
+  if (!cfg_.ssl_key_pem.empty()) {
+    mysql_optionsv(conn_, MYSQL_OPT_SSL_KEY, cfg_.ssl_key_pem.c_str());
   }
   if (mysql_real_connect(conn_,
-                         cfg.host.c_str(),
-                         cfg.user.c_str(),
-                         cfg.password.c_str(),
-                         cfg.database.c_str(),
-                         cfg.port,
+                         cfg_.host.c_str(),
+                         cfg_.user.c_str(),
+                         cfg_.password.c_str(),
+                         cfg_.database.c_str(),
+                         cfg_.port,
                          nullptr,
                          CLIENT_MULTI_STATEMENTS) == nullptr) {
     connect_error_ = mysql_error(conn_);
     mysql_close(conn_);
     conn_ = nullptr;
+    return false;
   }
+  return true;
+}
+
+bool MysqlTrackAStore::ensure_connected_unlocked() {
+  if (conn_ != nullptr && mysql_ping(conn_) == 0) {
+    return true;
+  }
+  if (in_transaction_) {
+    // Never silently reconnect mid-transaction: surface the error so the caller retries cleanly.
+    return false;
+  }
+  return connect_unlocked();
+}
+
+bool MysqlTrackAStore::ping_or_reconnect() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return ensure_connected_unlocked();
 }
 
 MysqlTrackAStore::~MysqlTrackAStore() {
@@ -198,11 +227,26 @@ std::string MysqlTrackAStore::quote_blob(const uint8_t* ptr, size_t len) {
 }
 
 StorageStatus MysqlTrackAStore::exec_unlocked(const std::string& sql) {
+  const bool is_begin = (sql == "START TRANSACTION");
+  const bool is_end = (sql == "COMMIT" || sql == "ROLLBACK");
+  if (!in_transaction_ && !ensure_connected_unlocked()) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError,
+                                connect_error_.empty() ? "MySQL connection not open" : connect_error_);
+  }
   if (conn_ == nullptr) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, "MySQL connection not open");
   }
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageStatus::error(ProtocolErrorCode::InternalError, mysql_error(conn_));
+    const unsigned int err_no = mysql_errno(conn_);
+    // Retry once on transient connection drop (CR_SERVER_GONE_ERROR=2006 / CR_SERVER_LOST=2013)
+    // when outside an active transaction.
+    if (!in_transaction_ && (err_no == 2006U || err_no == 2013U) && connect_unlocked() &&
+        mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) == 0) {
+      // Recovered cleanly.
+    } else {
+      if (is_end) in_transaction_ = false;
+      return StorageStatus::error(ProtocolErrorCode::InternalError, mysql_error(conn_));
+    }
   }
   // Drain any multi-statement result sets cleanly.
   do {
@@ -210,6 +254,8 @@ StorageStatus MysqlTrackAStore::exec_unlocked(const std::string& sql) {
       mysql_free_result(r);
     }
   } while (mysql_next_result(conn_) == 0);
+  if (is_begin) in_transaction_ = true;
+  if (is_end) in_transaction_ = false;
   return StorageStatus::success();
 }
 
