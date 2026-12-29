@@ -219,7 +219,8 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_id(std::string_view use
   if (conn_ == nullptr) return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, totp_enabled, "
-      "totp_last_step, recovery_codes_hash_json, status, created_at_ms, display_name, avatar_sha256, bio "
+      "totp_last_step, recovery_codes_hash_json, status, created_at_ms, display_name, avatar_sha256, "
+      "bio, gpg_key_fingerprint, COALESCE(gpg_public_key_armored, '') "
       "FROM users WHERE user_id=" +
       quote_str_unlocked(user_id);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
@@ -243,6 +244,8 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_id(std::string_view use
   u.display_name = field_str(row, lens, 10);
   u.avatar_sha256 = field_str(row, lens, 11);
   u.bio = field_str(row, lens, 12);
+  u.gpg_key_fingerprint = field_str(row, lens, 13);
+  u.gpg_public_key_armored = field_str(row, lens, 14);
   return StorageResult<UserRecord>::success(std::move(u));
 }
 
@@ -251,7 +254,8 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_username(std::string_vi
   if (conn_ == nullptr) return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, totp_enabled, "
-      "totp_last_step, recovery_codes_hash_json, status, created_at_ms, display_name, avatar_sha256, bio "
+      "totp_last_step, recovery_codes_hash_json, status, created_at_ms, display_name, avatar_sha256, "
+      "bio, gpg_key_fingerprint, COALESCE(gpg_public_key_armored, '') "
       "FROM users WHERE username=" +
       quote_str_unlocked(username);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
@@ -275,6 +279,8 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_username(std::string_vi
   u.display_name = field_str(row, lens, 10);
   u.avatar_sha256 = field_str(row, lens, 11);
   u.bio = field_str(row, lens, 12);
+  u.gpg_key_fingerprint = field_str(row, lens, 13);
+  u.gpg_public_key_armored = field_str(row, lens, 14);
   return StorageResult<UserRecord>::success(std::move(u));
 }
 
@@ -1428,11 +1434,15 @@ StorageStatus MysqlTrackAStore::revoke_invite_token(std::string_view invite_id,
 StorageStatus MysqlTrackAStore::update_user_profile(std::string_view user_id,
                                                     std::string_view display_name,
                                                     std::string_view avatar_sha256,
-                                                    std::string_view bio) {
+                                                    std::string_view bio,
+                                                    std::string_view gpg_key_fingerprint,
+                                                    std::string_view gpg_public_key_armored) {
   std::lock_guard<std::mutex> lock(mutex_);
   return exec_unlocked("UPDATE users SET display_name=" + quote_str_unlocked(display_name) +
                        ", avatar_sha256=" + quote_str_unlocked(avatar_sha256) +
                        ", bio=" + quote_str_unlocked(bio) +
+                       ", gpg_key_fingerprint=" + quote_str_unlocked(gpg_key_fingerprint) +
+                       ", gpg_public_key_armored=" + quote_str_unlocked(gpg_public_key_armored) +
                        " WHERE user_id=" + quote_str_unlocked(user_id));
 }
 

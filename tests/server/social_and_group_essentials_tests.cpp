@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "control_frames.pb.h"
+#include "teleneko/client/crypto/gpg_detached_signer.hpp"
 #include "teleneko/client/session/async_client_session.hpp"
 #include "teleneko/server/auth/authentication_service.hpp"
 #include "teleneko/server/network/tls_frame_gateway.hpp"
@@ -597,11 +598,18 @@ TEST(LiveTlsPresenceTypingReactionsAndBlocksE2E, FullDuplexPushAndInvisibleMaski
     EXPECT_TRUE(got_typing);
   }
 
-  // 3. Live Profile Update + Fetch over TLS 1.3.
+  // 3. Live Profile Update (including hosted GPG public key) + Peer Fetch over TLS 1.3.
   {
+    const std::string test_fpr = "0123456789abcdef0123456789abcdef01234567";
+    const std::string test_pub =
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n"
+        "mQENBFexampleTestKeyBlockDataOnly0000000000000000000000000000000\n"
+        "-----END PGP PUBLIC KEY BLOCK-----\n";
     teleneko::proto::control::UserProfileUpdateRequest up;
     up.set_display_name("Alice TLS");
     up.set_bio("Encrypted everywhere");
+    up.set_gpg_key_fingerprint(test_fpr);
+    up.set_gpg_public_key_armored(test_pub);
     std::string w;
     up.SerializeToString(&w);
     const uint16_t rid = alice->submit(CmdSendWireFrame{
@@ -613,10 +621,140 @@ TEST(LiveTlsPresenceTypingReactionsAndBlocksE2E, FullDuplexPushAndInvisibleMaski
     ASSERT_TRUE(prof.ParseFromArray(r->payload.data(), static_cast<int>(r->payload.size())));
     EXPECT_EQ(prof.display_name(), "Alice TLS");
     EXPECT_EQ(prof.bio(), "Encrypted everywhere");
+    EXPECT_EQ(prof.gpg_key_fingerprint(), "0123456789ABCDEF0123456789ABCDEF01234567");
+    EXPECT_EQ(prof.gpg_public_key_armored(), test_pub);
+
+    // Bob fetches Alice's hosted GPG public key via ControlGetProfile.
+    teleneko::proto::control::UserProfileGetRequest gp;
+    gp.set_user_id(alice_id);
+    std::string gw;
+    gp.SerializeToString(&gw);
+    const uint16_t grid = bob->submit(CmdSendWireFrame{
+        FrameTrack::Control, FrameMsgType::ControlGetProfile,
+        std::vector<uint8_t>(gw.begin(), gw.end())});
+    auto gr = wait_for_response(*bob, grid);
+    ASSERT_TRUE(gr.has_value());
+    teleneko::proto::control::UserProfilePayload fetched;
+    ASSERT_TRUE(fetched.ParseFromArray(gr->payload.data(), static_cast<int>(gr->payload.size())));
+    EXPECT_EQ(fetched.gpg_key_fingerprint(), "0123456789ABCDEF0123456789ABCDEF01234567");
+    EXPECT_EQ(fetched.gpg_public_key_armored(), test_pub);
   }
 
   bob->stop();
   alice->stop();
+}
+
+// ----------------------------------------------------------------------------
+// 4. OpenPGP/GPG Message & Announcement Signing, Hosting, & VALIDSIG Parser Tests
+// ----------------------------------------------------------------------------
+TEST(GpgMessageSigningAndHostingTest, ValidatesCodecHostingAuditAndStatusParser) {
+  using teleneko::client::crypto::GpgDetachedSigner;
+
+  const std::string fpr_lower = "aabbccddeeff00112233445566778899aabbccdd";
+  const std::string fpr_upper = "AABBCCDDEEFF00112233445566778899AABBCCDD";
+  const std::string armored_sig =
+      "-----BEGIN PGP SIGNATURE-----\n"
+      "iQIzBAABCAAdFiEEexampleDetachedSignaturePayload0000000000000000\n"
+      "-----END PGP SIGNATURE-----\n";
+  const std::string armored_pub =
+      "-----BEGIN PGP PUBLIC KEY BLOCK-----\n"
+      "mQINBFexamplePublicKeyPayload0000000000000000000000000000000000\n"
+      "-----END PGP PUBLIC KEY BLOCK-----\n";
+
+  // 1. Codec round-trip + canonical signable text attachment-order invariance + forward stripping.
+  StructuredMessageContent msg;
+  msg.kind = MessageContentKind::Markdown;
+  msg.body = "Official group announcement: key rotation scheduled at 02:00 UTC.";
+  MediaAttachment a1;
+  a1.sha256_hex = std::string(64, '2');
+  a1.filename = "b.txt";
+  MediaAttachment a2;
+  a2.sha256_hex = std::string(64, '1');
+  a2.filename = "a.txt";
+  msg.attachments = {a1, a2};
+  msg.gpg_signature = GpgSignature{fpr_lower, armored_sig};
+
+  StructuredMessageContent msg_swapped = msg;
+  msg_swapped.attachments = {a2, a1};
+  EXPECT_EQ(MessageContentCodec::canonical_gpg_signable_text(msg),
+            MessageContentCodec::canonical_gpg_signable_text(msg_swapped));
+
+  const auto encoded = MessageContentCodec::encode(msg);
+  ASSERT_TRUE(encoded.has_value());
+  const auto decoded = MessageContentCodec::decode(*encoded);
+  ASSERT_TRUE(decoded.has_value());
+  ASSERT_TRUE(decoded->gpg_signature.has_value());
+  EXPECT_EQ(decoded->gpg_signature->key_fingerprint, fpr_upper);
+  EXPECT_EQ(decoded->gpg_signature->armored_signature, armored_sig);
+
+  // Forwarding MUST strip gpg_signature so forwarder never impersonates original signer.
+  const auto fwd = MessageContentCodec::build_forwarded_content(*decoded, "Alice", 1000, 2000);
+  ASSERT_TRUE(fwd.has_value());
+  EXPECT_FALSE(fwd->gpg_signature.has_value());
+
+  // 2. Server-side hosting validation + audit logging.
+  TempDirGuard tmp("teleneko_gpg_host");
+  SqliteTrackAStore store((tmp.dir / "gpg.db").string());
+  ASSERT_TRUE(store.apply_migrations(load_sqlite_schema()).ok());
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+
+  const int64_t t0 = now_utc_ms();
+  const auto kp = Ed25519KeyPair::generate();
+  UserRecord u;
+  u.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  u.username = "gpg_alice";
+  u.password_hash = *TotpAuthenticator::hash_secret_argon2id("Pass#12345");
+  u.identity_ed25519_pub = kp.public_key;
+  u.created_at_ms = t0;
+  ASSERT_TRUE(store.create_user(u).ok());
+
+  // Half-specified GPG key must be rejected.
+  EXPECT_FALSE(track_a.update_user_profile(u.user_id, "Alice", "", "", fpr_lower, "", t0).ok());
+  EXPECT_FALSE(track_a.update_user_profile(u.user_id, "Alice", "", "", "", armored_pub, t0).ok());
+  EXPECT_FALSE(track_a.update_user_profile(u.user_id, "Alice", "", "", "badfpr", armored_pub, t0).ok());
+
+  // Valid binding persists uppercase fingerprint and writes USER_GPG_KEY_UPDATED audit log.
+  const auto bound = track_a.update_user_profile(u.user_id, "Alice", "", "PGP user",
+                                                 fpr_lower, armored_pub, t0 + 10);
+  ASSERT_TRUE(bound.ok());
+  EXPECT_EQ(bound.value->gpg_key_fingerprint, fpr_upper);
+  EXPECT_EQ(bound.value->gpg_public_key_armored, armored_pub);
+
+  const auto logs = store.list_audit_logs(10);
+  ASSERT_TRUE(logs.ok());
+  bool found_gpg_audit = false;
+  for (const auto& entry : *logs.value) {
+    if (entry.action_type == "USER_GPG_KEY_UPDATED") {
+      found_gpg_audit = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_gpg_audit);
+
+  // 3. Pure GnuPG --status-fd VALIDSIG parser (primary key & hardware subkey matching).
+  const std::string subkey_fpr = "1111222233334444555566667777888899990000";
+  const std::string status_subkey =
+      "[GNUPG:] NEWSIG\n"
+      "[GNUPG:] KEY_CONSIDERED " + fpr_upper + " 0\n"
+      "[GNUPG:] SIG_ID abc123 2026-12-29 1798500000\n"
+      "[GNUPG:] GOODSIG 5566778899AABBCC Alice <alice@example.com>\n"
+      "[GNUPG:] VALIDSIG " + subkey_fpr + " 2026-12-29 1798500000 0 4 0 22 8 00 " + fpr_upper + "\n";
+  std::string matched;
+  EXPECT_TRUE(GpgDetachedSigner::parse_validsig_status_output(status_subkey, fpr_lower, &matched));
+  EXPECT_EQ(matched, fpr_upper);
+  EXPECT_TRUE(GpgDetachedSigner::parse_validsig_status_output(status_subkey, subkey_fpr, &matched));
+  EXPECT_EQ(matched, subkey_fpr);
+  EXPECT_FALSE(GpgDetachedSigner::parse_validsig_status_output(
+      status_subkey, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", &matched));
+  EXPECT_FALSE(GpgDetachedSigner::parse_validsig_status_output(
+      "[GNUPG:] BADSIG 5566778899AABBCC Alice\n", fpr_upper, &matched));
+
+  // 4. Graceful unavailable-gpg fallback when gpg is not installed on host.
+  if (!GpgDetachedSigner::is_gpg_available()) {
+    const auto vr = GpgDetachedSigner::verify_message_content(*decoded, armored_pub, fpr_upper);
+    EXPECT_FALSE(vr.valid);
+    EXPECT_FALSE(vr.gpg_available);
+  }
 }
 
 }  // namespace

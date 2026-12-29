@@ -30,7 +30,9 @@ CREATE TABLE IF NOT EXISTS users (
   created_at_ms INTEGER NOT NULL,
   display_name TEXT NOT NULL DEFAULT '',
   avatar_sha256 TEXT NOT NULL DEFAULT '',
-  bio TEXT NOT NULL DEFAULT ''
+  bio TEXT NOT NULL DEFAULT '',
+  gpg_key_fingerprint TEXT NOT NULL DEFAULT '',
+  gpg_public_key_armored TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS devices (

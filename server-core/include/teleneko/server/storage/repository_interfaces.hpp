@@ -94,6 +94,8 @@ struct UserRecord {
   std::string display_name;                    ///< Optional public UTF-8 display nickname (<= 64 bytes).
   std::string avatar_sha256;                   ///< Optional 64-hex CAS media digest for user avatar.
   std::string bio;                             ///< Optional public UTF-8 user bio (<= 256 bytes).
+  std::string gpg_key_fingerprint;             ///< Optional uppercase 40-hex or 64-hex OpenPGP fingerprint.
+  std::string gpg_public_key_armored;          ///< Optional ASCII-armored PGP public key block (<= 32 KiB).
 };
 
 /**
@@ -557,11 +559,13 @@ class ITrackAStore {
   // User profiles, blocks, group management extensions, and message reactions
   // ---------------------------------------------------------------------------
 
-  /// @brief Updates a registered user's public profile (`display_name`, `avatar_sha256`, `bio`).
+  /// @brief Updates a registered user's public profile and optional hosted OpenPGP public key.
   virtual StorageStatus update_user_profile(std::string_view user_id,
                                             std::string_view display_name,
                                             std::string_view avatar_sha256,
-                                            std::string_view bio) = 0;
+                                            std::string_view bio,
+                                            std::string_view gpg_key_fingerprint,
+                                            std::string_view gpg_public_key_armored) = 0;
   /// @brief Renames an existing Track A chat (`chats.title`).
   virtual StorageStatus rename_chat(std::string_view chat_id, std::string_view new_title) = 0;
   /// @brief Atomically transfers Track A chat ownership from @p from_owner_id (demoted to Admin)

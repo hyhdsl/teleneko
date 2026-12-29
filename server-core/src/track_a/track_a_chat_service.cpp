@@ -19,6 +19,7 @@
 #include "teleneko/shared/identity/rbac_permission_mask.hpp"
 #include "teleneko/shared/media/media_sha256_path.hpp"
 #include "teleneko/shared/protocol/canonical_serializer.hpp"
+#include "teleneko/shared/protocol/message_content_codec.hpp"
 
 namespace teleneko::server::track_a {
 
@@ -1242,7 +1243,10 @@ storage::StorageResult<storage::UserRecord> TrackAChatService::update_user_profi
     std::string_view user_id,
     std::string_view display_name,
     std::string_view avatar_sha256,
-    std::string_view bio) {
+    std::string_view bio,
+    std::string_view gpg_key_fingerprint,
+    std::string_view gpg_public_key_armored,
+    int64_t now_ms) {
   const auto parsed_user = PrefixedUuidV7::parse(user_id);
   if (!parsed_user.has_value() || !parsed_user->is_registered_user()) {
     return storage::StorageResult<storage::UserRecord>::failure(
@@ -1260,8 +1264,37 @@ storage::StorageResult<storage::UserRecord> TrackAChatService::update_user_profi
     return storage::StorageResult<storage::UserRecord>::failure(
         ProtocolErrorCode::InvalidIdentifier, "avatar_sha256 must be empty or 64 lowercase hex chars");
   }
-  if (auto st = store_.update_user_profile(user_id, display_name, avatar_sha256, bio); !st.ok()) {
+  std::string norm_fpr;
+  if (!gpg_key_fingerprint.empty() || !gpg_public_key_armored.empty()) {
+    if (gpg_key_fingerprint.empty() || gpg_public_key_armored.empty()) {
+      return storage::StorageResult<storage::UserRecord>::failure(
+          ProtocolErrorCode::InvalidIdentifier,
+          "gpg_key_fingerprint and gpg_public_key_armored must both be set or both be empty");
+    }
+    if (!shared::protocol::MessageContentCodec::is_valid_gpg_fingerprint(gpg_key_fingerprint)) {
+      return storage::StorageResult<storage::UserRecord>::failure(
+          ProtocolErrorCode::InvalidIdentifier,
+          "gpg_key_fingerprint must be 40 or 64 hex characters");
+    }
+    if (!shared::protocol::MessageContentCodec::is_valid_gpg_public_key_armored(
+            gpg_public_key_armored)) {
+      return storage::StorageResult<storage::UserRecord>::failure(
+          ProtocolErrorCode::InvalidIdentifier,
+          "gpg_public_key_armored must be a valid ASCII-armored PGP public key block (<= 32 KiB)");
+    }
+    norm_fpr = shared::protocol::MessageContentCodec::normalize_gpg_fingerprint(gpg_key_fingerprint);
+  }
+  const auto before = store_.find_user_by_id(user_id);
+  const std::string prev_fpr = before.ok() ? before.value->gpg_key_fingerprint : std::string{};
+  if (auto st = store_.update_user_profile(user_id, display_name, avatar_sha256, bio,
+                                           norm_fpr, gpg_public_key_armored);
+      !st.ok()) {
     return storage::StorageResult<storage::UserRecord>::failure(st.code, st.message);
+  }
+  if (prev_fpr != norm_fpr) {
+    (void)record_audit_event(user_id, "user", "USER_GPG_KEY_UPDATED", std::nullopt,
+                             std::string(user_id),
+                             "{\"gpg_key_fingerprint\":\"" + norm_fpr + "\"}", now_ms);
   }
   return store_.find_user_by_id(user_id);
 }

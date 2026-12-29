@@ -77,6 +77,19 @@ struct ForwardOrigin {
 };
 
 /**
+ * @brief Optional detached OpenPGP/GPG signature proving personal authorship of a message or announcement.
+ *
+ * Unlike `sig_sender` (automatic per-device Ed25519 signature), `GpgSignature` is explicitly
+ * produced by the author's external OpenPGP key (e.g. hardware token / YubiKey / local GPG)
+ * over `MessageContentCodec::canonical_gpg_signable_text()` and verified offline against the
+ * sender's hosted GPG public key.
+ */
+struct GpgSignature {
+  std::string key_fingerprint;    ///< 40-hex (OpenPGP v4) or 64-hex (v5/v6) uppercase fingerprint.
+  std::string armored_signature;  ///< Detached ASCII-armored PGP signature block (<= 16 KiB).
+};
+
+/**
  * @brief Canonical structured plaintext payload encrypted inside Track A & Track B messages.
  */
 struct StructuredMessageContent {
@@ -91,6 +104,7 @@ struct StructuredMessageContent {
   bool mention_all = false;                  ///< True for `@all` / `@全体成员` (group chats only).
   std::optional<ReplyQuoteInfo> reply_quote; ///< Optional E2EE quote preview matching `reply_to_message_id`.
   std::optional<ForwardOrigin> forward_origin; ///< Optional E2EE forward attribution metadata.
+  std::optional<GpgSignature> gpg_signature;   ///< Optional detached OpenPGP/GPG authorship signature.
 };
 
 /**
@@ -114,6 +128,31 @@ class MessageContentCodec {
   static constexpr size_t kMaxMimeTypeBytes = 128U;
   /// Maximum UTF-8 reply quote snippet length in bytes.
   static constexpr size_t kMaxQuoteSnippetBytes = 256U;
+  /// Maximum ASCII-armored detached PGP signature block length in bytes (16 KiB).
+  static constexpr size_t kMaxGpgSignatureBytes = 16U * 1024U;
+  /// Maximum ASCII-armored PGP public key block length in bytes (32 KiB).
+  static constexpr size_t kMaxGpgPublicKeyBytes = 32U * 1024U;
+
+  /// @brief Returns `true` if @p fpr is a valid 40-hex (OpenPGP v4) or 64-hex (v5/v6) fingerprint.
+  static bool is_valid_gpg_fingerprint(std::string_view fpr) noexcept;
+
+  /// @brief Normalizes a validated OpenPGP hex fingerprint to uppercase ASCII.
+  static std::string normalize_gpg_fingerprint(std::string_view fpr);
+
+  /// @brief Returns `true` if @p armored is a bounded ASCII-armored PGP public key block.
+  static bool is_valid_gpg_public_key_armored(std::string_view armored) noexcept;
+
+  /// @brief Returns `true` if @p armored is a bounded ASCII-armored detached PGP signature block.
+  static bool is_valid_gpg_signature_armored(std::string_view armored) noexcept;
+
+  /**
+   * @brief Produces the deterministic canonical UTF-8 text signed by `gpg --detach-sign --armor`.
+   *
+   * Binds `content_version`, `kind`, sorted attachment SHA-256 digests, and `body` under
+   * the `"teleneko.v1.gpg.content"` domain header so both normal messages and group
+   * announcements verify identically across platforms.
+   */
+  static std::string canonical_gpg_signable_text(const StructuredMessageContent& content);
 
   /**
    * @brief Validates all schema invariants on @p content.

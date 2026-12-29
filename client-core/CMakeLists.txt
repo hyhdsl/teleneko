@@ -1,4 +1,5 @@
 add_library(teleneko_client_core STATIC
+  src/crypto/gpg_detached_signer.cpp
   src/crypto/track_a_epoch_state.cpp
   src/crypto/track_b_double_ratchet.cpp
   src/state/merkle_checkpoint_verifier.cpp

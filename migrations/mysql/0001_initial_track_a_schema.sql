@@ -28,7 +28,9 @@ CREATE TABLE IF NOT EXISTS users (
   created_at_ms BIGINT NOT NULL,
   display_name VARCHAR(128) NOT NULL DEFAULT '',
   avatar_sha256 VARCHAR(64) NOT NULL DEFAULT '',
-  bio VARCHAR(512) NOT NULL DEFAULT ''
+  bio VARCHAR(512) NOT NULL DEFAULT '',
+  gpg_key_fingerprint VARCHAR(64) NOT NULL DEFAULT '',
+  gpg_public_key_armored MEDIUMTEXT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS devices (
