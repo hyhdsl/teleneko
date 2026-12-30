@@ -229,6 +229,7 @@ std::string MysqlTrackAStore::quote_blob(const uint8_t* ptr, size_t len) {
 }
 
 StorageStatus MysqlTrackAStore::exec_unlocked(const std::string& sql) {
+  last_affected_rows_ = 0;
   const bool is_begin = (sql == "START TRANSACTION");
   const bool is_end = (sql == "COMMIT" || sql == "ROLLBACK");
   if (!in_transaction_ && !ensure_connected_unlocked()) {
@@ -250,6 +251,12 @@ StorageStatus MysqlTrackAStore::exec_unlocked(const std::string& sql) {
       return StorageStatus::error(ProtocolErrorCode::InternalError, mysql_error(conn_));
     }
   }
+  // Capture affected/matched rows BEFORE draining multi-statement result sets:
+  // MariaDB Connector/C resets mysql_affected_rows(conn_) to (my_ulonglong)-1
+  // once mysql_store_result() / mysql_next_result() is called.
+  const my_ulonglong raw_affected = mysql_affected_rows(conn_);
+  last_affected_rows_ =
+      (raw_affected == static_cast<my_ulonglong>(-1)) ? 0U : static_cast<uint64_t>(raw_affected);
   // Drain any multi-statement result sets cleanly.
   do {
     if (MYSQL_RES* r = mysql_store_result(conn_); r != nullptr) {
@@ -265,7 +272,7 @@ StorageStatus MysqlTrackAStore::exec_update_expect_found_unlocked(const std::str
                                                                   const char* not_found_msg) {
   auto st = exec_unlocked(sql);
   if (!st.ok()) return st;
-  if (mysql_affected_rows(conn_) == 0) {
+  if (last_affected_rows_ == 0) {
     return StorageStatus::error(ProtocolErrorCode::NotFound, not_found_msg);
   }
   return StorageStatus::success();
@@ -896,7 +903,7 @@ StorageStatus MysqlTrackAStore::update_member_read_cursor(std::string_view chat_
   if (auto st = exec_unlocked(sql); !st.ok()) {
     return st;
   }
-  if (mysql_affected_rows(conn_) == 0) {
+  if (last_affected_rows_ == 0) {
     // Check whether membership exists (GREATEST may leave value unchanged -> 0 affected rows).
     const std::string chk =
         "SELECT 1 FROM chat_members WHERE chat_id=" + quote_str_unlocked(chat_id) +
@@ -1083,10 +1090,10 @@ StorageStatus MysqlTrackAStore::consume_mention_all_quota_atomic(
       " AND sender_id=" + quote_str_unlocked(sender_id) +
       " AND utc_day_index=" + std::to_string(utc_day_index) +
       " AND used_count < " + std::to_string(daily_limit);
-  if (mysql_real_query(conn_, upd.data(), static_cast<unsigned long>(upd.size())) != 0) {
-    return StorageStatus::error(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto st = exec_unlocked(upd); !st.ok()) {
+    return st;
   }
-  if (mysql_affected_rows(conn_) != 1) {
+  if (last_affected_rows_ != 1) {
     return StorageStatus::error(ProtocolErrorCode::RateLimited,
                                 "daily @all mention limit exceeded for this group");
   }
@@ -1290,7 +1297,7 @@ StorageStatus MysqlTrackAStore::recall_message_atomic(const RecallEventRecord& r
       std::to_string(r.recalled_at_ms) + " FROM messages WHERE message_id=" +
       quote_str_unlocked(r.target_message_id) + " AND chat_id=" + quote_str_unlocked(r.chat_id) +
       " AND is_recalled=0";
-  if (auto st = exec_unlocked(copy_m); !st.ok() || mysql_affected_rows(conn_) == 0) {
+  if (auto st = exec_unlocked(copy_m); !st.ok() || last_affected_rows_ == 0) {
     (void)exec_unlocked("ROLLBACK");
     return StorageStatus::error(ProtocolErrorCode::NotFound, "message not found or already recalled");
   }
@@ -1342,7 +1349,7 @@ StorageResult<uint64_t> MysqlTrackAStore::prune_expired_messages(std::string_vie
     (void)exec_unlocked("ROLLBACK");
     return StorageResult<uint64_t>::failure(st.code, st.message);
   }
-  const uint64_t deleted = static_cast<uint64_t>(mysql_affected_rows(conn_));
+  const uint64_t deleted = last_affected_rows_;
   if (auto cst = exec_unlocked("COMMIT"); !cst.ok()) {
     (void)exec_unlocked("ROLLBACK");
     return StorageResult<uint64_t>::failure(cst.code, cst.message);
@@ -1604,11 +1611,10 @@ StorageResult<InviteTokenRecord> MysqlTrackAStore::consume_invite_token_atomic(
       "WHERE token_hash_sha256=" + quote_str_unlocked(token_hash_sha256) +
       " AND revoked_at_ms IS NULL AND expires_at_ms > " + std::to_string(now_ms) +
       " AND used_count < max_uses";
-  if (mysql_real_query(conn_, upd.data(), static_cast<unsigned long>(upd.size())) != 0) {
-    return StorageResult<InviteTokenRecord>::failure(
-        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto st = exec_unlocked(upd); !st.ok()) {
+    return StorageResult<InviteTokenRecord>::failure(st.code, st.message);
   }
-  if (mysql_affected_rows(conn_) != 1) {
+  if (last_affected_rows_ != 1) {
     return StorageResult<InviteTokenRecord>::failure(
         ProtocolErrorCode::AuthenticationFailed, "invalid, expired, revoked, or exhausted invite token");
   }
@@ -1729,7 +1735,7 @@ StorageStatus MysqlTrackAStore::transfer_chat_ownership_atomic(std::string_view 
       " WHERE chat_id=" + quote_str_unlocked(chat_id) +
       " AND principal_id=" + quote_str_unlocked(from_owner_id) +
       " AND role='owner' AND join_state='active'";
-  if (auto st = exec_unlocked(demote); !st.ok() || mysql_affected_rows(conn_) == 0) {
+  if (auto st = exec_unlocked(demote); !st.ok() || last_affected_rows_ == 0) {
     (void)exec_unlocked("ROLLBACK");
     return st.ok() ? StorageStatus::error(ProtocolErrorCode::Forbidden, "caller is not an active chat owner") : st;
   }
@@ -1739,7 +1745,7 @@ StorageStatus MysqlTrackAStore::transfer_chat_ownership_atomic(std::string_view 
       " WHERE chat_id=" + quote_str_unlocked(chat_id) +
       " AND principal_id=" + quote_str_unlocked(to_user_id) +
       " AND join_state='active'";
-  if (auto st = exec_unlocked(promote); !st.ok() || mysql_affected_rows(conn_) == 0) {
+  if (auto st = exec_unlocked(promote); !st.ok() || last_affected_rows_ == 0) {
     (void)exec_unlocked("ROLLBACK");
     return st.ok() ? StorageStatus::error(ProtocolErrorCode::NotFound, "target active member not found") : st;
   }

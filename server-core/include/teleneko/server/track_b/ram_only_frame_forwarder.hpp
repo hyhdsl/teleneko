@@ -68,11 +68,13 @@ struct RamOnlyQueuedFrame {
 class RamOnlyFrameForwarder {
  public:
   /**
-   * @brief Per-endpoint RAM backpressure limits.
+   * @brief Per-endpoint and global RAM backpressure limits.
    */
   struct Limits {
-    size_t max_queued_frames_per_endpoint = 64;             ///< Maximum queued frames per online device.
+    size_t max_queued_frames_per_endpoint = 64;                ///< Maximum queued frames per online device.
     size_t max_queued_bytes_per_endpoint = 4U * 1024U * 1024U; ///< Maximum queued bytes (4 MiB) per online device.
+    size_t max_sessions_per_endpoint = 64;                     ///< Maximum concurrent Track B sessions bound to one online device.
+    size_t max_total_sessions = 16384;                         ///< Global cap on concurrent in-memory Track B sessions.
   };
 
   /// @brief Push callback invoked to deliver a forwarded Track B frame to an online device.
@@ -167,11 +169,12 @@ class RamOnlyFrameForwarder {
   size_t active_session_count() const;
 
  private:
-  /// @brief Per-device online delivery callback and bounded fallback queue.
+  /// @brief Per-device online delivery callback, bounded fallback queue, and active session count.
   struct OnlineEndpointState {
     FrameDeliveryCallback delivery_cb;      ///< Strand-safe async push callback (optional).
     std::deque<RamOnlyQueuedFrame> queue;   ///< Bounded RAM queue used when `delivery_cb` is empty.
     size_t queued_bytes = 0;                ///< Total payload bytes currently buffered in `queue`.
+    size_t active_sessions = 0;             ///< Number of active Track B sessions currently bound to this endpoint.
   };
 
   /// @brief Strict 1:1 device binding for a single Track B session.

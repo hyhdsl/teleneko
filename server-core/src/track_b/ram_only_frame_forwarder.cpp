@@ -62,9 +62,16 @@ ProtocolErrorCode RamOnlyFrameForwarder::register_online_device(
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
-  OnlineEndpointState state;
-  state.delivery_cb = std::move(delivery_cb);
-  online_devices_[endpoint] = std::move(state);
+  if (auto it = online_devices_.find(endpoint); it != online_devices_.end()) {
+    // Re-registration preserves active session count while wiping stale queued frames.
+    wipe_queue(it->second.queue);
+    it->second.queued_bytes = 0;
+    it->second.delivery_cb = std::move(delivery_cb);
+  } else {
+    OnlineEndpointState state;
+    state.delivery_cb = std::move(delivery_cb);
+    online_devices_.emplace(endpoint, std::move(state));
+  }
   return ProtocolErrorCode::Ok;
 }
 
@@ -74,9 +81,16 @@ void RamOnlyFrameForwarder::unregister_online_device(const DeviceEndpointKey& en
     wipe_queue(it->second.queue);
     online_devices_.erase(it);
   }
-  // Tear down any bound Track B sessions involving this disconnected device.
+  // Tear down any bound Track B sessions involving this disconnected device and
+  // release the surviving peer's active_sessions quota slot.
   for (auto it = sessions_.begin(); it != sessions_.end();) {
     if (it->second.endpoint_a == endpoint || it->second.endpoint_b == endpoint) {
+      const DeviceEndpointKey& peer =
+          (it->second.endpoint_a == endpoint) ? it->second.endpoint_b : it->second.endpoint_a;
+      if (auto pit = online_devices_.find(peer);
+          pit != online_devices_.end() && pit->second.active_sessions > 0) {
+        --pit->second.active_sessions;
+      }
       it = sessions_.erase(it);
     } else {
       ++it;
@@ -103,8 +117,9 @@ ProtocolErrorCode RamOnlyFrameForwarder::bind_session(std::string_view session_i
 
   std::lock_guard<std::mutex> lock(mutex_);
   // Strict online-only invariant: BOTH bound devices must be online right now.
-  if (online_devices_.find(endpoint_a) == online_devices_.end() ||
-      online_devices_.find(endpoint_b) == online_devices_.end()) {
+  auto it_a = online_devices_.find(endpoint_a);
+  auto it_b = online_devices_.find(endpoint_b);
+  if (it_a == online_devices_.end() || it_b == online_devices_.end()) {
     return ProtocolErrorCode::TrackBPeerOffline;
   }
 
@@ -112,7 +127,15 @@ ProtocolErrorCode RamOnlyFrameForwarder::bind_session(std::string_view session_i
   if (sessions_.find(key) != sessions_.end()) {
     return ProtocolErrorCode::Forbidden;
   }
+  // Enforce bounded RAM session caps to prevent unbounded sessions_ map exhaustion.
+  if (sessions_.size() >= limits_.max_total_sessions ||
+      it_a->second.active_sessions >= limits_.max_sessions_per_endpoint ||
+      it_b->second.active_sessions >= limits_.max_sessions_per_endpoint) {
+    return ProtocolErrorCode::TrackBBackpressureFull;
+  }
   sessions_.emplace(key, BoundSession{endpoint_a, endpoint_b});
+  ++it_a->second.active_sessions;
+  ++it_b->second.active_sessions;
   return ProtocolErrorCode::Ok;
 }
 
