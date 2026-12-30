@@ -20,8 +20,18 @@ CREATE TABLE IF NOT EXISTS server_policies (
   self_recall_window_sec INT UNSIGNED NOT NULL DEFAULT 120,
   audit_policy_mode VARCHAR(16) NOT NULL DEFAULT 'single',
   audit_auditors_json TEXT NOT NULL,
+  audit_retention_days INT UNSIGNED NOT NULL DEFAULT 0,
   CHECK (max_retention_days >= default_retention_days),
   CHECK (audit_policy_mode IN ('single', 'any_of_n', 'all_of_n'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS audit_key_history (
+  audit_key_version INT UNSIGNED PRIMARY KEY CHECK (audit_key_version >= 1),
+  mode VARCHAR(16) NOT NULL,
+  auditors_json TEXT NOT NULL,
+  activated_at_ms BIGINT NOT NULL,
+  retired_at_ms BIGINT NULL,
+  CHECK (mode IN ('single', 'any_of_n', 'all_of_n'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS users (
@@ -40,7 +50,8 @@ CREATE TABLE IF NOT EXISTS users (
   bio VARCHAR(512) NOT NULL DEFAULT '',
   gpg_key_fingerprint VARCHAR(64) NOT NULL DEFAULT '',
   gpg_public_key_armored MEDIUMTEXT NULL,
-  dm_policy ENUM('everyone', 'shared_chat_only', 'nobody') NOT NULL DEFAULT 'everyone'
+  dm_policy ENUM('everyone', 'shared_chat_only', 'nobody') NOT NULL DEFAULT 'everyone',
+  INDEX idx_users_avatar (avatar_sha256)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS devices (
@@ -82,7 +93,9 @@ CREATE TABLE IF NOT EXISTS chats (
   allow_guests_override TINYINT(1) NULL,
   allow_media_upload TINYINT(1) NOT NULL DEFAULT 1,
   allow_member_invite TINYINT(1) NOT NULL DEFAULT 0,
-  extra_policy_json TEXT NOT NULL
+  extra_policy_json TEXT NOT NULL,
+  status ENUM('active', 'archived') NOT NULL DEFAULT 'active',
+  archived_at_ms BIGINT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS chat_members (
@@ -208,7 +221,9 @@ CREATE TABLE IF NOT EXISTS media_blobs (
   storage_rel_path VARCHAR(128) NOT NULL UNIQUE,
   mime_hint VARCHAR(128) NOT NULL DEFAULT 'application/octet-stream',
   created_at_ms BIGINT NOT NULL,
-  gc_eligible_after_ms BIGINT NULL
+  gc_eligible_after_ms BIGINT NULL,
+  uploader_user_id VARCHAR(40) NOT NULL DEFAULT '',
+  INDEX idx_media_blobs_uploader (uploader_user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS chat_media_refs (

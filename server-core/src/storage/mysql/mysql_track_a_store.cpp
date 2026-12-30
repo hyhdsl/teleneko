@@ -217,6 +217,17 @@ MysqlTrackAStore::~MysqlTrackAStore() {
 }
 
 std::string MysqlTrackAStore::quote_str_unlocked(std::string_view s) const {
+  if (conn_ == nullptr) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('\'');
+    for (char c : s) {
+      if (c == '\'' || c == '\\') out.push_back('\\');
+      out.push_back(c);
+    }
+    out.push_back('\'');
+    return out;
+  }
   std::string escaped(s.size() * 2 + 1, '\0');
   const unsigned long out_len =
       mysql_real_escape_string(conn_, escaped.data(), s.data(), static_cast<unsigned long>(s.size()));
@@ -251,9 +262,10 @@ StorageStatus MysqlTrackAStore::exec_unlocked(const std::string& sql) {
   }
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     const unsigned int err_no = mysql_errno(conn_);
-    // Retry once on transient connection drop (CR_SERVER_GONE_ERROR=2006 / CR_SERVER_LOST=2013)
-    // when outside an active transaction.
-    if (!in_transaction_ && (err_no == 2006U || err_no == 2013U) && connect_unlocked() &&
+    // Retry once on transient connection drop (CR_SERVER_GONE_ERROR=2006 / CR_SERVER_LOST=2013
+    // / ER_CLIENT_INTERACTION_TIMEOUT=4031) when outside an active transaction.
+    if (!in_transaction_ && (err_no == 2006U || err_no == 2013U || err_no == 4031U) &&
+        connect_unlocked() &&
         mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) == 0) {
       // Recovered cleanly.
     } else {
@@ -275,6 +287,26 @@ StorageStatus MysqlTrackAStore::exec_unlocked(const std::string& sql) {
   } while (mysql_next_result(conn_) == 0);
   if (is_begin) in_transaction_ = true;
   if (is_end) in_transaction_ = false;
+  return StorageStatus::success();
+}
+
+StorageStatus MysqlTrackAStore::query_unlocked(const std::string& sql) {
+  if (!in_transaction_ && !ensure_connected_unlocked()) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError,
+                                connect_error_.empty() ? "MySQL connection not open" : connect_error_);
+  }
+  if (conn_ == nullptr) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, "MySQL connection not open");
+  }
+  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    const unsigned int err_no = mysql_errno(conn_);
+    if (!in_transaction_ && (err_no == 2006U || err_no == 2013U || err_no == 4031U) &&
+        connect_unlocked() &&
+        mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) == 0) {
+      return StorageStatus::success();
+    }
+    return StorageStatus::error(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
   return StorageStatus::success();
 }
 
@@ -347,16 +379,16 @@ StorageStatus MysqlTrackAStore::apply_versioned_migration(std::string_view versi
 
 StorageResult<ServerPolicyRecord> MysqlTrackAStore::get_policy() {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageResult<ServerPolicyRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   }
   const std::string sql =
       "SELECT guest_enabled, guest_ttl_sec, default_retention_days, max_retention_days, "
       "active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit, "
-      "self_recall_window_sec, audit_policy_mode, audit_auditors_json "
+      "self_recall_window_sec, audit_policy_mode, audit_auditors_json, audit_retention_days "
       "FROM server_policies WHERE policy_id=1";
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<ServerPolicyRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<ServerPolicyRecord>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
@@ -378,31 +410,144 @@ StorageResult<ServerPolicyRecord> MysqlTrackAStore::get_policy() {
       shared::crypto::parse_audit_policy_mode(field_str(row, lens, 9))
           .value_or(shared::crypto::AuditPolicyMode::Single);
   p.active_audit_auditors = deserialize_auditors_json(field_str(row, lens, 10));
+  p.audit_retention_days = static_cast<uint32_t>(field_u64(row, 11));
   return StorageResult<ServerPolicyRecord>::success(std::move(p));
 }
 
 StorageStatus MysqlTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
+    return st;
+  }
   const std::string mode_str(shared::crypto::audit_policy_mode_to_string(p.audit_policy_mode));
   const std::string auditors_json = serialize_auditors_json(p.active_audit_auditors);
   const std::string sql =
       "INSERT INTO server_policies (policy_id, guest_enabled, guest_ttl_sec, default_retention_days, "
       "max_retention_days, active_audit_key_version, active_tak_pub, updated_at_ms, "
-      "mention_all_daily_limit, self_recall_window_sec, audit_policy_mode, audit_auditors_json) VALUES (1," +
+      "mention_all_daily_limit, self_recall_window_sec, audit_policy_mode, audit_auditors_json, "
+      "audit_retention_days) VALUES (1," +
       std::to_string(p.guest_enabled ? 1 : 0) + "," + std::to_string(p.guest_ttl_sec) + "," +
       std::to_string(p.default_retention_days) + "," + std::to_string(p.max_retention_days) + "," +
       std::to_string(p.active_audit_key_version) + "," +
       quote_blob(p.active_tak_pub.data(), p.active_tak_pub.size()) + "," +
       std::to_string(p.updated_at_ms) + "," + std::to_string(p.mention_all_daily_limit) + "," +
       std::to_string(p.self_recall_window_sec) + "," +
-      quote_str_unlocked(mode_str) + "," + quote_str_unlocked(auditors_json) +
+      quote_str_unlocked(mode_str) + "," + quote_str_unlocked(auditors_json) + "," +
+      std::to_string(p.audit_retention_days) +
       ") ON DUPLICATE KEY UPDATE guest_enabled=VALUES(guest_enabled), guest_ttl_sec=VALUES(guest_ttl_sec), "
       "default_retention_days=VALUES(default_retention_days), max_retention_days=VALUES(max_retention_days), "
       "active_audit_key_version=VALUES(active_audit_key_version), active_tak_pub=VALUES(active_tak_pub), "
       "updated_at_ms=VALUES(updated_at_ms), mention_all_daily_limit=VALUES(mention_all_daily_limit), "
       "self_recall_window_sec=VALUES(self_recall_window_sec), "
-      "audit_policy_mode=VALUES(audit_policy_mode), audit_auditors_json=VALUES(audit_auditors_json)";
+      "audit_policy_mode=VALUES(audit_policy_mode), audit_auditors_json=VALUES(audit_auditors_json), "
+      "audit_retention_days=VALUES(audit_retention_days)";
+  if (auto st = exec_unlocked(sql); !st.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return st;
+  }
+
+  // Auto-archive active audit key version snapshot into audit_key_history (KEY-5).
+  const auto eff = p.effective_audit_policy();
+  const std::string eff_mode(shared::crypto::audit_policy_mode_to_string(eff.mode));
+  const std::string eff_auditors_json = serialize_auditors_json(eff.auditors);
+  if (auto st = exec_unlocked(
+          "UPDATE audit_key_history SET retired_at_ms=" + std::to_string(p.updated_at_ms) +
+          " WHERE audit_key_version <> " + std::to_string(p.active_audit_key_version) +
+          " AND retired_at_ms IS NULL");
+      !st.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return st;
+  }
+  const std::string hist_sql =
+      "INSERT INTO audit_key_history (audit_key_version, mode, auditors_json, activated_at_ms, retired_at_ms) VALUES (" +
+      std::to_string(p.active_audit_key_version) + "," + quote_str_unlocked(eff_mode) + "," +
+      quote_str_unlocked(eff_auditors_json) + "," + std::to_string(p.updated_at_ms) +
+      ",NULL) ON DUPLICATE KEY UPDATE mode=VALUES(mode), auditors_json=VALUES(auditors_json), retired_at_ms=NULL";
+  if (auto st = exec_unlocked(hist_sql); !st.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return st;
+  }
+  if (auto cst = exec_unlocked("COMMIT"); !cst.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return cst;
+  }
+  return StorageStatus::success();
+}
+
+StorageStatus MysqlTrackAStore::record_audit_key_history(const AuditKeyHistoryRecord& rec) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string mode_str(shared::crypto::audit_policy_mode_to_string(rec.mode));
+  const std::string auditors_json = serialize_auditors_json(rec.auditors);
+  const std::string sql =
+      "INSERT INTO audit_key_history (audit_key_version, mode, auditors_json, activated_at_ms, retired_at_ms) VALUES (" +
+      std::to_string(rec.audit_key_version) + "," + quote_str_unlocked(mode_str) + "," +
+      quote_str_unlocked(auditors_json) + "," + std::to_string(rec.activated_at_ms) + "," +
+      (rec.retired_at_ms.has_value() ? std::to_string(*rec.retired_at_ms) : "NULL") +
+      ") ON DUPLICATE KEY UPDATE mode=VALUES(mode), auditors_json=VALUES(auditors_json), "
+      "activated_at_ms=VALUES(activated_at_ms), retired_at_ms=VALUES(retired_at_ms)";
   return exec_unlocked(sql);
+}
+
+StorageResult<AuditKeyHistoryRecord> MysqlTrackAStore::find_audit_key_history(
+    uint32_t audit_key_version) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<AuditKeyHistoryRecord>::failure(ProtocolErrorCode::InternalError,
+                                                         "not connected");
+  }
+  const std::string sql =
+      "SELECT audit_key_version, mode, auditors_json, activated_at_ms, retired_at_ms "
+      "FROM audit_key_history WHERE audit_key_version=" +
+      std::to_string(audit_key_version);
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<AuditKeyHistoryRecord>::failure(qst.code, qst.message);
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
+  if (!row) {
+    return StorageResult<AuditKeyHistoryRecord>::failure(ProtocolErrorCode::NotFound,
+                                                         "audit key history version not found");
+  }
+  auto* lens = mysql_fetch_lengths(g.res);
+  AuditKeyHistoryRecord r;
+  r.audit_key_version = static_cast<uint32_t>(field_u64(row, 0));
+  r.mode = shared::crypto::parse_audit_policy_mode(field_str(row, lens, 1))
+               .value_or(shared::crypto::AuditPolicyMode::Single);
+  r.auditors = deserialize_auditors_json(field_str(row, lens, 2));
+  r.activated_at_ms = field_i64(row, 3);
+  if (row[4] != nullptr) r.retired_at_ms = field_i64(row, 4);
+  return StorageResult<AuditKeyHistoryRecord>::success(std::move(r));
+}
+
+StorageResult<std::vector<AuditKeyHistoryRecord>> MysqlTrackAStore::list_audit_key_history() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<std::vector<AuditKeyHistoryRecord>>::failure(
+        ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "SELECT audit_key_version, mode, auditors_json, activated_at_ms, retired_at_ms "
+      "FROM audit_key_history ORDER BY audit_key_version ASC";
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<AuditKeyHistoryRecord>>::failure(qst.code, qst.message);
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  std::vector<AuditKeyHistoryRecord> out;
+  while (MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr) {
+    auto* lens = mysql_fetch_lengths(g.res);
+    AuditKeyHistoryRecord r;
+    r.audit_key_version = static_cast<uint32_t>(field_u64(row, 0));
+    r.mode = shared::crypto::parse_audit_policy_mode(field_str(row, lens, 1))
+                 .value_or(shared::crypto::AuditPolicyMode::Single);
+    r.auditors = deserialize_auditors_json(field_str(row, lens, 2));
+    r.activated_at_ms = field_i64(row, 3);
+    if (row[4] != nullptr) r.retired_at_ms = field_i64(row, 4);
+    out.push_back(std::move(r));
+  }
+  return StorageResult<std::vector<AuditKeyHistoryRecord>>::success(std::move(out));
 }
 
 StorageStatus MysqlTrackAStore::create_user(const UserRecord& u) {
@@ -426,15 +571,15 @@ StorageStatus MysqlTrackAStore::create_user(const UserRecord& u) {
 
 StorageResult<UserRecord> MysqlTrackAStore::find_user_by_id(std::string_view user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
+  if (!ensure_connected_unlocked()) return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, totp_enabled, "
       "totp_last_step, recovery_codes_hash_json, status, created_at_ms, display_name, avatar_sha256, "
       "bio, gpg_key_fingerprint, COALESCE(gpg_public_key_armored, ''), dm_policy "
       "FROM users WHERE user_id=" +
       quote_str_unlocked(user_id);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<UserRecord>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
@@ -462,15 +607,15 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_id(std::string_view use
 
 StorageResult<UserRecord> MysqlTrackAStore::find_user_by_username(std::string_view username) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
+  if (!ensure_connected_unlocked()) return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, totp_enabled, "
       "totp_last_step, recovery_codes_hash_json, status, created_at_ms, display_name, avatar_sha256, "
       "bio, gpg_key_fingerprint, COALESCE(gpg_public_key_armored, ''), dm_policy "
       "FROM users WHERE username=" +
       quote_str_unlocked(username);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<UserRecord>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
@@ -504,7 +649,7 @@ StorageStatus MysqlTrackAStore::update_user_totp_step(std::string_view user_id, 
 
 StorageResult<std::vector<UserRecord>> MysqlTrackAStore::list_users(uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageResult<std::vector<UserRecord>>::failure(
         ProtocolErrorCode::InternalError, "not connected");
   }
@@ -512,9 +657,8 @@ StorageResult<std::vector<UserRecord>> MysqlTrackAStore::list_users(uint32_t lim
       "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, "
       "totp_enabled, totp_last_step, recovery_codes_hash_json, status, created_at_ms, dm_policy "
       "FROM users ORDER BY created_at_ms DESC LIMIT " + std::to_string(limit);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::vector<UserRecord>>::failure(
-        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<UserRecord>>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   std::vector<UserRecord> users;
@@ -587,12 +731,12 @@ StorageStatus MysqlTrackAStore::revoke_device(std::string_view device_id, int64_
 
 StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_active_devices(std::string_view user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) return StorageResult<std::vector<DeviceRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
+  if (!ensure_connected_unlocked()) return StorageResult<std::vector<DeviceRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT device_id, user_id, device_name, sign_ed25519_pub, dh_x25519_pub, last_seen_ms, created_at_ms "
       "FROM devices WHERE user_id=" + quote_str_unlocked(user_id) + " AND revoked_at_ms IS NULL";
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::vector<DeviceRecord>>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<DeviceRecord>>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   std::vector<DeviceRecord> out;
@@ -613,13 +757,13 @@ StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_active_devices(s
 
 StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_all_devices(std::string_view user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) return StorageResult<std::vector<DeviceRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
+  if (!ensure_connected_unlocked()) return StorageResult<std::vector<DeviceRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT device_id, user_id, device_name, sign_ed25519_pub, dh_x25519_pub, "
       "revoked_at_ms, last_seen_ms, created_at_ms "
       "FROM devices WHERE user_id=" + quote_str_unlocked(user_id);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::vector<DeviceRecord>>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<DeviceRecord>>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   std::vector<DeviceRecord> out;
@@ -660,14 +804,14 @@ StorageStatus MysqlTrackAStore::upsert_guest_lease(const GuestLeaseRecord& gl) {
 
 StorageResult<GuestLeaseRecord> MysqlTrackAStore::find_valid_guest(std::string_view guest_id, int64_t now_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) return StorageResult<GuestLeaseRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
+  if (!ensure_connected_unlocked()) return StorageResult<GuestLeaseRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT guest_id, display_name, ephemeral_ed25519_pub, ephemeral_x25519_pub, "
       "issued_at_ms, expires_at_ms "
       "FROM guest_leases WHERE guest_id=" + quote_str_unlocked(guest_id) +
       " AND revoked_at_ms IS NULL AND expires_at_ms > " + std::to_string(now_ms);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<GuestLeaseRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<GuestLeaseRecord>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
@@ -717,10 +861,14 @@ StorageResult<uint64_t> MysqlTrackAStore::prune_expired_guest_leases(int64_t now
 
 StorageStatus MysqlTrackAStore::create_chat(const ChatRecord& c) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, "not connected");
+  }
   const std::string sql =
       "INSERT INTO chats (chat_id, chat_type, title, current_epoch, retention_days_override, "
       "created_at_ms, slow_mode_max_msgs_per_min, mention_all_daily_limit_override, "
-      "allow_guests_override, allow_media_upload, allow_member_invite, extra_policy_json) VALUES (" +
+      "allow_guests_override, allow_media_upload, allow_member_invite, extra_policy_json, "
+      "status, archived_at_ms) VALUES (" +
       quote_str_unlocked(c.chat_id) + "," + quote_str_unlocked(c.chat_type) + "," +
       quote_str_unlocked(c.title) + "," + std::to_string(c.current_epoch) + "," +
       (c.retention_days_override ? std::to_string(*c.retention_days_override) : "NULL") + "," +
@@ -731,21 +879,22 @@ StorageStatus MysqlTrackAStore::create_chat(const ChatRecord& c) {
       (c.allow_media_upload ? "1" : "0") + "," + (c.allow_member_invite ? "1" : "0") + "," +
       quote_str_unlocked(c.extra_policy_json.empty() ? std::string_view("{}")
                                                      : c.extra_policy_json) +
-      ")";
+      "," + quote_str_unlocked(c.status.empty() ? std::string_view("active") : c.status) + "," +
+      (c.archived_at_ms.has_value() ? std::to_string(*c.archived_at_ms) : "NULL") + ")";
   return exec_unlocked(sql);
 }
 
 StorageResult<ChatRecord> MysqlTrackAStore::find_chat(std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) return StorageResult<ChatRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
+  if (!ensure_connected_unlocked()) return StorageResult<ChatRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, announcement_id, "
       "announcement_blob, announcement_sig, created_at_ms, slow_mode_max_msgs_per_min, "
       "mention_all_daily_limit_override, allow_guests_override, allow_media_upload, "
-      "allow_member_invite, extra_policy_json "
+      "allow_member_invite, extra_policy_json, status, archived_at_ms "
       "FROM chats WHERE chat_id=" + quote_str_unlocked(chat_id);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<ChatRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<ChatRecord>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
@@ -772,6 +921,9 @@ StorageResult<ChatRecord> MysqlTrackAStore::find_chat(std::string_view chat_id) 
   c.allow_member_invite = (field_u64(row, 13) != 0);
   c.extra_policy_json = field_str(row, lens, 14);
   if (c.extra_policy_json.empty()) c.extra_policy_json = "{}";
+  c.status = field_str(row, lens, 15);
+  if (c.status.empty()) c.status = "active";
+  if (row[16] != nullptr) c.archived_at_ms = field_i64(row, 16);
   return StorageResult<ChatRecord>::success(std::move(c));
 }
 
@@ -801,14 +953,14 @@ StorageStatus MysqlTrackAStore::upsert_chat_member(const ChatMemberRecord& m) {
 StorageResult<ChatMemberRecord> MysqlTrackAStore::find_chat_member(std::string_view chat_id,
                                                                    std::string_view principal_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) return StorageResult<ChatMemberRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
+  if (!ensure_connected_unlocked()) return StorageResult<ChatMemberRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT chat_id, principal_id, role, permission_mask, joined_epoch, join_state, "
       "wrapped_epoch_key_for_devices, updated_at_ms, last_read_seq, muted_until_ms, "
       "notifications_muted_until_ms FROM chat_members WHERE chat_id=" +
       quote_str_unlocked(chat_id) + " AND principal_id=" + quote_str_unlocked(principal_id);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<ChatMemberRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<ChatMemberRecord>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
@@ -832,7 +984,7 @@ StorageResult<ChatMemberRecord> MysqlTrackAStore::find_chat_member(std::string_v
 StorageResult<std::vector<ChatMemberRecord>> MysqlTrackAStore::list_active_chat_members(
     std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageResult<std::vector<ChatMemberRecord>>::failure(
         ProtocolErrorCode::InternalError, "not connected");
   }
@@ -841,9 +993,8 @@ StorageResult<std::vector<ChatMemberRecord>> MysqlTrackAStore::list_active_chat_
       "wrapped_epoch_key_for_devices, updated_at_ms, last_read_seq, muted_until_ms, "
       "notifications_muted_until_ms FROM chat_members WHERE chat_id=" +
       quote_str_unlocked(chat_id) + " AND join_state='active'";
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::vector<ChatMemberRecord>>::failure(
-        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<ChatMemberRecord>>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   std::vector<ChatMemberRecord> members;
@@ -870,7 +1021,7 @@ StorageResult<std::vector<ChatMemberRecord>> MysqlTrackAStore::list_active_chat_
 StorageResult<std::vector<ChatSummaryRecord>> MysqlTrackAStore::list_chats_for_principal(
     std::string_view principal_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageResult<std::vector<ChatSummaryRecord>>::failure(
         ProtocolErrorCode::InternalError, "not connected");
   }
@@ -882,13 +1033,12 @@ StorageResult<std::vector<ChatSummaryRecord>> MysqlTrackAStore::list_chats_for_p
       "COALESCE((SELECT MAX(msg.chat_seq) FROM messages msg WHERE msg.chat_id=c.chat_id), 0), "
       "m.muted_until_ms, m.notifications_muted_until_ms, c.slow_mode_max_msgs_per_min, "
       "c.mention_all_daily_limit_override, c.allow_guests_override, c.allow_media_upload, "
-      "c.allow_member_invite, c.extra_policy_json "
+      "c.allow_member_invite, c.extra_policy_json, c.status, c.archived_at_ms "
       "FROM chat_members m JOIN chats c ON c.chat_id=m.chat_id "
       "WHERE m.principal_id=" + quote_str_unlocked(principal_id) +
       " AND m.join_state='active' ORDER BY c.created_at_ms DESC";
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::vector<ChatSummaryRecord>>::failure(
-        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<ChatSummaryRecord>>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   std::vector<ChatSummaryRecord> out;
@@ -932,6 +1082,9 @@ StorageResult<std::vector<ChatSummaryRecord>> MysqlTrackAStore::list_chats_for_p
     s.chat.allow_member_invite = (field_u64(row, 23) != 0);
     s.chat.extra_policy_json = field_str(row, lens, 24);
     if (s.chat.extra_policy_json.empty()) s.chat.extra_policy_json = "{}";
+    s.chat.status = field_str(row, lens, 25);
+    if (s.chat.status.empty()) s.chat.status = "active";
+    if (row[26] != nullptr) s.chat.archived_at_ms = field_i64(row, 26);
     out.push_back(std::move(s));
   }
   return StorageResult<std::vector<ChatSummaryRecord>>::success(std::move(out));
@@ -939,17 +1092,18 @@ StorageResult<std::vector<ChatSummaryRecord>> MysqlTrackAStore::list_chats_for_p
 
 StorageResult<std::vector<ChatRecord>> MysqlTrackAStore::list_all_chats(uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageResult<std::vector<ChatRecord>>::failure(
         ProtocolErrorCode::InternalError, "not connected");
   }
   const std::string sql =
       "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, "
-      "announcement_id, announcement_blob, announcement_sig, created_at_ms "
+      "announcement_id, announcement_blob, announcement_sig, created_at_ms, "
+      "slow_mode_max_msgs_per_min, mention_all_daily_limit_override, allow_guests_override, "
+      "allow_media_upload, allow_member_invite, extra_policy_json, status, archived_at_ms "
       "FROM chats ORDER BY created_at_ms ASC LIMIT " + std::to_string(limit);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::vector<ChatRecord>>::failure(
-        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<ChatRecord>>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   std::vector<ChatRecord> out;
@@ -966,9 +1120,136 @@ StorageResult<std::vector<ChatRecord>> MysqlTrackAStore::list_all_chats(uint32_t
     c.announcement_blob = field_blob(row, lens, 6);
     c.announcement_sig = field_blob(row, lens, 7);
     c.created_at_ms = field_i64(row, 8);
+    c.slow_mode_max_msgs_per_min = static_cast<uint32_t>(field_u64(row, 9));
+    if (row[10] != nullptr) {
+      c.mention_all_daily_limit_override = static_cast<uint32_t>(field_u64(row, 10));
+    }
+    if (row[11] != nullptr) c.allow_guests_override = (field_u64(row, 11) != 0);
+    c.allow_media_upload = (field_u64(row, 12) != 0);
+    c.allow_member_invite = (field_u64(row, 13) != 0);
+    c.extra_policy_json = field_str(row, lens, 14);
+    if (c.extra_policy_json.empty()) c.extra_policy_json = "{}";
+    c.status = field_str(row, lens, 15);
+    if (c.status.empty()) c.status = "active";
+    if (row[16] != nullptr) c.archived_at_ms = field_i64(row, 16);
     out.push_back(std::move(c));
   }
   return StorageResult<std::vector<ChatRecord>>::success(std::move(out));
+}
+
+StorageResult<std::vector<ChatRecord>> MysqlTrackAStore::list_all_chats_page(
+    std::string_view after_chat_id,
+    uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<std::vector<ChatRecord>>::failure(
+        ProtocolErrorCode::InternalError, "not connected");
+  }
+  const uint32_t safe_limit = std::max<uint32_t>(limit, 1U);
+  const std::string where =
+      after_chat_id.empty() ? std::string() : (" WHERE chat_id > " + quote_str_unlocked(after_chat_id));
+  const std::string sql =
+      "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, "
+      "announcement_id, announcement_blob, announcement_sig, created_at_ms, "
+      "slow_mode_max_msgs_per_min, mention_all_daily_limit_override, allow_guests_override, "
+      "allow_media_upload, allow_member_invite, extra_policy_json, status, archived_at_ms "
+      "FROM chats" + where + " ORDER BY chat_id ASC LIMIT " + std::to_string(safe_limit);
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<ChatRecord>>::failure(qst.code, qst.message);
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  std::vector<ChatRecord> out;
+  MYSQL_ROW row = nullptr;
+  while (g.res && (row = mysql_fetch_row(g.res)) != nullptr) {
+    auto* lens = mysql_fetch_lengths(g.res);
+    ChatRecord c;
+    c.chat_id = field_str(row, lens, 0);
+    c.chat_type = field_str(row, lens, 1);
+    c.title = field_str(row, lens, 2);
+    c.current_epoch = field_u64(row, 3);
+    if (row[4] != nullptr) c.retention_days_override = static_cast<uint32_t>(field_u64(row, 4));
+    if (row[5] != nullptr) c.announcement_id = field_str(row, lens, 5);
+    c.announcement_blob = field_blob(row, lens, 6);
+    c.announcement_sig = field_blob(row, lens, 7);
+    c.created_at_ms = field_i64(row, 8);
+    c.slow_mode_max_msgs_per_min = static_cast<uint32_t>(field_u64(row, 9));
+    if (row[10] != nullptr) {
+      c.mention_all_daily_limit_override = static_cast<uint32_t>(field_u64(row, 10));
+    }
+    if (row[11] != nullptr) c.allow_guests_override = (field_u64(row, 11) != 0);
+    c.allow_media_upload = (field_u64(row, 12) != 0);
+    c.allow_member_invite = (field_u64(row, 13) != 0);
+    c.extra_policy_json = field_str(row, lens, 14);
+    if (c.extra_policy_json.empty()) c.extra_policy_json = "{}";
+    c.status = field_str(row, lens, 15);
+    if (c.status.empty()) c.status = "active";
+    if (row[16] != nullptr) c.archived_at_ms = field_i64(row, 16);
+    out.push_back(std::move(c));
+  }
+  return StorageResult<std::vector<ChatRecord>>::success(std::move(out));
+}
+
+StorageStatus MysqlTrackAStore::set_chat_status(std::string_view chat_id,
+                                                std::string_view status,
+                                                std::optional<int64_t> archived_at_ms) {
+  if (status != "active" && status != "archived") {
+    return StorageStatus::error(ProtocolErrorCode::InvalidIdentifier,
+                                "chat status must be 'active' or 'archived'");
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "UPDATE chats SET status=" + quote_str_unlocked(status) + ", archived_at_ms=" +
+      (archived_at_ms.has_value() ? std::to_string(*archived_at_ms) : "NULL") +
+      " WHERE chat_id=" + quote_str_unlocked(chat_id);
+  return exec_update_expect_found_unlocked(sql, "chat not found");
+}
+
+StorageStatus MysqlTrackAStore::purge_chat_hard_atomic(std::string_view chat_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
+    return st;
+  }
+  const std::string q_cid = quote_str_unlocked(chat_id);
+  const std::string chk = "SELECT 1 FROM chats WHERE chat_id=" + q_cid + " FOR UPDATE";
+  if (auto qst = query_unlocked(chk); !qst.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return qst;
+  }
+  {
+    MysqlResGuard g{mysql_store_result(conn_)};
+    if (!g.res || mysql_fetch_row(g.res) == nullptr) {
+      (void)exec_unlocked("ROLLBACK");
+      return StorageStatus::error(ProtocolErrorCode::NotFound, "chat not found");
+    }
+  }
+  const std::vector<std::string> steps = {
+      "UPDATE media_blobs b JOIN (SELECT DISTINCT sha256_hex FROM chat_media_refs WHERE chat_id=" +
+          q_cid + ") r ON r.sha256_hex=b.sha256_hex SET b.gc_eligible_after_ms=NULL",
+      "DELETE FROM messages_retained WHERE chat_id=" + q_cid,
+      "DELETE FROM recall_events WHERE chat_id=" + q_cid,
+      "DELETE FROM chat_media_refs WHERE chat_id=" + q_cid,
+      "DELETE FROM pinned_messages WHERE chat_id=" + q_cid,
+      "DELETE FROM message_reactions WHERE chat_id=" + q_cid,
+      "DELETE FROM mention_all_daily_usage WHERE chat_id=" + q_cid,
+      "DELETE FROM merkle_checkpoints WHERE chat_id=" + q_cid,
+      "DELETE FROM messages WHERE chat_id=" + q_cid,
+      "DELETE FROM chat_members WHERE chat_id=" + q_cid,
+      "DELETE FROM chats WHERE chat_id=" + q_cid,
+  };
+  for (const auto& step_sql : steps) {
+    if (auto st = exec_unlocked(step_sql); !st.ok()) {
+      (void)exec_unlocked("ROLLBACK");
+      return st;
+    }
+  }
+  if (auto cst = exec_unlocked("COMMIT"); !cst.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return cst;
+  }
+  return StorageStatus::success();
 }
 
 StorageStatus MysqlTrackAStore::update_member_read_cursor(std::string_view chat_id,
@@ -976,7 +1257,7 @@ StorageStatus MysqlTrackAStore::update_member_read_cursor(std::string_view chat_
                                                           uint64_t last_read_seq,
                                                           int64_t updated_at_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, "not connected");
   }
   const std::string sql =
@@ -992,8 +1273,8 @@ StorageStatus MysqlTrackAStore::update_member_read_cursor(std::string_view chat_
     const std::string chk =
         "SELECT 1 FROM chat_members WHERE chat_id=" + quote_str_unlocked(chat_id) +
         " AND principal_id=" + quote_str_unlocked(principal_id) + " AND join_state='active'";
-    if (mysql_real_query(conn_, chk.data(), static_cast<unsigned long>(chk.size())) != 0) {
-      return StorageStatus::error(ProtocolErrorCode::InternalError, mysql_error(conn_));
+    if (auto qst = query_unlocked(chk); !qst.ok()) {
+      return qst;
     }
     MysqlResGuard g{mysql_store_result(conn_)};
     if (!g.res || mysql_fetch_row(g.res) == nullptr) {
@@ -1007,7 +1288,7 @@ StorageResult<ActiveMessageMetadata> MysqlTrackAStore::find_message_sender(
     std::string_view chat_id,
     std::string_view message_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageResult<ActiveMessageMetadata>::failure(
         ProtocolErrorCode::InternalError, "not connected");
   }
@@ -1015,9 +1296,8 @@ StorageResult<ActiveMessageMetadata> MysqlTrackAStore::find_message_sender(
       "SELECT sender_id, created_at_ms, chat_seq FROM messages WHERE chat_id=" +
       quote_str_unlocked(chat_id) +
       " AND message_id=" + quote_str_unlocked(message_id) + " AND is_recalled=0";
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<ActiveMessageMetadata>::failure(
-        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<ActiveMessageMetadata>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
@@ -1170,7 +1450,7 @@ StorageStatus MysqlTrackAStore::consume_mention_all_quota_atomic(
                                 "@all mentions are disabled by server policy");
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, "not connected");
   }
   const std::string ins =
@@ -1203,7 +1483,7 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
                                                                 uint32_t limit,
                                                                 uint64_t min_epoch) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, "not connected");
+  if (!ensure_connected_unlocked()) return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, "not connected");
 
   // Enforce retention horizon: if caller's cursor points to a message older than
   // effective_cutoff_ms, reject immediately with RetentionExpiredGone (410 Gone).
@@ -1211,7 +1491,7 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
     const std::string chk = "SELECT created_at_ms FROM messages WHERE chat_id=" +
                             quote_str_unlocked(chat_id) + " AND chat_seq=" +
                             std::to_string(after_chat_seq);
-    if (mysql_real_query(conn_, chk.data(), static_cast<unsigned long>(chk.size())) == 0) {
+    if (query_unlocked(chk).ok()) {
       MysqlResGuard g{mysql_store_result(conn_)};
       if (MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr) {
         if (field_i64(row, 0) < effective_cutoff_ms) {
@@ -1238,8 +1518,8 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
       std::to_string(effective_cutoff_ms) + " AND m.epoch >= " + std::to_string(min_epoch) +
       " ORDER BY m.chat_seq ASC LIMIT " +
       std::to_string(safe_limit + 1U);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<SyncPageResult>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   SyncPageResult page;
@@ -1437,9 +1717,24 @@ StorageResult<uint64_t> MysqlTrackAStore::prune_expired_messages(std::string_vie
                                                                  int64_t effective_cutoff_ms) {
   // Atomically mark expired ACTIVE media refs as PURGEABLE (preserving RECALLED_RETAINED
   // for offline audit) and delete expired non-recalled messages.
+  // Hard boundary (ST-8): soft-archived chats MUST NEVER be pruned.
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
     return StorageResult<uint64_t>::failure(st.code, st.message);
+  }
+  {
+    const std::string chk =
+        "SELECT status FROM chats WHERE chat_id=" + quote_str_unlocked(chat_id);
+    if (query_unlocked(chk).ok()) {
+      MysqlResGuard g{mysql_store_result(conn_)};
+      if (MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr) {
+        auto* lens = mysql_fetch_lengths(g.res);
+        if (field_str(row, lens, 0) == "archived") {
+          (void)exec_unlocked("COMMIT");
+          return StorageResult<uint64_t>::success(0U);
+        }
+      }
+    }
   }
   (void)exec_unlocked("UPDATE chat_media_refs SET visibility_state='PURGEABLE' WHERE chat_id=" +
                       quote_str_unlocked(chat_id) + " AND created_at_ms < " +
@@ -1459,18 +1754,53 @@ StorageResult<uint64_t> MysqlTrackAStore::prune_expired_messages(std::string_vie
   return StorageResult<uint64_t>::success(deleted);
 }
 
+StorageResult<uint64_t> MysqlTrackAStore::prune_retained_messages_older_than(
+    int64_t retained_before_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
+    return StorageResult<uint64_t>::failure(st.code, st.message);
+  }
+  const std::string cut = std::to_string(retained_before_ms);
+  (void)exec_unlocked(
+      "UPDATE media_blobs b JOIN ("
+      "  SELECT DISTINCT r.sha256_hex FROM chat_media_refs r "
+      "  JOIN messages_retained mr ON mr.message_id=r.message_id "
+      "  WHERE r.visibility_state='RECALLED_RETAINED' AND mr.retained_at_ms < " +
+      cut + ") t ON t.sha256_hex=b.sha256_hex SET b.gc_eligible_after_ms=NULL");
+  if (auto st = exec_unlocked(
+          "UPDATE chat_media_refs r JOIN messages_retained mr ON mr.message_id=r.message_id "
+          "SET r.visibility_state='PURGEABLE' "
+          "WHERE r.visibility_state='RECALLED_RETAINED' AND mr.retained_at_ms < " +
+          cut);
+      !st.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return StorageResult<uint64_t>::failure(st.code, st.message);
+  }
+  if (auto st = exec_unlocked("DELETE FROM messages_retained WHERE retained_at_ms < " + cut);
+      !st.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return StorageResult<uint64_t>::failure(st.code, st.message);
+  }
+  const uint64_t deleted = last_affected_rows_;
+  if (auto cst = exec_unlocked("COMMIT"); !cst.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return StorageResult<uint64_t>::failure(cst.code, cst.message);
+  }
+  return StorageResult<uint64_t>::success(deleted);
+}
+
 StorageResult<RetainedMessageRecord> MysqlTrackAStore::fetch_retained_message(
     std::string_view chat_id,
     std::string_view message_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) return StorageResult<RetainedMessageRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
+  if (!ensure_connected_unlocked()) return StorageResult<RetainedMessageRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT message_id, chat_id, recall_event_id, sender_id, epoch, original_created_at_ms, "
       "ciphertext, content_nonce, wrapped_dek_group, group_wrap_nonce, wrapped_dek_audit, "
       "audit_key_version, sig_sender, merkle_leaf_hash, retained_at_ms FROM messages_retained "
       "WHERE chat_id=" + quote_str_unlocked(chat_id) + " AND message_id=" + quote_str_unlocked(message_id);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<RetainedMessageRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<RetainedMessageRecord>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
@@ -1497,11 +1827,25 @@ StorageResult<RetainedMessageRecord> MysqlTrackAStore::fetch_retained_message(
 
 StorageStatus MysqlTrackAStore::register_media_blob(const MediaBlobRecord& b) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, "not connected");
+  }
   return exec_unlocked(
-      "INSERT IGNORE INTO media_blobs (sha256_hex, size_bytes, storage_rel_path, mime_hint, created_at_ms) VALUES (" +
+      "INSERT INTO media_blobs (sha256_hex, size_bytes, storage_rel_path, mime_hint, "
+      "created_at_ms, gc_eligible_after_ms, uploader_user_id) VALUES (" +
       quote_str_unlocked(b.sha256_hex) + "," + std::to_string(b.size_bytes) + "," +
       quote_str_unlocked(b.storage_rel_path) + "," + quote_str_unlocked(b.mime_hint) + "," +
-      std::to_string(b.created_at_ms) + ")");
+      std::to_string(b.created_at_ms) + "," +
+      (b.gc_eligible_after_ms.has_value() ? std::to_string(*b.gc_eligible_after_ms) : "NULL") + "," +
+      quote_str_unlocked(b.uploader_user_id) +
+      ") ON DUPLICATE KEY UPDATE "
+      "gc_eligible_after_ms = CASE "
+      "  WHEN VALUES(gc_eligible_after_ms) IS NULL THEN gc_eligible_after_ms "
+      "  WHEN gc_eligible_after_ms IS NULL THEN VALUES(gc_eligible_after_ms) "
+      "  ELSE GREATEST(gc_eligible_after_ms, VALUES(gc_eligible_after_ms)) END, "
+      "uploader_user_id = CASE "
+      "  WHEN uploader_user_id = '' THEN VALUES(uploader_user_id) "
+      "  ELSE uploader_user_id END");
 }
 
 StorageStatus MysqlTrackAStore::attach_media_ref(std::string_view chat_id,
@@ -1510,11 +1854,16 @@ StorageStatus MysqlTrackAStore::attach_media_ref(std::string_view chat_id,
                                                  uint64_t epoch,
                                                  int64_t created_at_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return exec_unlocked(
+  auto st = exec_unlocked(
       "INSERT INTO chat_media_refs (chat_id, message_id, sha256_hex, epoch, visibility_state, created_at_ms) VALUES (" +
       quote_str_unlocked(chat_id) + "," + quote_str_unlocked(message_id) + "," +
       quote_str_unlocked(sha256_hex) + "," + std::to_string(epoch) + ",'ACTIVE'," +
       std::to_string(created_at_ms) + ")");
+  if (st.ok()) {
+    (void)exec_unlocked("UPDATE media_blobs SET gc_eligible_after_ms=NULL WHERE sha256_hex=" +
+                        quote_str_unlocked(sha256_hex));
+  }
+  return st;
 }
 
 StorageResult<MediaBlobRecord> MysqlTrackAStore::resolve_authorized_media_download(
@@ -1523,15 +1872,15 @@ StorageResult<MediaBlobRecord> MysqlTrackAStore::resolve_authorized_media_downlo
     int64_t effective_cutoff_ms,
     uint64_t min_epoch) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
+  if (!ensure_connected_unlocked()) return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT b.sha256_hex, b.size_bytes, b.storage_rel_path, b.mime_hint, b.created_at_ms, "
       "r.visibility_state, r.created_at_ms, r.epoch FROM chat_media_refs r "
       "JOIN media_blobs b ON b.sha256_hex=r.sha256_hex WHERE r.chat_id=" +
       quote_str_unlocked(chat_id) + " AND r.sha256_hex=" + quote_str_unlocked(sha256_hex) +
       " ORDER BY (r.visibility_state='ACTIVE') DESC, r.epoch DESC, r.created_at_ms DESC LIMIT 1";
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<MediaBlobRecord>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
@@ -1556,29 +1905,184 @@ StorageResult<MediaBlobRecord> MysqlTrackAStore::resolve_authorized_media_downlo
   return StorageResult<MediaBlobRecord>::success(std::move(b));
 }
 
+StorageResult<MediaBlobRecord> MysqlTrackAStore::find_media_blob(std::string_view sha256_hex) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "SELECT sha256_hex, size_bytes, storage_rel_path, mime_hint, created_at_ms, "
+      "gc_eligible_after_ms, uploader_user_id FROM media_blobs WHERE sha256_hex=" +
+      quote_str_unlocked(sha256_hex);
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<MediaBlobRecord>::failure(qst.code, qst.message);
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
+  if (!row) {
+    return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::NotFound,
+                                                   "media blob not found");
+  }
+  auto* lens = mysql_fetch_lengths(g.res);
+  MediaBlobRecord b;
+  b.sha256_hex = field_str(row, lens, 0);
+  b.size_bytes = field_u64(row, 1);
+  b.storage_rel_path = field_str(row, lens, 2);
+  b.mime_hint = field_str(row, lens, 3);
+  b.created_at_ms = field_i64(row, 4);
+  if (row[5] != nullptr) b.gc_eligible_after_ms = field_i64(row, 5);
+  b.uploader_user_id = field_str(row, lens, 6);
+  return StorageResult<MediaBlobRecord>::success(std::move(b));
+}
+
+StorageResult<MediaBlobRecord> MysqlTrackAStore::find_avatar_media_blob(
+    std::string_view sha256_hex) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "SELECT b.sha256_hex, b.size_bytes, b.storage_rel_path, b.mime_hint, b.created_at_ms, "
+      "b.gc_eligible_after_ms, b.uploader_user_id FROM media_blobs b "
+      "WHERE b.sha256_hex=" + quote_str_unlocked(sha256_hex) +
+      " AND EXISTS (SELECT 1 FROM users u WHERE u.avatar_sha256=b.sha256_hex) LIMIT 1";
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<MediaBlobRecord>::failure(qst.code, qst.message);
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
+  if (!row) {
+    return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::NotFound,
+                                                   "avatar media blob not found");
+  }
+  auto* lens = mysql_fetch_lengths(g.res);
+  MediaBlobRecord b;
+  b.sha256_hex = field_str(row, lens, 0);
+  b.size_bytes = field_u64(row, 1);
+  b.storage_rel_path = field_str(row, lens, 2);
+  b.mime_hint = field_str(row, lens, 3);
+  b.created_at_ms = field_i64(row, 4);
+  if (row[5] != nullptr) b.gc_eligible_after_ms = field_i64(row, 5);
+  b.uploader_user_id = field_str(row, lens, 6);
+  return StorageResult<MediaBlobRecord>::success(std::move(b));
+}
+
+StorageResult<bool> MysqlTrackAStore::can_principal_reference_media(
+    std::string_view principal_id,
+    std::string_view sha256_hex) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<bool>::failure(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string q_sha = quote_str_unlocked(sha256_hex);
+  const std::string q_pid = quote_str_unlocked(principal_id);
+  std::string uploader;
+  {
+    const std::string sql = "SELECT uploader_user_id FROM media_blobs WHERE sha256_hex=" + q_sha;
+    if (auto qst = query_unlocked(sql); !qst.ok()) {
+      return StorageResult<bool>::failure(qst.code, qst.message);
+    }
+    MysqlResGuard g{mysql_store_result(conn_)};
+    MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
+    if (!row) {
+      return StorageResult<bool>::success(false);
+    }
+    auto* lens = mysql_fetch_lengths(g.res);
+    uploader = field_str(row, lens, 0);
+  }
+  if (!uploader.empty() && uploader == principal_id) {
+    return StorageResult<bool>::success(true);
+  }
+  {
+    const std::string sql =
+        "SELECT 1 FROM chat_media_refs r "
+        "JOIN chat_members cm ON cm.chat_id=r.chat_id AND cm.principal_id=" + q_pid +
+        " AND cm.join_state='active' "
+        "JOIN chats c ON c.chat_id=r.chat_id AND c.status='active' "
+        "WHERE r.sha256_hex=" + q_sha +
+        " AND r.visibility_state='ACTIVE' AND r.epoch >= cm.joined_epoch LIMIT 1";
+    if (auto qst = query_unlocked(sql); !qst.ok()) {
+      return StorageResult<bool>::failure(qst.code, qst.message);
+    }
+    MysqlResGuard g{mysql_store_result(conn_)};
+    if (g.res && mysql_fetch_row(g.res) != nullptr) {
+      return StorageResult<bool>::success(true);
+    }
+  }
+  if (uploader.empty()) {
+    const std::string sql =
+        "SELECT 1 FROM chat_media_refs WHERE sha256_hex=" + q_sha + " LIMIT 1";
+    if (auto qst = query_unlocked(sql); !qst.ok()) {
+      return StorageResult<bool>::failure(qst.code, qst.message);
+    }
+    MysqlResGuard g{mysql_store_result(conn_)};
+    if (!g.res || mysql_fetch_row(g.res) == nullptr) {
+      return StorageResult<bool>::success(true);
+    }
+  }
+  return StorageResult<bool>::success(false);
+}
+
+StorageResult<uint64_t> MysqlTrackAStore::get_media_storage_usage_bytes(
+    std::string_view uploader_user_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "SELECT COALESCE(SUM(size_bytes), 0) FROM media_blobs WHERE uploader_user_id=" +
+      quote_str_unlocked(uploader_user_id);
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<uint64_t>::failure(qst.code, qst.message);
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
+  return StorageResult<uint64_t>::success(row ? field_u64(row, 0) : 0U);
+}
+
+StorageResult<uint64_t> MysqlTrackAStore::get_total_media_storage_usage_bytes() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql = "SELECT COALESCE(SUM(size_bytes), 0) FROM media_blobs";
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<uint64_t>::failure(qst.code, qst.message);
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
+  return StorageResult<uint64_t>::success(row ? field_u64(row, 0) : 0U);
+}
+
 StorageResult<std::vector<MediaBlobRecord>> MysqlTrackAStore::collect_and_delete_unreferenced_blobs(
-    uint32_t batch_limit) {
-  // CAS GC InnoDB transaction: collect media_blobs with zero ACTIVE and zero
-  // RECALLED_RETAINED references, delete their PURGEABLE refs and blob rows, and
-  // return the reclaimed records so CasMediaStorage can unlink disk files safely.
+    uint32_t batch_limit,
+    int64_t now_ms) {
+  // CAS GC InnoDB transaction: collect media_blobs whose upload grace period elapsed (ST-2),
+  // with zero ACTIVE/RECALLED_RETAINED chat_media_refs (BD-6) and not referenced by users.avatar_sha256 (ST-4).
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
     return StorageResult<std::vector<MediaBlobRecord>>::failure(st.code, st.message);
   }
   const std::string q =
       "SELECT b.sha256_hex, b.size_bytes, b.storage_rel_path, b.mime_hint, b.created_at_ms "
-      "FROM media_blobs b WHERE NOT EXISTS ("
-      "SELECT 1 FROM chat_media_refs r WHERE r.sha256_hex=b.sha256_hex "
-      "AND r.visibility_state IN ('ACTIVE','RECALLED_RETAINED')) LIMIT " +
+      "FROM media_blobs b "
+      "WHERE (b.gc_eligible_after_ms IS NULL OR b.gc_eligible_after_ms <= " +
+      std::to_string(now_ms) + ") "
+      "AND NOT EXISTS ("
+      "  SELECT 1 FROM chat_media_refs r WHERE r.sha256_hex=b.sha256_hex "
+      "  AND r.visibility_state IN ('ACTIVE','RECALLED_RETAINED')"
+      ") AND NOT EXISTS ("
+      "  SELECT 1 FROM users u WHERE u.avatar_sha256=b.sha256_hex"
+      ") LIMIT " +
       std::to_string(batch_limit);
-  if (mysql_real_query(conn_, q.data(), static_cast<unsigned long>(q.size())) != 0) {
+  if (auto qst = query_unlocked(q); !qst.ok()) {
     (void)exec_unlocked("ROLLBACK");
-    return StorageResult<std::vector<MediaBlobRecord>>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+    return StorageResult<std::vector<MediaBlobRecord>>::failure(qst.code, qst.message);
   }
   std::vector<MediaBlobRecord> out;
   {
     MysqlResGuard g{mysql_store_result(conn_)};
-    while (MYSQL_ROW row = mysql_fetch_row(g.res)) {
+    while (MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr) {
       auto* lens = mysql_fetch_lengths(g.res);
       MediaBlobRecord b;
       b.sha256_hex = field_str(row, lens, 0);
@@ -1604,13 +2108,13 @@ StorageResult<std::vector<MediaBlobRecord>> MysqlTrackAStore::collect_and_delete
 StorageResult<std::optional<MerkleCheckpointRecord>> MysqlTrackAStore::latest_checkpoint(
     std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) return StorageResult<std::optional<MerkleCheckpointRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
+  if (!ensure_connected_unlocked()) return StorageResult<std::optional<MerkleCheckpointRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT checkpoint_id, chat_id, checkpoint_seq, epoch, range_start_seq, range_end_seq, "
       "prev_checkpoint_hash, merkle_root, server_sig, created_at_ms FROM merkle_checkpoints "
       "WHERE chat_id=" + quote_str_unlocked(chat_id) + " ORDER BY checkpoint_seq DESC LIMIT 1";
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::optional<MerkleCheckpointRecord>>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::optional<MerkleCheckpointRecord>>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
@@ -1661,13 +2165,13 @@ StorageStatus MysqlTrackAStore::append_audit_log(const AuditLogRecord& a) {
 
 StorageResult<std::vector<AuditLogRecord>> MysqlTrackAStore::list_audit_logs(uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) return StorageResult<std::vector<AuditLogRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
+  if (!ensure_connected_unlocked()) return StorageResult<std::vector<AuditLogRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT audit_id, actor_id, actor_kind, action_type, target_chat_id, target_entity_id, "
       "metadata_json, prev_log_hash, entry_hash, created_at_ms FROM audit_logs ORDER BY created_at_ms DESC, audit_id DESC LIMIT " +
       std::to_string(limit);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::vector<AuditLogRecord>>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<AuditLogRecord>>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   std::vector<AuditLogRecord> out;
@@ -1709,7 +2213,7 @@ StorageResult<InviteTokenRecord> MysqlTrackAStore::consume_invite_token_atomic(
     std::string_view token_hash_sha256,
     int64_t now_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageResult<InviteTokenRecord>::failure(
         ProtocolErrorCode::InternalError, "not connected");
   }
@@ -1729,9 +2233,8 @@ StorageResult<InviteTokenRecord> MysqlTrackAStore::consume_invite_token_atomic(
       "SELECT invite_id, token_hash_sha256, created_by, max_uses, used_count, "
       "expires_at_ms, revoked_at_ms, note, created_at_ms "
       "FROM invite_tokens WHERE token_hash_sha256=" + quote_str_unlocked(token_hash_sha256);
-  if (mysql_real_query(conn_, sel.data(), static_cast<unsigned long>(sel.size())) != 0) {
-    return StorageResult<InviteTokenRecord>::failure(
-        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sel); !qst.ok()) {
+    return StorageResult<InviteTokenRecord>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   MYSQL_ROW row = mysql_fetch_row(g.res);
@@ -1754,7 +2257,7 @@ StorageResult<InviteTokenRecord> MysqlTrackAStore::consume_invite_token_atomic(
 
 StorageResult<std::vector<InviteTokenRecord>> MysqlTrackAStore::list_invite_tokens(uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageResult<std::vector<InviteTokenRecord>>::failure(
         ProtocolErrorCode::InternalError, "not connected");
   }
@@ -1762,9 +2265,8 @@ StorageResult<std::vector<InviteTokenRecord>> MysqlTrackAStore::list_invite_toke
       "SELECT invite_id, token_hash_sha256, created_by, max_uses, used_count, "
       "expires_at_ms, revoked_at_ms, note, created_at_ms "
       "FROM invite_tokens ORDER BY created_at_ms DESC LIMIT " + std::to_string(limit);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::vector<InviteTokenRecord>>::failure(
-        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<InviteTokenRecord>>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   std::vector<InviteTokenRecord> out;
@@ -1892,7 +2394,7 @@ StorageStatus MysqlTrackAStore::set_member_notifications_muted_until(
 StorageStatus MysqlTrackAStore::update_chat_slow_mode(std::string_view chat_id,
                                                       uint32_t max_msgs_per_min) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, "not connected");
   }
   return exec_update_expect_found_unlocked(
@@ -1904,7 +2406,7 @@ StorageStatus MysqlTrackAStore::update_chat_slow_mode(std::string_view chat_id,
 StorageStatus MysqlTrackAStore::update_chat_policy(std::string_view chat_id,
                                                    const ChatPolicyRecord& policy) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, "not connected");
   }
   const std::string sql =
@@ -1931,15 +2433,15 @@ StorageResult<uint32_t> MysqlTrackAStore::count_recent_messages_by_sender(
     std::string_view sender_id,
     int64_t since_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageResult<uint32_t>::failure(ProtocolErrorCode::InternalError, "not connected");
   }
   const std::string sql = "SELECT COUNT(*) FROM messages WHERE chat_id=" +
                           quote_str_unlocked(chat_id) +
                           " AND sender_id=" + quote_str_unlocked(sender_id) +
                           " AND created_at_ms>" + std::to_string(since_ms);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<uint32_t>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<uint32_t>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
@@ -1986,14 +2488,14 @@ StorageStatus MysqlTrackAStore::set_user_block(std::string_view blocker_user_id,
 StorageResult<bool> MysqlTrackAStore::is_user_blocked(std::string_view blocker_user_id,
                                                       std::string_view blocked_user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageResult<bool>::failure(ProtocolErrorCode::InternalError, "not connected");
   }
   const std::string sql =
       "SELECT 1 FROM user_blocks WHERE blocker_user_id=" + quote_str_unlocked(blocker_user_id) +
       " AND blocked_user_id=" + quote_str_unlocked(blocked_user_id) + " LIMIT 1";
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<bool>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<bool>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   return StorageResult<bool>::success(g.res && mysql_fetch_row(g.res) != nullptr);
@@ -2002,16 +2504,15 @@ StorageResult<bool> MysqlTrackAStore::is_user_blocked(std::string_view blocker_u
 StorageResult<std::vector<std::string>> MysqlTrackAStore::list_blocked_users(
     std::string_view blocker_user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (conn_ == nullptr) {
+  if (!ensure_connected_unlocked()) {
     return StorageResult<std::vector<std::string>>::failure(
         ProtocolErrorCode::InternalError, "not connected");
   }
   const std::string sql =
       "SELECT blocked_user_id FROM user_blocks WHERE blocker_user_id=" +
       quote_str_unlocked(blocker_user_id) + " ORDER BY created_at_ms DESC";
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::vector<std::string>>::failure(
-        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<std::string>>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   std::vector<std::string> out;
@@ -2048,8 +2549,8 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page_before(
       std::to_string(effective_cutoff_ms) + " AND m.epoch >= " + std::to_string(min_epoch) +
       " ORDER BY m.chat_seq DESC LIMIT " +
       std::to_string(safe_limit + 1U);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<SyncPageResult>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   SyncPageResult page;
@@ -2129,9 +2630,8 @@ StorageResult<std::vector<std::string>> MysqlTrackAStore::list_pinned_message_id
       "JOIN messages m ON m.message_id=p.message_id AND m.chat_id=p.chat_id "
       "WHERE p.chat_id=" + quote_str_unlocked(chat_id) +
       " AND p.pinned_flag=1 AND m.is_recalled=0 ORDER BY p.pinned_at_ms DESC";
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::vector<std::string>>::failure(
-        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<std::string>>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   std::vector<std::string> out;
@@ -2158,8 +2658,8 @@ StorageResult<uint64_t> MysqlTrackAStore::count_unread_mentions(std::string_view
       " AND is_recalled=0 AND sender_id != " + quote_str_unlocked(principal_id) +
       " AND (mention_all=1 OR LOCATE(" + quote_str_unlocked(quoted_pid) +
       ", mentioned_principal_ids_json) > 0)";
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<uint64_t>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   uint64_t cnt = 0;
@@ -2189,9 +2689,8 @@ StorageResult<std::vector<UserRecord>> MysqlTrackAStore::search_users(std::strin
       "WHERE status='active' AND (LOWER(username) LIKE LOWER(" + q_like +
       ") OR LOWER(display_name) LIKE LOWER(" + q_like + ")) ORDER BY username ASC LIMIT " +
       std::to_string(safe_limit);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::vector<UserRecord>>::failure(
-        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<UserRecord>>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   std::vector<UserRecord> out;
@@ -2231,11 +2730,10 @@ StorageResult<std::vector<PublicChatSummaryRecord>> MysqlTrackAStore::list_publi
   const std::string sql =
       "SELECT c.chat_id, c.title, "
       "(SELECT COUNT(*) FROM chat_members cm WHERE cm.chat_id=c.chat_id AND cm.join_state='active') "
-      "FROM chats c WHERE c.chat_type='public_channel'" + where_title +
+      "FROM chats c WHERE c.chat_type='public_channel' AND c.status='active'" + where_title +
       " ORDER BY c.created_at_ms DESC LIMIT " + std::to_string(safe_limit);
-  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-    return StorageResult<std::vector<PublicChatSummaryRecord>>::failure(
-        ProtocolErrorCode::InternalError, mysql_error(conn_));
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<PublicChatSummaryRecord>>::failure(qst.code, qst.message);
   }
   MysqlResGuard g{mysql_store_result(conn_)};
   std::vector<PublicChatSummaryRecord> out;

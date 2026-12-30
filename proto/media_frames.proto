@@ -11,6 +11,7 @@ message MediaUploadChunkRequest {
   uint64 chunk_offset = 5;
   bytes chunk_data = 6;
   string mime_hint = 7;
+  bool is_avatar = 8;            // True for controlled avatar upload (no chat_id required; <= 1 MiB)
 }
 
 message MediaUploadChunkAck {
@@ -24,6 +25,7 @@ message MediaDownloadRequest {
   string sha256_hex = 2;
   uint64 offset = 3;
   uint32 max_bytes = 4;
+  bool is_avatar = 5;            // True to download a registered user's avatar CAS blob without chat_id
 }
 
 message MediaDownloadChunkResponse {

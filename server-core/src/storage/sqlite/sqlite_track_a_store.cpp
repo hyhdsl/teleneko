@@ -264,7 +264,7 @@ StorageResult<ServerPolicyRecord> SqliteTrackAStore::get_policy() {
   const char* sql =
       "SELECT guest_enabled, guest_ttl_sec, default_retention_days, max_retention_days, "
       "active_audit_key_version, active_tak_pub, updated_at_ms, mention_all_daily_limit, "
-      "self_recall_window_sec, audit_policy_mode, audit_auditors_json "
+      "self_recall_window_sec, audit_policy_mode, audit_auditors_json, audit_retention_days "
       "FROM server_policies WHERE policy_id = 1";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<ServerPolicyRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -286,44 +286,184 @@ StorageResult<ServerPolicyRecord> SqliteTrackAStore::get_policy() {
       shared::crypto::parse_audit_policy_mode(col_text(g.stmt, 9))
           .value_or(shared::crypto::AuditPolicyMode::Single);
   rec.active_audit_auditors = deserialize_auditors_json(col_text(g.stmt, 10));
+  rec.audit_retention_days = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 11));
   return StorageResult<ServerPolicyRecord>::success(std::move(rec));
 }
 
 StorageStatus SqliteTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
+    return st;
+  }
+  {
+    StmtGuard g;
+    const char* sql =
+        "INSERT INTO server_policies (policy_id, guest_enabled, guest_ttl_sec, default_retention_days, "
+        "max_retention_days, active_audit_key_version, active_tak_pub, updated_at_ms, "
+        "mention_all_daily_limit, self_recall_window_sec, audit_policy_mode, audit_auditors_json, "
+        "audit_retention_days) "
+        "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(policy_id) DO UPDATE SET "
+        "guest_enabled=excluded.guest_enabled, guest_ttl_sec=excluded.guest_ttl_sec, "
+        "default_retention_days=excluded.default_retention_days, max_retention_days=excluded.max_retention_days, "
+        "active_audit_key_version=excluded.active_audit_key_version, active_tak_pub=excluded.active_tak_pub, "
+        "updated_at_ms=excluded.updated_at_ms, mention_all_daily_limit=excluded.mention_all_daily_limit, "
+        "self_recall_window_sec=excluded.self_recall_window_sec, "
+        "audit_policy_mode=excluded.audit_policy_mode, audit_auditors_json=excluded.audit_auditors_json, "
+        "audit_retention_days=excluded.audit_retention_days";
+    if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageStatus::error(ProtocolErrorCode::InternalError, std::move(err));
+    }
+    const std::string mode_str(shared::crypto::audit_policy_mode_to_string(p.audit_policy_mode));
+    const std::string auditors_json = serialize_auditors_json(p.active_audit_auditors);
+    sqlite3_bind_int(g.stmt, 1, p.guest_enabled ? 1 : 0);
+    sqlite3_bind_int64(g.stmt, 2, p.guest_ttl_sec);
+    sqlite3_bind_int64(g.stmt, 3, p.default_retention_days);
+    sqlite3_bind_int64(g.stmt, 4, p.max_retention_days);
+    sqlite3_bind_int64(g.stmt, 5, p.active_audit_key_version);
+    bind_blob(g.stmt, 6, p.active_tak_pub.data(), p.active_tak_pub.size());
+    sqlite3_bind_int64(g.stmt, 7, p.updated_at_ms);
+    sqlite3_bind_int64(g.stmt, 8, p.mention_all_daily_limit);
+    sqlite3_bind_int64(g.stmt, 9, p.self_recall_window_sec);
+    sqlite3_bind_text(g.stmt, 10, mode_str.c_str(), static_cast<int>(mode_str.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(g.stmt, 11, auditors_json.c_str(), static_cast<int>(auditors_json.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(g.stmt, 12, p.audit_retention_days);
+    if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageStatus::error(ProtocolErrorCode::InternalError, std::move(err));
+    }
+  }
+
+  // Auto-archive active audit key version snapshot into audit_key_history (KEY-5).
+  const auto eff = p.effective_audit_policy();
+  const std::string eff_mode(shared::crypto::audit_policy_mode_to_string(eff.mode));
+  const std::string eff_auditors_json = serialize_auditors_json(eff.auditors);
+  {
+    StmtGuard retire;
+    const char* retire_sql =
+        "UPDATE audit_key_history SET retired_at_ms = ? "
+        "WHERE audit_key_version <> ? AND retired_at_ms IS NULL";
+    if (sqlite3_prepare_v2(db_, retire_sql, -1, &retire.stmt, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(retire.stmt, 1, p.updated_at_ms);
+      sqlite3_bind_int64(retire.stmt, 2, p.active_audit_key_version);
+      (void)sqlite3_step(retire.stmt);
+    }
+  }
+  {
+    StmtGuard hist;
+    const char* hist_sql =
+        "INSERT INTO audit_key_history (audit_key_version, mode, auditors_json, activated_at_ms, retired_at_ms) "
+        "VALUES (?, ?, ?, ?, NULL) "
+        "ON CONFLICT(audit_key_version) DO UPDATE SET "
+        "mode=excluded.mode, auditors_json=excluded.auditors_json, retired_at_ms=NULL";
+    if (sqlite3_prepare_v2(db_, hist_sql, -1, &hist.stmt, nullptr) != SQLITE_OK) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageStatus::error(ProtocolErrorCode::InternalError, std::move(err));
+    }
+    sqlite3_bind_int64(hist.stmt, 1, p.active_audit_key_version);
+    sqlite3_bind_text(hist.stmt, 2, eff_mode.c_str(), static_cast<int>(eff_mode.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(hist.stmt, 3, eff_auditors_json.c_str(),
+                      static_cast<int>(eff_auditors_json.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(hist.stmt, 4, p.updated_at_ms);
+    if (sqlite3_step(hist.stmt) != SQLITE_DONE) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageStatus::error(ProtocolErrorCode::InternalError, std::move(err));
+    }
+  }
+
+  if (auto cst = exec_sql_unlocked("COMMIT;"); !cst.ok()) {
+    (void)exec_sql_unlocked("ROLLBACK;");
+    return cst;
+  }
+  return StorageStatus::success();
+}
+
+StorageStatus SqliteTrackAStore::record_audit_key_history(const AuditKeyHistoryRecord& rec) {
+  std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
   const char* sql =
-      "INSERT INTO server_policies (policy_id, guest_enabled, guest_ttl_sec, default_retention_days, "
-      "max_retention_days, active_audit_key_version, active_tak_pub, updated_at_ms, "
-      "mention_all_daily_limit, self_recall_window_sec, audit_policy_mode, audit_auditors_json) "
-      "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-      "ON CONFLICT(policy_id) DO UPDATE SET "
-      "guest_enabled=excluded.guest_enabled, guest_ttl_sec=excluded.guest_ttl_sec, "
-      "default_retention_days=excluded.default_retention_days, max_retention_days=excluded.max_retention_days, "
-      "active_audit_key_version=excluded.active_audit_key_version, active_tak_pub=excluded.active_tak_pub, "
-      "updated_at_ms=excluded.updated_at_ms, mention_all_daily_limit=excluded.mention_all_daily_limit, "
-      "self_recall_window_sec=excluded.self_recall_window_sec, "
-      "audit_policy_mode=excluded.audit_policy_mode, audit_auditors_json=excluded.audit_auditors_json";
+      "INSERT INTO audit_key_history (audit_key_version, mode, auditors_json, activated_at_ms, retired_at_ms) "
+      "VALUES (?, ?, ?, ?, ?) "
+      "ON CONFLICT(audit_key_version) DO UPDATE SET "
+      "mode=excluded.mode, auditors_json=excluded.auditors_json, "
+      "activated_at_ms=excluded.activated_at_ms, retired_at_ms=excluded.retired_at_ms";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
-  const std::string mode_str(shared::crypto::audit_policy_mode_to_string(p.audit_policy_mode));
-  const std::string auditors_json = serialize_auditors_json(p.active_audit_auditors);
-  sqlite3_bind_int(g.stmt, 1, p.guest_enabled ? 1 : 0);
-  sqlite3_bind_int64(g.stmt, 2, p.guest_ttl_sec);
-  sqlite3_bind_int64(g.stmt, 3, p.default_retention_days);
-  sqlite3_bind_int64(g.stmt, 4, p.max_retention_days);
-  sqlite3_bind_int64(g.stmt, 5, p.active_audit_key_version);
-  bind_blob(g.stmt, 6, p.active_tak_pub.data(), p.active_tak_pub.size());
-  sqlite3_bind_int64(g.stmt, 7, p.updated_at_ms);
-  sqlite3_bind_int64(g.stmt, 8, p.mention_all_daily_limit);
-  sqlite3_bind_int64(g.stmt, 9, p.self_recall_window_sec);
-  sqlite3_bind_text(g.stmt, 10, mode_str.c_str(), static_cast<int>(mode_str.size()), SQLITE_TRANSIENT);
-  sqlite3_bind_text(g.stmt, 11, auditors_json.c_str(), static_cast<int>(auditors_json.size()), SQLITE_TRANSIENT);
+  const std::string mode_str(shared::crypto::audit_policy_mode_to_string(rec.mode));
+  const std::string auditors_json = serialize_auditors_json(rec.auditors);
+  sqlite3_bind_int64(g.stmt, 1, rec.audit_key_version);
+  sqlite3_bind_text(g.stmt, 2, mode_str.c_str(), static_cast<int>(mode_str.size()), SQLITE_TRANSIENT);
+  sqlite3_bind_text(g.stmt, 3, auditors_json.c_str(), static_cast<int>(auditors_json.size()), SQLITE_TRANSIENT);
+  sqlite3_bind_int64(g.stmt, 4, rec.activated_at_ms);
+  if (rec.retired_at_ms.has_value()) {
+    sqlite3_bind_int64(g.stmt, 5, *rec.retired_at_ms);
+  } else {
+    sqlite3_bind_null(g.stmt, 5);
+  }
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
   return StorageStatus::success();
+}
+
+StorageResult<AuditKeyHistoryRecord> SqliteTrackAStore::find_audit_key_history(
+    uint32_t audit_key_version) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT audit_key_version, mode, auditors_json, activated_at_ms, retired_at_ms "
+      "FROM audit_key_history WHERE audit_key_version = ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<AuditKeyHistoryRecord>::failure(ProtocolErrorCode::InternalError,
+                                                         sqlite3_errmsg(db_));
+  }
+  sqlite3_bind_int64(g.stmt, 1, audit_key_version);
+  if (sqlite3_step(g.stmt) != SQLITE_ROW) {
+    return StorageResult<AuditKeyHistoryRecord>::failure(ProtocolErrorCode::NotFound,
+                                                         "audit key history version not found");
+  }
+  AuditKeyHistoryRecord r;
+  r.audit_key_version = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 0));
+  r.mode = shared::crypto::parse_audit_policy_mode(col_text(g.stmt, 1))
+               .value_or(shared::crypto::AuditPolicyMode::Single);
+  r.auditors = deserialize_auditors_json(col_text(g.stmt, 2));
+  r.activated_at_ms = sqlite3_column_int64(g.stmt, 3);
+  if (sqlite3_column_type(g.stmt, 4) != SQLITE_NULL) {
+    r.retired_at_ms = sqlite3_column_int64(g.stmt, 4);
+  }
+  return StorageResult<AuditKeyHistoryRecord>::success(std::move(r));
+}
+
+StorageResult<std::vector<AuditKeyHistoryRecord>> SqliteTrackAStore::list_audit_key_history() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT audit_key_version, mode, auditors_json, activated_at_ms, retired_at_ms "
+      "FROM audit_key_history ORDER BY audit_key_version ASC";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::vector<AuditKeyHistoryRecord>>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  std::vector<AuditKeyHistoryRecord> out;
+  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    AuditKeyHistoryRecord r;
+    r.audit_key_version = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 0));
+    r.mode = shared::crypto::parse_audit_policy_mode(col_text(g.stmt, 1))
+                 .value_or(shared::crypto::AuditPolicyMode::Single);
+    r.auditors = deserialize_auditors_json(col_text(g.stmt, 2));
+    r.activated_at_ms = sqlite3_column_int64(g.stmt, 3);
+    if (sqlite3_column_type(g.stmt, 4) != SQLITE_NULL) {
+      r.retired_at_ms = sqlite3_column_int64(g.stmt, 4);
+    }
+    out.push_back(std::move(r));
+  }
+  return StorageResult<std::vector<AuditKeyHistoryRecord>>::success(std::move(out));
 }
 
 StorageStatus SqliteTrackAStore::create_user(const UserRecord& u) {
@@ -740,8 +880,9 @@ StorageStatus SqliteTrackAStore::create_chat(const ChatRecord& c) {
   const char* sql =
       "INSERT INTO chats (chat_id, chat_type, title, current_epoch, retention_days_override, "
       "created_at_ms, slow_mode_max_msgs_per_min, mention_all_daily_limit_override, "
-      "allow_guests_override, allow_media_upload, allow_member_invite, extra_policy_json) "
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+      "allow_guests_override, allow_media_upload, allow_member_invite, extra_policy_json, "
+      "status, archived_at_ms) "
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -769,6 +910,12 @@ StorageStatus SqliteTrackAStore::create_chat(const ChatRecord& c) {
   sqlite3_bind_int64(g.stmt, 10, c.allow_media_upload ? 1 : 0);
   sqlite3_bind_int64(g.stmt, 11, c.allow_member_invite ? 1 : 0);
   bind_text(g.stmt, 12, c.extra_policy_json.empty() ? std::string_view("{}") : c.extra_policy_json);
+  bind_text(g.stmt, 13, c.status.empty() ? std::string_view("active") : c.status);
+  if (c.archived_at_ms.has_value()) {
+    sqlite3_bind_int64(g.stmt, 14, *c.archived_at_ms);
+  } else {
+    sqlite3_bind_null(g.stmt, 14);
+  }
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -782,7 +929,8 @@ StorageResult<ChatRecord> SqliteTrackAStore::find_chat(std::string_view chat_id)
       "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, "
       "announcement_id, announcement_blob, announcement_sig, created_at_ms, "
       "slow_mode_max_msgs_per_min, mention_all_daily_limit_override, allow_guests_override, "
-      "allow_media_upload, allow_member_invite, extra_policy_json FROM chats WHERE chat_id = ?";
+      "allow_media_upload, allow_member_invite, extra_policy_json, status, archived_at_ms "
+      "FROM chats WHERE chat_id = ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<ChatRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -815,6 +963,11 @@ StorageResult<ChatRecord> SqliteTrackAStore::find_chat(std::string_view chat_id)
   c.allow_member_invite = (sqlite3_column_int64(g.stmt, 13) != 0);
   c.extra_policy_json = col_text(g.stmt, 14);
   if (c.extra_policy_json.empty()) c.extra_policy_json = "{}";
+  c.status = col_text(g.stmt, 15);
+  if (c.status.empty()) c.status = "active";
+  if (sqlite3_column_type(g.stmt, 16) != SQLITE_NULL) {
+    c.archived_at_ms = sqlite3_column_int64(g.stmt, 16);
+  }
   return StorageResult<ChatRecord>::success(std::move(c));
 }
 
@@ -931,7 +1084,7 @@ StorageResult<std::vector<ChatSummaryRecord>> SqliteTrackAStore::list_chats_for_
       "COALESCE((SELECT MAX(msg.chat_seq) FROM messages msg WHERE msg.chat_id = c.chat_id), 0), "
       "m.muted_until_ms, m.notifications_muted_until_ms, c.slow_mode_max_msgs_per_min, "
       "c.mention_all_daily_limit_override, c.allow_guests_override, c.allow_media_upload, "
-      "c.allow_member_invite, c.extra_policy_json "
+      "c.allow_member_invite, c.extra_policy_json, c.status, c.archived_at_ms "
       "FROM chat_members m JOIN chats c ON c.chat_id = m.chat_id "
       "WHERE m.principal_id = ? AND m.join_state = 'active' ORDER BY c.created_at_ms DESC";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -979,6 +1132,11 @@ StorageResult<std::vector<ChatSummaryRecord>> SqliteTrackAStore::list_chats_for_
     s.chat.allow_member_invite = (sqlite3_column_int64(g.stmt, 23) != 0);
     s.chat.extra_policy_json = col_text(g.stmt, 24);
     if (s.chat.extra_policy_json.empty()) s.chat.extra_policy_json = "{}";
+    s.chat.status = col_text(g.stmt, 25);
+    if (s.chat.status.empty()) s.chat.status = "active";
+    if (sqlite3_column_type(g.stmt, 26) != SQLITE_NULL) {
+      s.chat.archived_at_ms = sqlite3_column_int64(g.stmt, 26);
+    }
     out.push_back(std::move(s));
   }
   return StorageResult<std::vector<ChatSummaryRecord>>::success(std::move(out));
@@ -989,7 +1147,9 @@ StorageResult<std::vector<ChatRecord>> SqliteTrackAStore::list_all_chats(uint32_
   StmtGuard g;
   const char* sql =
       "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, "
-      "announcement_id, announcement_blob, announcement_sig, created_at_ms "
+      "announcement_id, announcement_blob, announcement_sig, created_at_ms, "
+      "slow_mode_max_msgs_per_min, mention_all_daily_limit_override, allow_guests_override, "
+      "allow_media_upload, allow_member_invite, extra_policy_json, status, archived_at_ms "
       "FROM chats ORDER BY created_at_ms ASC LIMIT ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<std::vector<ChatRecord>>::failure(
@@ -1012,9 +1172,175 @@ StorageResult<std::vector<ChatRecord>> SqliteTrackAStore::list_all_chats(uint32_
     c.announcement_blob = col_blob(g.stmt, 6);
     c.announcement_sig = col_blob(g.stmt, 7);
     c.created_at_ms = sqlite3_column_int64(g.stmt, 8);
+    c.slow_mode_max_msgs_per_min = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 9));
+    if (sqlite3_column_type(g.stmt, 10) != SQLITE_NULL) {
+      c.mention_all_daily_limit_override = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 10));
+    }
+    if (sqlite3_column_type(g.stmt, 11) != SQLITE_NULL) {
+      c.allow_guests_override = (sqlite3_column_int64(g.stmt, 11) != 0);
+    }
+    c.allow_media_upload = (sqlite3_column_int64(g.stmt, 12) != 0);
+    c.allow_member_invite = (sqlite3_column_int64(g.stmt, 13) != 0);
+    c.extra_policy_json = col_text(g.stmt, 14);
+    if (c.extra_policy_json.empty()) c.extra_policy_json = "{}";
+    c.status = col_text(g.stmt, 15);
+    if (c.status.empty()) c.status = "active";
+    if (sqlite3_column_type(g.stmt, 16) != SQLITE_NULL) {
+      c.archived_at_ms = sqlite3_column_int64(g.stmt, 16);
+    }
     out.push_back(std::move(c));
   }
   return StorageResult<std::vector<ChatRecord>>::success(std::move(out));
+}
+
+StorageResult<std::vector<ChatRecord>> SqliteTrackAStore::list_all_chats_page(
+    std::string_view after_chat_id,
+    uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const uint32_t safe_limit = std::max<uint32_t>(limit, 1U);
+  const char* sql =
+      "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, "
+      "announcement_id, announcement_blob, announcement_sig, created_at_ms, "
+      "slow_mode_max_msgs_per_min, mention_all_daily_limit_override, allow_guests_override, "
+      "allow_media_upload, allow_member_invite, extra_policy_json, status, archived_at_ms "
+      "FROM chats WHERE (? = '' OR chat_id > ?) ORDER BY chat_id ASC LIMIT ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::vector<ChatRecord>>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, after_chat_id);
+  bind_text(g.stmt, 2, after_chat_id);
+  sqlite3_bind_int64(g.stmt, 3, static_cast<int64_t>(safe_limit));
+  std::vector<ChatRecord> out;
+  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    ChatRecord c;
+    c.chat_id = col_text(g.stmt, 0);
+    c.chat_type = col_text(g.stmt, 1);
+    c.title = col_text(g.stmt, 2);
+    c.current_epoch = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 3));
+    if (sqlite3_column_type(g.stmt, 4) != SQLITE_NULL) {
+      c.retention_days_override = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 4));
+    }
+    if (sqlite3_column_type(g.stmt, 5) != SQLITE_NULL) {
+      c.announcement_id = col_text(g.stmt, 5);
+    }
+    c.announcement_blob = col_blob(g.stmt, 6);
+    c.announcement_sig = col_blob(g.stmt, 7);
+    c.created_at_ms = sqlite3_column_int64(g.stmt, 8);
+    c.slow_mode_max_msgs_per_min = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 9));
+    if (sqlite3_column_type(g.stmt, 10) != SQLITE_NULL) {
+      c.mention_all_daily_limit_override = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 10));
+    }
+    if (sqlite3_column_type(g.stmt, 11) != SQLITE_NULL) {
+      c.allow_guests_override = (sqlite3_column_int64(g.stmt, 11) != 0);
+    }
+    c.allow_media_upload = (sqlite3_column_int64(g.stmt, 12) != 0);
+    c.allow_member_invite = (sqlite3_column_int64(g.stmt, 13) != 0);
+    c.extra_policy_json = col_text(g.stmt, 14);
+    if (c.extra_policy_json.empty()) c.extra_policy_json = "{}";
+    c.status = col_text(g.stmt, 15);
+    if (c.status.empty()) c.status = "active";
+    if (sqlite3_column_type(g.stmt, 16) != SQLITE_NULL) {
+      c.archived_at_ms = sqlite3_column_int64(g.stmt, 16);
+    }
+    out.push_back(std::move(c));
+  }
+  return StorageResult<std::vector<ChatRecord>>::success(std::move(out));
+}
+
+StorageStatus SqliteTrackAStore::set_chat_status(std::string_view chat_id,
+                                                 std::string_view status,
+                                                 std::optional<int64_t> archived_at_ms) {
+  if (status != "active" && status != "archived") {
+    return StorageStatus::error(ProtocolErrorCode::InvalidIdentifier,
+                                "chat status must be 'active' or 'archived'");
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql = "UPDATE chats SET status = ?, archived_at_ms = ? WHERE chat_id = ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, status);
+  if (archived_at_ms.has_value()) {
+    sqlite3_bind_int64(g.stmt, 2, *archived_at_ms);
+  } else {
+    sqlite3_bind_null(g.stmt, 2);
+  }
+  bind_text(g.stmt, 3, chat_id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "chat not found");
+  }
+  return StorageStatus::success();
+}
+
+StorageStatus SqliteTrackAStore::purge_chat_hard_atomic(std::string_view chat_id) {
+  // Hard delete (CLI-only): strictly ordered to satisfy all FOREIGN KEY constraints
+  // (especially messages_retained.recall_event_id ON DELETE RESTRICT) and immediately
+  // clear upload grace timers on blobs that were attached to this purged chat so the
+  // subsequent CAS GC loop can reclaim exclusively-owned disk files to zero.
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
+    return st;
+  }
+
+  {
+    StmtGuard chk;
+    if (sqlite3_prepare_v2(db_, "SELECT 1 FROM chats WHERE chat_id = ?", -1, &chk.stmt, nullptr) !=
+        SQLITE_OK) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageStatus::error(ProtocolErrorCode::InternalError, std::move(err));
+    }
+    bind_text(chk.stmt, 1, chat_id);
+    if (sqlite3_step(chk.stmt) != SQLITE_ROW) {
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageStatus::error(ProtocolErrorCode::NotFound, "chat not found");
+    }
+  }
+
+  auto run_bound_stmt = [&](const char* sql) -> StorageStatus {
+    StmtGuard s;
+    if (sqlite3_prepare_v2(db_, sql, -1, &s.stmt, nullptr) != SQLITE_OK) {
+      return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+    }
+    bind_text(s.stmt, 1, chat_id);
+    if (sqlite3_step(s.stmt) != SQLITE_DONE) {
+      return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+    }
+    return StorageStatus::success();
+  };
+
+  static constexpr const char* kPurgeSteps[] = {
+      "UPDATE media_blobs SET gc_eligible_after_ms = NULL "
+      "WHERE sha256_hex IN (SELECT DISTINCT sha256_hex FROM chat_media_refs WHERE chat_id = ?)",
+      "DELETE FROM messages_retained WHERE chat_id = ?",
+      "DELETE FROM recall_events WHERE chat_id = ?",
+      "DELETE FROM chat_media_refs WHERE chat_id = ?",
+      "DELETE FROM pinned_messages WHERE chat_id = ?",
+      "DELETE FROM message_reactions WHERE chat_id = ?",
+      "DELETE FROM mention_all_daily_usage WHERE chat_id = ?",
+      "DELETE FROM merkle_checkpoints WHERE chat_id = ?",
+      "DELETE FROM messages WHERE chat_id = ?",
+      "DELETE FROM chat_members WHERE chat_id = ?",
+      "DELETE FROM chats WHERE chat_id = ?",
+  };
+  for (const char* step_sql : kPurgeSteps) {
+    if (auto st = run_bound_stmt(step_sql); !st.ok()) {
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return st;
+    }
+  }
+
+  if (auto cst = exec_sql_unlocked("COMMIT;"); !cst.ok()) {
+    (void)exec_sql_unlocked("ROLLBACK;");
+    return cst;
+  }
+  return StorageStatus::success();
 }
 
 StorageStatus SqliteTrackAStore::update_member_read_cursor(std::string_view chat_id,
@@ -1653,9 +1979,22 @@ StorageResult<uint64_t> SqliteTrackAStore::prune_expired_messages(std::string_vi
                                                                   int64_t effective_cutoff_ms) {
   // Atomically mark expired ACTIVE media refs as PURGEABLE (preserving RECALLED_RETAINED
   // for offline audit) and delete expired non-recalled messages.
+  // Hard boundary (ST-8): soft-archived chats MUST NEVER be pruned.
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
     return StorageResult<uint64_t>::failure(st.code, st.message);
+  }
+
+  {
+    StmtGuard chk;
+    if (sqlite3_prepare_v2(db_, "SELECT status FROM chats WHERE chat_id = ?", -1, &chk.stmt,
+                           nullptr) == SQLITE_OK) {
+      bind_text(chk.stmt, 1, chat_id);
+      if (sqlite3_step(chk.stmt) == SQLITE_ROW && col_text(chk.stmt, 0) == "archived") {
+        (void)exec_sql_unlocked("COMMIT;");
+        return StorageResult<uint64_t>::success(0U);
+      }
+    }
   }
 
   // Transition expired active media refs to PURGEABLE; keep RECALLED_RETAINED intact for audit.
@@ -1683,6 +2022,73 @@ StorageResult<uint64_t> SqliteTrackAStore::prune_expired_messages(std::string_vi
     }
     bind_text(del.stmt, 1, chat_id);
     sqlite3_bind_int64(del.stmt, 2, effective_cutoff_ms);
+    if (sqlite3_step(del.stmt) != SQLITE_DONE) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, std::move(err));
+    }
+    deleted = static_cast<uint64_t>(sqlite3_changes(db_));
+  }
+
+  if (auto cst = exec_sql_unlocked("COMMIT;"); !cst.ok()) {
+    (void)exec_sql_unlocked("ROLLBACK;");
+    return StorageResult<uint64_t>::failure(cst.code, cst.message);
+  }
+  return StorageResult<uint64_t>::success(deleted);
+}
+
+StorageResult<uint64_t> SqliteTrackAStore::prune_retained_messages_older_than(
+    int64_t retained_before_ms) {
+  // Explicit admin-only audit retention pruning (BD-6): deletes messages_retained older
+  // than retained_before_ms and transitions their RECALLED_RETAINED media refs to PURGEABLE.
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
+    return StorageResult<uint64_t>::failure(st.code, st.message);
+  }
+
+  {
+    StmtGuard clr;
+    const char* sql =
+        "UPDATE media_blobs SET gc_eligible_after_ms = NULL "
+        "WHERE sha256_hex IN ("
+        "  SELECT DISTINCT r.sha256_hex FROM chat_media_refs r "
+        "  WHERE r.visibility_state = 'RECALLED_RETAINED' "
+        "    AND r.message_id IN (SELECT message_id FROM messages_retained WHERE retained_at_ms < ?)"
+        ")";
+    if (sqlite3_prepare_v2(db_, sql, -1, &clr.stmt, nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(clr.stmt, 1, retained_before_ms);
+      (void)sqlite3_step(clr.stmt);
+    }
+  }
+  {
+    StmtGuard upd;
+    const char* sql =
+        "UPDATE chat_media_refs SET visibility_state = 'PURGEABLE' "
+        "WHERE visibility_state = 'RECALLED_RETAINED' "
+        "  AND message_id IN (SELECT message_id FROM messages_retained WHERE retained_at_ms < ?)";
+    if (sqlite3_prepare_v2(db_, sql, -1, &upd.stmt, nullptr) != SQLITE_OK) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, std::move(err));
+    }
+    sqlite3_bind_int64(upd.stmt, 1, retained_before_ms);
+    if (sqlite3_step(upd.stmt) != SQLITE_DONE) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, std::move(err));
+    }
+  }
+
+  uint64_t deleted = 0;
+  {
+    StmtGuard del;
+    const char* sql = "DELETE FROM messages_retained WHERE retained_at_ms < ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &del.stmt, nullptr) != SQLITE_OK) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, std::move(err));
+    }
+    sqlite3_bind_int64(del.stmt, 1, retained_before_ms);
     if (sqlite3_step(del.stmt) != SQLITE_DONE) {
       std::string err = sqlite3_errmsg(db_);
       (void)exec_sql_unlocked("ROLLBACK;");
@@ -1738,9 +2144,20 @@ StorageResult<RetainedMessageRecord> SqliteTrackAStore::fetch_retained_message(
 StorageStatus SqliteTrackAStore::register_media_blob(const MediaBlobRecord& b) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
+  // On duplicate SHA-256 re-upload, extend upload grace period (ST-2) without ever allowing
+  // a later uploader to overwrite an existing non-empty uploader_user_id (ST-7).
   const char* sql =
-      "INSERT OR IGNORE INTO media_blobs (sha256_hex, size_bytes, storage_rel_path, mime_hint, created_at_ms) "
-      "VALUES (?, ?, ?, ?, ?)";
+      "INSERT INTO media_blobs (sha256_hex, size_bytes, storage_rel_path, mime_hint, "
+      "created_at_ms, gc_eligible_after_ms, uploader_user_id) "
+      "VALUES (?, ?, ?, ?, ?, ?, ?) "
+      "ON CONFLICT(sha256_hex) DO UPDATE SET "
+      "gc_eligible_after_ms = CASE "
+      "  WHEN excluded.gc_eligible_after_ms IS NULL THEN media_blobs.gc_eligible_after_ms "
+      "  WHEN media_blobs.gc_eligible_after_ms IS NULL THEN excluded.gc_eligible_after_ms "
+      "  ELSE MAX(media_blobs.gc_eligible_after_ms, excluded.gc_eligible_after_ms) END, "
+      "uploader_user_id = CASE "
+      "  WHEN media_blobs.uploader_user_id = '' THEN excluded.uploader_user_id "
+      "  ELSE media_blobs.uploader_user_id END";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -1749,6 +2166,12 @@ StorageStatus SqliteTrackAStore::register_media_blob(const MediaBlobRecord& b) {
   bind_text(g.stmt, 3, b.storage_rel_path);
   bind_text(g.stmt, 4, b.mime_hint);
   sqlite3_bind_int64(g.stmt, 5, b.created_at_ms);
+  if (b.gc_eligible_after_ms.has_value()) {
+    sqlite3_bind_int64(g.stmt, 6, *b.gc_eligible_after_ms);
+  } else {
+    sqlite3_bind_null(g.stmt, 6);
+  }
+  bind_text(g.stmt, 7, b.uploader_user_id);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -1775,6 +2198,16 @@ StorageStatus SqliteTrackAStore::attach_media_ref(std::string_view chat_id,
   sqlite3_bind_int64(g.stmt, 5, created_at_ms);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  // Once attached to a Track A message ref, the blob is protected by chat_media_refs;
+  // clear the pre-attach upload grace timer so post-retention GC can reclaim promptly.
+  {
+    StmtGuard clr;
+    if (sqlite3_prepare_v2(db_, "UPDATE media_blobs SET gc_eligible_after_ms = NULL WHERE sha256_hex = ?",
+                           -1, &clr.stmt, nullptr) == SQLITE_OK) {
+      bind_text(clr.stmt, 1, sha256_hex);
+      (void)sqlite3_step(clr.stmt);
+    }
   }
   return StorageStatus::success();
 }
@@ -1826,10 +2259,160 @@ StorageResult<MediaBlobRecord> SqliteTrackAStore::resolve_authorized_media_downl
   return StorageResult<MediaBlobRecord>::success(std::move(b));
 }
 
+StorageResult<MediaBlobRecord> SqliteTrackAStore::find_media_blob(std::string_view sha256_hex) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT sha256_hex, size_bytes, storage_rel_path, mime_hint, created_at_ms, "
+      "gc_eligible_after_ms, uploader_user_id "
+      "FROM media_blobs WHERE sha256_hex = ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::InternalError,
+                                                   sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, sha256_hex);
+  if (sqlite3_step(g.stmt) != SQLITE_ROW) {
+    return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::NotFound,
+                                                   "media blob not found");
+  }
+  MediaBlobRecord b;
+  b.sha256_hex = col_text(g.stmt, 0);
+  b.size_bytes = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 1));
+  b.storage_rel_path = col_text(g.stmt, 2);
+  b.mime_hint = col_text(g.stmt, 3);
+  b.created_at_ms = sqlite3_column_int64(g.stmt, 4);
+  if (sqlite3_column_type(g.stmt, 5) != SQLITE_NULL) {
+    b.gc_eligible_after_ms = sqlite3_column_int64(g.stmt, 5);
+  }
+  b.uploader_user_id = col_text(g.stmt, 6);
+  return StorageResult<MediaBlobRecord>::success(std::move(b));
+}
+
+StorageResult<MediaBlobRecord> SqliteTrackAStore::find_avatar_media_blob(
+    std::string_view sha256_hex) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT b.sha256_hex, b.size_bytes, b.storage_rel_path, b.mime_hint, b.created_at_ms, "
+      "b.gc_eligible_after_ms, b.uploader_user_id "
+      "FROM media_blobs b "
+      "WHERE b.sha256_hex = ? "
+      "  AND EXISTS (SELECT 1 FROM users u WHERE u.avatar_sha256 = b.sha256_hex) "
+      "LIMIT 1";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::InternalError,
+                                                   sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, sha256_hex);
+  if (sqlite3_step(g.stmt) != SQLITE_ROW) {
+    return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::NotFound,
+                                                   "avatar media blob not found");
+  }
+  MediaBlobRecord b;
+  b.sha256_hex = col_text(g.stmt, 0);
+  b.size_bytes = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 1));
+  b.storage_rel_path = col_text(g.stmt, 2);
+  b.mime_hint = col_text(g.stmt, 3);
+  b.created_at_ms = sqlite3_column_int64(g.stmt, 4);
+  if (sqlite3_column_type(g.stmt, 5) != SQLITE_NULL) {
+    b.gc_eligible_after_ms = sqlite3_column_int64(g.stmt, 5);
+  }
+  b.uploader_user_id = col_text(g.stmt, 6);
+  return StorageResult<MediaBlobRecord>::success(std::move(b));
+}
+
+StorageResult<bool> SqliteTrackAStore::can_principal_reference_media(
+    std::string_view principal_id,
+    std::string_view sha256_hex) {
+  // ST-7: Reference ownership check (prevents cross-chat hash claiming while enabling
+  // zero-copy forwarding reuse for authorized active members).
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::string uploader;
+  {
+    StmtGuard q;
+    if (sqlite3_prepare_v2(db_, "SELECT uploader_user_id FROM media_blobs WHERE sha256_hex = ?",
+                           -1, &q.stmt, nullptr) != SQLITE_OK) {
+      return StorageResult<bool>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+    }
+    bind_text(q.stmt, 1, sha256_hex);
+    if (sqlite3_step(q.stmt) != SQLITE_ROW) {
+      return StorageResult<bool>::success(false);
+    }
+    uploader = col_text(q.stmt, 0);
+  }
+  if (!uploader.empty() && uploader == principal_id) {
+    return StorageResult<bool>::success(true);
+  }
+  {
+    StmtGuard q;
+    const char* sql =
+        "SELECT 1 FROM chat_media_refs r "
+        "JOIN chat_members cm ON cm.chat_id = r.chat_id AND cm.principal_id = ? "
+        "  AND cm.join_state = 'active' "
+        "JOIN chats c ON c.chat_id = r.chat_id AND c.status = 'active' "
+        "WHERE r.sha256_hex = ? AND r.visibility_state = 'ACTIVE' "
+        "  AND r.epoch >= cm.joined_epoch "
+        "LIMIT 1";
+    if (sqlite3_prepare_v2(db_, sql, -1, &q.stmt, nullptr) != SQLITE_OK) {
+      return StorageResult<bool>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+    }
+    bind_text(q.stmt, 1, principal_id);
+    bind_text(q.stmt, 2, sha256_hex);
+    if (sqlite3_step(q.stmt) == SQLITE_ROW) {
+      return StorageResult<bool>::success(true);
+    }
+  }
+  // Legacy unattributed blob (empty uploader_user_id) with zero existing chat references may be
+  // bound once by its initial sender, but never claimed once bound to another chat.
+  if (uploader.empty()) {
+    StmtGuard q;
+    if (sqlite3_prepare_v2(db_, "SELECT 1 FROM chat_media_refs WHERE sha256_hex = ? LIMIT 1",
+                           -1, &q.stmt, nullptr) != SQLITE_OK) {
+      return StorageResult<bool>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+    }
+    bind_text(q.stmt, 1, sha256_hex);
+    if (sqlite3_step(q.stmt) != SQLITE_ROW) {
+      return StorageResult<bool>::success(true);
+    }
+  }
+  return StorageResult<bool>::success(false);
+}
+
+StorageResult<uint64_t> SqliteTrackAStore::get_media_storage_usage_bytes(
+    std::string_view uploader_user_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT COALESCE(SUM(size_bytes), 0) FROM media_blobs WHERE uploader_user_id = ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, uploader_user_id);
+  if (sqlite3_step(g.stmt) != SQLITE_ROW) {
+    return StorageResult<uint64_t>::success(0U);
+  }
+  return StorageResult<uint64_t>::success(static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 0)));
+}
+
+StorageResult<uint64_t> SqliteTrackAStore::get_total_media_storage_usage_bytes() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql = "SELECT COALESCE(SUM(size_bytes), 0) FROM media_blobs";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_step(g.stmt) != SQLITE_ROW) {
+    return StorageResult<uint64_t>::success(0U);
+  }
+  return StorageResult<uint64_t>::success(static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 0)));
+}
+
 StorageResult<std::vector<MediaBlobRecord>> SqliteTrackAStore::collect_and_delete_unreferenced_blobs(
-    uint32_t batch_limit) {
-  // CAS GC transaction: select blobs with ZERO ACTIVE and ZERO RECALLED_RETAINED refs,
-  // purge their PURGEABLE ref rows and media_blobs rows, and return them for disk unlink.
+    uint32_t batch_limit,
+    int64_t now_ms) {
+  // CAS GC transaction: select blobs whose upload grace period has elapsed (ST-2),
+  // with ZERO ACTIVE and ZERO RECALLED_RETAINED chat_media_refs (BD-6), and NOT
+  // referenced by any user's avatar_sha256 (ST-4).
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
     return StorageResult<std::vector<MediaBlobRecord>>::failure(st.code, st.message);
@@ -1841,16 +2424,22 @@ StorageResult<std::vector<MediaBlobRecord>> SqliteTrackAStore::collect_and_delet
     const char* sql =
         "SELECT b.sha256_hex, b.size_bytes, b.storage_rel_path, b.mime_hint, b.created_at_ms "
         "FROM media_blobs b "
-        "WHERE NOT EXISTS ("
-        "  SELECT 1 FROM chat_media_refs r "
-        "  WHERE r.sha256_hex = b.sha256_hex AND r.visibility_state IN ('ACTIVE', 'RECALLED_RETAINED')"
-        ") LIMIT ?";
+        "WHERE (b.gc_eligible_after_ms IS NULL OR b.gc_eligible_after_ms <= ?) "
+        "  AND NOT EXISTS ("
+        "    SELECT 1 FROM chat_media_refs r "
+        "    WHERE r.sha256_hex = b.sha256_hex AND r.visibility_state IN ('ACTIVE', 'RECALLED_RETAINED')"
+        "  ) "
+        "  AND NOT EXISTS ("
+        "    SELECT 1 FROM users u WHERE u.avatar_sha256 = b.sha256_hex"
+        "  ) "
+        "LIMIT ?";
     if (sqlite3_prepare_v2(db_, sql, -1, &q.stmt, nullptr) != SQLITE_OK) {
       std::string err = sqlite3_errmsg(db_);
       (void)exec_sql_unlocked("ROLLBACK;");
       return StorageResult<std::vector<MediaBlobRecord>>::failure(ProtocolErrorCode::InternalError, std::move(err));
     }
-    sqlite3_bind_int64(q.stmt, 1, batch_limit);
+    sqlite3_bind_int64(q.stmt, 1, now_ms);
+    sqlite3_bind_int64(q.stmt, 2, batch_limit);
     while (sqlite3_step(q.stmt) == SQLITE_ROW) {
       MediaBlobRecord b;
       b.sha256_hex = col_text(q.stmt, 0);
@@ -2799,7 +3388,7 @@ StorageResult<std::vector<PublicChatSummaryRecord>> SqliteTrackAStore::list_publ
   const char* sql =
       "SELECT c.chat_id, c.title, "
       "(SELECT COUNT(*) FROM chat_members cm WHERE cm.chat_id = c.chat_id AND cm.join_state = 'active') "
-      "FROM chats c WHERE c.chat_type = 'public_channel' "
+      "FROM chats c WHERE c.chat_type = 'public_channel' AND c.status = 'active' "
       "AND (? = '' OR LOWER(c.title) LIKE LOWER(?) ESCAPE '\\') "
       "ORDER BY c.created_at_ms DESC LIMIT ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {

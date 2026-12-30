@@ -23,7 +23,16 @@ CREATE TABLE IF NOT EXISTS server_policies (
   mention_all_daily_limit INTEGER NOT NULL DEFAULT 3 CHECK (mention_all_daily_limit >= 0),
   self_recall_window_sec INTEGER NOT NULL DEFAULT 120 CHECK (self_recall_window_sec >= 0),
   audit_policy_mode TEXT NOT NULL DEFAULT 'single' CHECK (audit_policy_mode IN ('single', 'any_of_n', 'all_of_n')),
-  audit_auditors_json TEXT NOT NULL DEFAULT '[]'
+  audit_auditors_json TEXT NOT NULL DEFAULT '[]',
+  audit_retention_days INTEGER NOT NULL DEFAULT 0 CHECK (audit_retention_days >= 0)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS audit_key_history (
+  audit_key_version INTEGER PRIMARY KEY CHECK (audit_key_version >= 1),
+  mode TEXT NOT NULL CHECK (mode IN ('single', 'any_of_n', 'all_of_n')),
+  auditors_json TEXT NOT NULL,
+  activated_at_ms INTEGER NOT NULL,
+  retired_at_ms INTEGER
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS users (
@@ -44,6 +53,7 @@ CREATE TABLE IF NOT EXISTS users (
   gpg_public_key_armored TEXT NOT NULL DEFAULT '',
   dm_policy TEXT NOT NULL DEFAULT 'everyone' CHECK (dm_policy IN ('everyone', 'shared_chat_only', 'nobody'))
 ) STRICT;
+CREATE INDEX IF NOT EXISTS idx_users_avatar ON users(avatar_sha256);
 
 CREATE TABLE IF NOT EXISTS devices (
   device_id TEXT PRIMARY KEY CHECK (device_id LIKE 'd_%'),
@@ -83,7 +93,9 @@ CREATE TABLE IF NOT EXISTS chats (
   allow_guests_override INTEGER CHECK (allow_guests_override IS NULL OR allow_guests_override IN (0, 1)),
   allow_media_upload INTEGER NOT NULL DEFAULT 1 CHECK (allow_media_upload IN (0, 1)),
   allow_member_invite INTEGER NOT NULL DEFAULT 0 CHECK (allow_member_invite IN (0, 1)),
-  extra_policy_json TEXT NOT NULL DEFAULT '{}'
+  extra_policy_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+  archived_at_ms INTEGER
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS chat_members (
@@ -199,8 +211,10 @@ CREATE TABLE IF NOT EXISTS media_blobs (
   storage_rel_path TEXT NOT NULL UNIQUE,
   mime_hint TEXT NOT NULL DEFAULT 'application/octet-stream',
   created_at_ms INTEGER NOT NULL,
-  gc_eligible_after_ms INTEGER
+  gc_eligible_after_ms INTEGER,
+  uploader_user_id TEXT NOT NULL DEFAULT ''
 ) STRICT;
+CREATE INDEX IF NOT EXISTS idx_media_blobs_uploader ON media_blobs(uploader_user_id);
 
 CREATE TABLE IF NOT EXISTS chat_media_refs (
   ref_id INTEGER PRIMARY KEY AUTOINCREMENT,
