@@ -117,6 +117,8 @@ CREATE TABLE IF NOT EXISTS messages (
   mention_all TINYINT(1) NOT NULL DEFAULT 0,
   UNIQUE KEY uq_messages_chat_seq (chat_id, chat_seq),
   INDEX idx_messages_chat_created (chat_id, created_at_ms),
+  INDEX idx_messages_chat_sender_created (chat_id, sender_id, created_at_ms),
+  INDEX idx_messages_reply_target (reply_to_message_id),
   CONSTRAINT fk_messages_chat FOREIGN KEY (chat_id) REFERENCES chats(chat_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
@@ -161,6 +163,7 @@ CREATE TABLE IF NOT EXISTS messages_retained (
   sig_sender VARBINARY(64) NOT NULL,
   merkle_leaf_hash VARBINARY(32) NOT NULL,
   retained_at_ms BIGINT NOT NULL,
+  INDEX idx_messages_retained_chat_time (chat_id, retained_at_ms),
   CONSTRAINT fk_retained_chat FOREIGN KEY (chat_id) REFERENCES chats(chat_id) ON DELETE CASCADE,
   CONSTRAINT fk_retained_recall FOREIGN KEY (recall_event_id) REFERENCES recall_events(recall_event_id) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
@@ -226,7 +229,9 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   prev_log_hash VARBINARY(32) NOT NULL,
   entry_hash VARBINARY(32) NOT NULL,
   created_at_ms BIGINT NOT NULL,
-  INDEX idx_audit_logs_created (created_at_ms)
+  INDEX idx_audit_logs_created (created_at_ms),
+  INDEX idx_audit_logs_chat_created (target_chat_id, created_at_ms),
+  INDEX idx_audit_logs_actor_created (actor_id, created_at_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS invite_tokens (

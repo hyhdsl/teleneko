@@ -10,12 +10,63 @@
 #include "teleneko/server/track_a/cas_media_storage.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <fstream>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include "teleneko/shared/media/media_sha256_path.hpp"
 
 namespace teleneko::server::track_a {
+
+namespace {
+
+#if !defined(_WIN32)
+bool write_staging_file_durable_posix(const std::filesystem::path& staging,
+                                      std::span<const uint8_t> bytes,
+                                      std::string& err_out) {
+  const int fd = ::open(staging.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+  if (fd < 0) {
+    err_out = "failed to open CAS staging file";
+    return false;
+  }
+  size_t offset = 0;
+  while (offset < bytes.size()) {
+    const ssize_t written = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+    if (written < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      err_out = "failed to write CAS blob";
+      return false;
+    }
+    offset += static_cast<size_t>(written);
+  }
+  if (::fsync(fd) != 0) {
+    ::close(fd);
+    err_out = "failed to fsync CAS staging file";
+    return false;
+  }
+  if (::close(fd) != 0) {
+    err_out = "failed to close CAS staging file";
+    return false;
+  }
+  return true;
+}
+
+void fsync_directory_best_effort_posix(const std::filesystem::path& dir) noexcept {
+  const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+  if (dfd >= 0) {
+    (void)::fsync(dfd);
+    ::close(dfd);
+  }
+}
+#endif
+
+}  // namespace
 
 using shared::protocol::ProtocolErrorCode;
 
@@ -48,6 +99,16 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
   if (!std::filesystem::exists(*abs_path, ec)) {
     static std::atomic<uint64_t> g_staging_seq{0};
     auto staging = *abs_path;
+#if !defined(_WIN32)
+    staging += ".tmp." + std::to_string(static_cast<unsigned long long>(::getpid())) + "." +
+               std::to_string(g_staging_seq.fetch_add(1, std::memory_order_relaxed));
+    std::string write_err;
+    if (!write_staging_file_durable_posix(staging, encrypted_bytes, write_err)) {
+      std::filesystem::remove(staging, ec);
+      return storage::StorageResult<storage::MediaBlobRecord>::failure(
+          ProtocolErrorCode::InternalError, write_err);
+    }
+#else
     staging += ".tmp." + std::to_string(g_staging_seq.fetch_add(1, std::memory_order_relaxed));
     std::ofstream ofs(staging, std::ios::binary | std::ios::trunc);
     if (!ofs) {
@@ -58,12 +119,14 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
       ofs.write(reinterpret_cast<const char*>(encrypted_bytes.data()),
                 static_cast<std::streamsize>(encrypted_bytes.size()));
     }
+    ofs.flush();
     ofs.close();
     if (!ofs) {
       std::filesystem::remove(staging, ec);
       return storage::StorageResult<storage::MediaBlobRecord>::failure(
           ProtocolErrorCode::InternalError, "failed to write CAS blob");
     }
+#endif
     std::filesystem::rename(staging, *abs_path, ec);
     if (ec) {
       std::error_code rm_ec;
@@ -75,6 +138,10 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
         return storage::StorageResult<storage::MediaBlobRecord>::failure(
             ProtocolErrorCode::InternalError, "failed to commit CAS blob: " + ec.message());
       }
+    } else {
+#if !defined(_WIN32)
+      fsync_directory_best_effort_posix(abs_path->parent_path());
+#endif
     }
   }
 
@@ -143,7 +210,46 @@ storage::StorageResult<uint64_t> CasMediaStorage::prune_unreferenced_blobs(uint3
       ++removed_files;
     }
   }
+  (void)sweep_orphan_staging_files();
   return storage::StorageResult<uint64_t>::success(removed_files);
+}
+
+uint64_t CasMediaStorage::sweep_orphan_staging_files(std::chrono::seconds min_age) {
+  const auto blobs_dir = media_root_ / "blobs";
+  std::error_code ec;
+  if (!std::filesystem::exists(blobs_dir, ec) || !std::filesystem::is_directory(blobs_dir, ec)) {
+    return 0;
+  }
+
+  const auto now_ft = std::filesystem::file_time_type::clock::now();
+  uint64_t removed = 0;
+  std::filesystem::recursive_directory_iterator it(
+      blobs_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+  std::filesystem::recursive_directory_iterator end;
+  for (; !ec && it != end; it.increment(ec)) {
+    std::error_code entry_ec;
+    if (!it->is_regular_file(entry_ec) || entry_ec) continue;
+    const std::string fname = it->path().filename().string();
+    if (fname.find(".tmp.") == std::string::npos) continue;
+
+    if (min_age.count() > 0) {
+      const auto mtime = it->last_write_time(entry_ec);
+      if (entry_ec) continue;
+      if (now_ft > mtime &&
+          std::chrono::duration_cast<std::chrono::seconds>(now_ft - mtime) < min_age) {
+        continue;
+      }
+      if (mtime >= now_ft) {
+        continue;
+      }
+    }
+
+    std::error_code rm_ec;
+    if (std::filesystem::remove(it->path(), rm_ec) && !rm_ec) {
+      ++removed;
+    }
+  }
+  return removed;
 }
 
 }  // namespace teleneko::server::track_a
