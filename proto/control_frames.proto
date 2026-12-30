@@ -65,10 +65,11 @@ message Heartbeat {
   uint64 seq = 2;
 }
 
-// Lookup active registered devices & public keys for a user (used before Track B bind or group key sealing).
+// Lookup registered devices & public keys for a user (used before Track B bind, group sealing, or historical sig verification).
 message UserDeviceLookupRequest {
   string user_id = 1;            // Optional canonical u_<uuidv7>
   string username = 2;           // Optional unique username fallback when user_id is empty
+  bool include_revoked = 3;      // When true, also return revoked devices (read-only historical Ed25519 verification)
 }
 
 message UserDevicePublicInfo {
@@ -79,6 +80,7 @@ message UserDevicePublicInfo {
   bool is_online = 5;
   int64 last_seen_ms = 6;        // Last recorded device activity (UTC epoch ms)
   int64 created_at_ms = 7;       // Initial device enrollment timestamp (UTC epoch ms)
+  bool is_revoked = 8;           // True when device was revoked (historical sig verification only; never seal new keys)
 }
 
 message UserDeviceLookupResponse {

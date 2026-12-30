@@ -1451,9 +1451,12 @@ TEST(CoreResilienceSoakTest, EnduranceSoakZeroFdLeakAcrossTrackAAndTrackBCycles)
     offer.set_peer_user_id(lb->user_id());
     offer.set_peer_device_id(lb->device_id());
     offer.set_ephemeral_x25519_pub(eph_pub.data(), eph_pub.size());
-    offer.set_created_at_ms(t0 + cycle);
+    const int64_t offer_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count();
+    offer.set_created_at_ms(offer_now_ms);
     const auto bpre = canonical_track_b_bind_offer_payload(
-        sid, la->user_id(), la->device_id(), lb->user_id(), lb->device_id(), eph_pub, t0 + cycle);
+        sid, la->user_id(), la->device_id(), lb->user_id(), lb->device_id(), eph_pub, offer_now_ms);
     const auto bsig = *ed25519_sign(bpre, sign_kp_a.secret_key);
     offer.set_bind_sig(bsig.data(), bsig.size());
     std::string owire;

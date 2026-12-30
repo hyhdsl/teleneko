@@ -491,6 +491,8 @@ class ITrackAStore {
   virtual StorageStatus revoke_device(std::string_view device_id, int64_t revoked_at_ms) = 0;
   /// @brief Returns all non-revoked devices enrolled for @p user_id.
   virtual StorageResult<std::vector<DeviceRecord>> list_active_devices(std::string_view user_id) = 0;
+  /// @brief Returns all devices (active and revoked) for @p user_id for historical signature verification.
+  virtual StorageResult<std::vector<DeviceRecord>> list_all_devices(std::string_view user_id) = 0;
   /// @brief Inserts or updates a Track A ephemeral guest lease.
   virtual StorageStatus upsert_guest_lease(const GuestLeaseRecord& lease) = 0;
   /// @brief Resolves a guest lease if it exists, is not revoked, and `expires_at_ms > now_ms`.
