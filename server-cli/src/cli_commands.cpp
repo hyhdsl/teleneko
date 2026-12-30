@@ -404,6 +404,7 @@ int run_cli_argv(int argc,
                  "Optional PEM client private key for MySQL 8.0 mTLS (env: TELENEKO_MYSQL_SSL_KEY)");
   app.add_option("--media-root", global_conn.media_root, "Track A CAS media root directory (env: TELENEKO_MEDIA_ROOT)");
   app.add_option("--totp-kek-file", global_conn.totp_kek_file, "Optional 32-byte hex TOTP at-rest KEK file (env: TELENEKO_TOTP_KEK_FILE)");
+  app.add_flag("--require-totp-kek", global_conn.require_totp_kek, "Refuse plaintext TOTP secret writes when --totp-kek-file is omitted (env: TELENEKO_REQUIRE_TOTP_KEK)");
   app.add_flag("--json", json_flag, "Emit machine-readable JSON output");
 
   // --- Top-level lifecycle commands ---
@@ -470,6 +471,21 @@ int run_cli_argv(int argc,
   cmd_user_reset_rc->fallthrough(true);
   cmd_user_reset_rc->add_option("--user-id", user_reset_rc_opts.user_id, "User ID (u_<uuidv7>)")->required();
   cmd_user_reset_rc->add_option("--count", user_reset_rc_opts.count, "Number of recovery codes");
+  cmd_user_reset_rc->add_option("--operator-id", user_reset_rc_opts.operator_id, "Operator ID recorded in audit_logs");
+
+  UserTotpDisableOptions user_totp_disable_opts;
+  auto* cmd_user_totp_disable = grp_user->add_subcommand("totp-disable", "Disable TOTP 2FA and zero all stored TOTP state");
+  cmd_user_totp_disable->fallthrough(true);
+  cmd_user_totp_disable->add_option("--user-id", user_totp_disable_opts.user_id, "User ID (u_<uuidv7>)")->required();
+  cmd_user_totp_disable->add_option("--operator-id", user_totp_disable_opts.operator_id, "Operator ID recorded in audit_logs");
+
+  UserTotpRotateKekOptions user_totp_rotate_kek_opts;
+  auto* cmd_user_totp_rotate_kek = grp_user->add_subcommand("totp-rotate-kek", "Re-encrypt all at-rest TOTP secrets from old KEK to new KEK");
+  cmd_user_totp_rotate_kek->fallthrough(true);
+  cmd_user_totp_rotate_kek->add_option("--old-kek-file", user_totp_rotate_kek_opts.old_kek_file, "Current 32-byte hex TOTP KEK file")->required();
+  cmd_user_totp_rotate_kek->add_option("--new-kek-file", user_totp_rotate_kek_opts.new_kek_file, "Replacement 32-byte hex TOTP KEK file")->required();
+  cmd_user_totp_rotate_kek->add_flag("--allow-plaintext-migration", user_totp_rotate_kek_opts.allow_plaintext_migration, "Also encrypt legacy unencrypted TOTP secrets");
+  cmd_user_totp_rotate_kek->add_option("--operator-id", user_totp_rotate_kek_opts.operator_id, "Operator ID recorded in audit_logs");
 
   UserResetPasswordOptions user_reset_pw_opts;
   auto* cmd_user_reset_pw = grp_user->add_subcommand("reset-password", "Reset a user's Argon2id password hash");
@@ -897,6 +913,14 @@ int run_cli_argv(int argc,
   if (cmd_user_reset_rc->parsed()) {
     user_reset_rc_opts.conn = global_conn;
     return static_cast<int>(run_cmd_user_reset_recovery_codes(user_reset_rc_opts, style, out, err));
+  }
+  if (cmd_user_totp_disable->parsed()) {
+    user_totp_disable_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_user_totp_disable(user_totp_disable_opts, style, out, err));
+  }
+  if (cmd_user_totp_rotate_kek->parsed()) {
+    user_totp_rotate_kek_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_user_totp_rotate_kek(user_totp_rotate_kek_opts, style, out, err));
   }
   if (cmd_user_reset_pw->parsed()) {
     user_reset_pw_opts.conn = global_conn;

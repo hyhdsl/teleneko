@@ -92,6 +92,9 @@ bool StoreConnectionConfig::apply_config_and_env_defaults(std::string* error_out
     if (totp_kek_file.empty()) {
       if (auto v = parsed.get_string("keys.totp_kek_file"); v && !v->empty()) totp_kek_file = *v;
     }
+    if (!require_totp_kek) {
+      if (auto v = parsed.get_bool("keys.require_totp_kek"); v && *v) require_totp_kek = true;
+    }
   }
   return true;
 }
@@ -141,6 +144,11 @@ void StoreConnectionConfig::apply_env_defaults() {
   if (totp_kek_file.empty()) {
     const auto v = env_or_empty("TELENEKO_TOTP_KEK_FILE");
     if (!v.empty()) totp_kek_file = v;
+  }
+  if (!require_totp_kek) {
+    if (const auto v = env_or_empty("TELENEKO_REQUIRE_TOTP_KEK"); !v.empty()) {
+      require_totp_kek = (v == "1" || v == "true" || v == "TRUE" || v == "yes");
+    }
   }
 }
 

@@ -644,14 +644,54 @@ StorageStatus SqliteTrackAStore::update_user_totp_step(std::string_view user_id,
                                                        int64_t last_step) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
-  if (sqlite3_prepare_v2(db_, "UPDATE users SET totp_last_step = ? WHERE user_id = ?", -1, &g.stmt,
-                         nullptr) != SQLITE_OK) {
+  if (sqlite3_prepare_v2(
+          db_,
+          "UPDATE users SET totp_last_step = ? WHERE user_id = ? AND totp_last_step < ?",
+          -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
   sqlite3_bind_int64(g.stmt, 1, last_step);
   bind_text(g.stmt, 2, user_id);
+  sqlite3_bind_int64(g.stmt, 3, last_step);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) != 1) {
+    return StorageStatus::error(ProtocolErrorCode::TotpInvalid,
+                                "TOTP step already consumed or user not found");
+  }
+  return StorageStatus::success();
+}
+
+StorageStatus SqliteTrackAStore::update_user_totp_config(
+    std::string_view user_id,
+    const std::vector<uint8_t>& totp_secret_enc,
+    bool totp_enabled,
+    int64_t totp_last_step,
+    std::string_view recovery_codes_hash_json) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  if (sqlite3_prepare_v2(
+          db_,
+          "UPDATE users SET totp_secret_enc = ?, totp_enabled = ?, totp_last_step = ?, "
+          "recovery_codes_hash_json = ? WHERE user_id = ?",
+          -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (totp_secret_enc.empty()) {
+    sqlite3_bind_null(g.stmt, 1);
+  } else {
+    bind_blob(g.stmt, 1, totp_secret_enc.data(), totp_secret_enc.size());
+  }
+  sqlite3_bind_int(g.stmt, 2, totp_enabled ? 1 : 0);
+  sqlite3_bind_int64(g.stmt, 3, totp_last_step);
+  bind_text(g.stmt, 4, recovery_codes_hash_json);
+  bind_text(g.stmt, 5, user_id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "user not found");
   }
   return StorageStatus::success();
 }
@@ -669,6 +709,32 @@ StorageStatus SqliteTrackAStore::update_user_recovery_codes_json(
   bind_text(g.stmt, 2, user_id);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  return StorageStatus::success();
+}
+
+StorageStatus SqliteTrackAStore::compare_and_swap_user_recovery_codes_json(
+    std::string_view user_id,
+    std::string_view expected_old_json,
+    std::string_view new_json) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  if (sqlite3_prepare_v2(
+          db_,
+          "UPDATE users SET recovery_codes_hash_json = ? "
+          "WHERE user_id = ? AND recovery_codes_hash_json = ?",
+          -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, new_json);
+  bind_text(g.stmt, 2, user_id);
+  bind_text(g.stmt, 3, expected_old_json);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) != 1) {
+    return StorageStatus::error(ProtocolErrorCode::TotpInvalid,
+                                "recovery code already consumed concurrently");
   }
   return StorageStatus::success();
 }

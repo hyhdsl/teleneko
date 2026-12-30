@@ -578,6 +578,131 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     };
   }
 
+  // Control: Step 1 of two-step TOTP enrollment / rotation.
+  if (header.msg_type == FrameMsgType::ControlBeginTotpSetup) {
+    if (principal.is_guest || auth_svc_ == nullptr) {
+      return make_error(ProtocolErrorCode::Forbidden, "TOTP setup requires a registered user");
+    }
+    teleneko::proto::control::BeginTotpSetupRequest req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+      return make_error(ProtocolErrorCode::BadFrameHeader, "malformed BeginTotpSetupRequest");
+    }
+    const auto res = auth_svc_->begin_totp_setup(
+        principal.principal_id, req.current_password_proof(), req.current_totp_code(),
+        req.issuer(), now_ms);
+    if (!res.ok()) {
+      return make_error(res.status.code, res.status.message);
+    }
+    teleneko::proto::control::BeginTotpSetupResponse resp;
+    resp.set_secret_base32(res.value->secret_base32);
+    resp.set_otpauth_uri(res.value->otpauth_uri);
+    resp.set_expires_at_ms(res.value->expires_at_ms);
+    std::string wire;
+    resp.SerializeToString(&wire);
+    return RoutedFrameResponse{
+        FrameTrack::Control,
+        FrameMsgType::ControlBeginTotpSetup,
+        std::vector<uint8_t>(wire.begin(), wire.end()),
+        false,
+        true,
+    };
+  }
+
+  // Control: Step 2 of two-step TOTP enrollment / rotation.
+  if (header.msg_type == FrameMsgType::ControlConfirmTotpSetup) {
+    if (principal.is_guest || auth_svc_ == nullptr) {
+      return make_error(ProtocolErrorCode::Forbidden, "TOTP confirm requires a registered user");
+    }
+    teleneko::proto::control::ConfirmTotpSetupRequest req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+      return make_error(ProtocolErrorCode::BadFrameHeader, "malformed ConfirmTotpSetupRequest");
+    }
+    const auto res = auth_svc_->confirm_totp_setup(
+        principal.principal_id, req.totp_code(), now_ms);
+    if (!res.ok()) {
+      return make_error(res.status.code, res.status.message);
+    }
+    (void)track_a_.record_audit_event(
+        principal.principal_id, "user",
+        res.value->was_rotation ? "USER_TOTP_ROTATED" : "USER_TOTP_ENABLED",
+        std::nullopt, principal.principal_id, "{}", now_ms);
+    teleneko::proto::control::ConfirmTotpSetupResponse resp;
+    resp.set_totp_enabled(true);
+    for (const auto& c : res.value->recovery_codes) {
+      resp.add_recovery_codes(c);
+    }
+    std::string wire;
+    resp.SerializeToString(&wire);
+    return RoutedFrameResponse{
+        FrameTrack::Control,
+        FrameMsgType::ControlConfirmTotpSetup,
+        std::vector<uint8_t>(wire.begin(), wire.end()),
+        false,
+        true,
+    };
+  }
+
+  // Control: disable TOTP 2FA and zero stored state.
+  if (header.msg_type == FrameMsgType::ControlDisableTotp) {
+    if (principal.is_guest || auth_svc_ == nullptr) {
+      return make_error(ProtocolErrorCode::Forbidden, "TOTP disable requires a registered user");
+    }
+    teleneko::proto::control::DisableTotpRequest req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+      return make_error(ProtocolErrorCode::BadFrameHeader, "malformed DisableTotpRequest");
+    }
+    const auto st = auth_svc_->disable_totp(
+        principal.principal_id, req.current_password_proof(), req.totp_code(), now_ms);
+    if (!st.ok()) {
+      return make_error(st.code, st.message);
+    }
+    (void)track_a_.record_audit_event(
+        principal.principal_id, "user", "USER_TOTP_DISABLED",
+        std::nullopt, principal.principal_id, "{}", now_ms);
+    return RoutedFrameResponse{
+        FrameTrack::Control,
+        FrameMsgType::ControlAck,
+        {},
+        false,
+        true,
+    };
+  }
+
+  // Control: regenerate single-use TOTP recovery codes.
+  if (header.msg_type == FrameMsgType::ControlRegenerateRecoveryCodes) {
+    if (principal.is_guest || auth_svc_ == nullptr) {
+      return make_error(ProtocolErrorCode::Forbidden,
+                        "recovery code regeneration requires a registered user");
+    }
+    teleneko::proto::control::RegenerateRecoveryCodesRequest req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+      return make_error(ProtocolErrorCode::BadFrameHeader,
+                        "malformed RegenerateRecoveryCodesRequest");
+    }
+    const auto res = auth_svc_->regenerate_recovery_codes(
+        principal.principal_id, req.current_password_proof(), req.totp_code(), now_ms,
+        req.count() == 0 ? 8U : req.count());
+    if (!res.ok()) {
+      return make_error(res.status.code, res.status.message);
+    }
+    (void)track_a_.record_audit_event(
+        principal.principal_id, "user", "USER_RECOVERY_CODES_REGENERATED",
+        std::nullopt, principal.principal_id, "{}", now_ms);
+    teleneko::proto::control::RegenerateRecoveryCodesResponse resp;
+    for (const auto& c : *res.value) {
+      resp.add_recovery_codes(c);
+    }
+    std::string wire;
+    resp.SerializeToString(&wire);
+    return RoutedFrameResponse{
+        FrameTrack::Control,
+        FrameMsgType::ControlRegenerateRecoveryCodes,
+        std::vector<uint8_t>(wire.begin(), wire.end()),
+        false,
+        true,
+    };
+  }
+
   // Control heartbeat echo
   if (header.msg_type == FrameMsgType::ControlHeartbeat) {
     return RoutedFrameResponse{

@@ -140,6 +140,26 @@ class TotpAuthenticator {
    * @brief Returns `true` if @p stored_blob carries the `"TKT1"` encrypted TOTP envelope header.
    */
   static bool is_encrypted_totp_secret(std::span<const uint8_t> stored_blob) noexcept;
+
+  /**
+   * @brief Encodes raw bytes as uppercase unpadded RFC 4648 Base32 (standard TOTP seed format).
+   */
+  static std::string base32_encode(std::span<const uint8_t> data);
+
+  /**
+   * @brief Decodes an RFC 4648 Base32 string (case-insensitive, optional `=` padding/spaces)
+   *        into a self-wiping SecureByteBuffer.
+   */
+  static std::optional<SecureByteBuffer> base32_decode(std::string_view encoded);
+
+  /**
+   * @brief Builds a standard `otpauth://totp/...` provisioning URI for authenticator apps.
+   */
+  static std::string build_otpauth_uri(std::string_view issuer,
+                                       std::string_view account_name,
+                                       std::span<const uint8_t> secret,
+                                       uint32_t digits = kDefaultDigits,
+                                       uint32_t period_sec = kDefaultPeriodSec);
 };
 
 }  // namespace teleneko::shared::crypto

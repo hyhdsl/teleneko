@@ -49,6 +49,14 @@ enum class FrameMsgType : uint16_t {
   ControlBlockUser = 0x0010,           ///< Block/unblock a registered user or list caller's blocked user IDs.
   ControlAck = 0x0011,                 ///< Generic empty success acknowledgement for operations without a typed response payload.
   ControlSearchUsers = 0x0012,         ///< Prefix/substring search over active registered users (capped at 20).
+  ControlBeginTotpSetup = 0x0013,      ///< Step 1 of two-step TOTP enrollment/rotation (returns Base32 + otpauth URI).
+  ControlConfirmTotpSetup = 0x0014,    ///< Step 2 of two-step TOTP enrollment/rotation (verifies code & commits atomically).
+  ControlDisableTotp = 0x0015,         ///< Disable TOTP 2FA and zero all stored TOTP state & recovery codes.
+  ControlRegenerateRecoveryCodes = 0x0016, ///< Regenerate single-use TOTP recovery codes (requires TOTP enabled).
+  ControlBeginGpgBind = 0x0017,        ///< Step 1 of GPG key bind/rotate (issues one-time PoP challenge).
+  ControlCommitGpgBind = 0x0018,       ///< Step 2 of GPG key bind/rotate (verifies PoP + key fingerprint).
+  ControlRevokeGpgKey = 0x0019,        ///< Explicitly revoke a user's active or retired hosted GPG public key.
+  ControlListUserGpgKeys = 0x001A,     ///< Fetch a registered user's hosted GPG key history (active/retired/revoked).
 
   // Track A (0x0100..0x01FF)
   TrackASendMessage = 0x0100,          ///< Submit an encrypted Track A message.

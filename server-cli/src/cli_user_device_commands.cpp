@@ -87,10 +87,19 @@ CliExitCode run_cmd_user_create(const UserCreateOptions& opts,
   u.created_at_ms = now;
 
   std::string totp_secret_hex;
+  std::string totp_secret_base32;
+  std::string totp_otpauth_uri;
   if (opts.enable_totp) {
     auto sec = TotpAuthenticator::generate_secret();
     totp_secret_hex = bytes_to_hex(sec.span());
-    if (!opts.conn.totp_kek_file.empty() && std::filesystem::exists(opts.conn.totp_kek_file)) {
+    totp_secret_base32 = TotpAuthenticator::base32_encode(sec.span());
+    totp_otpauth_uri = TotpAuthenticator::build_otpauth_uri("Teleneko", u.username, sec.span());
+    if (!opts.conn.totp_kek_file.empty()) {
+      if (!std::filesystem::exists(opts.conn.totp_kek_file)) {
+        err << style.err_tag() << "TOTP KEK file does not exist: "
+            << opts.conn.totp_kek_file.string() << "\n";
+        return CliExitCode::RuntimeError;
+      }
       const auto kek_raw = hex_to_secure_bytes(load_text_file(opts.conn.totp_kek_file));
       if (!kek_raw.has_value() || kek_raw->size() != TotpAuthenticator::kTotpKekBytes) {
         err << style.err_tag() << "invalid 32-byte hex TOTP KEK file: "
@@ -103,6 +112,11 @@ CliExitCode run_cmd_user_create(const UserCreateOptions& opts,
         return CliExitCode::RuntimeError;
       }
       u.totp_secret_enc = *enc;
+    } else if (opts.conn.require_totp_kek) {
+      err << style.err_tag()
+          << "TOTP KEK is required (--require-totp-kek / TELENEKO_REQUIRE_TOTP_KEK); "
+             "refusing to write unencrypted TOTP secret\n";
+      return CliExitCode::InvalidArguments;
     } else {
       u.totp_secret_enc.assign(sec.span().begin(), sec.span().end());
     }
@@ -134,12 +148,16 @@ CliExitCode run_cmd_user_create(const UserCreateOptions& opts,
     };
     if (opts.enable_totp) {
       j["totp_secret_hex"] = totp_secret_hex;
+      j["totp_secret_base32"] = totp_secret_base32;
+      j["otpauth_uri"] = totp_otpauth_uri;
       j["recovery_codes"] = recovery_codes;
     }
     out << j.dump(2) << "\n";
   } else {
     out << style.ok_tag() << "Created user " << u.username << " (" << u.user_id << ")\n";
     if (opts.enable_totp) {
+      out << style.warn_tag() << "TOTP secret (base32, save once): " << totp_secret_base32 << "\n";
+      out << style.warn_tag() << "TOTP otpauth URI: " << totp_otpauth_uri << "\n";
       out << style.warn_tag() << "TOTP secret (hex, save once): " << totp_secret_hex << "\n";
       out << style.warn_tag() << "Single-use recovery codes (" << recovery_codes.size() << "):\n";
       for (const auto& c : recovery_codes) {
@@ -400,6 +418,12 @@ CliExitCode run_cmd_user_reset_recovery_codes(const UserResetRecoveryCodesOption
     return CliExitCode::RuntimeError;
   }
 
+  const int64_t now = current_utc_ms();
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_USER_RECOVERY_CODES_RESET", std::nullopt, opts.user_id,
+      nlohmann::json{{"count", res.value->size()}}.dump(), now);
+
   if (style.json_output) {
     out << nlohmann::json{{"user_id", opts.user_id}, {"recovery_codes", *res.value}}.dump(2) << "\n";
   } else {
@@ -408,6 +432,147 @@ CliExitCode run_cmd_user_reset_recovery_codes(const UserResetRecoveryCodesOption
     for (const auto& c : *res.value) {
       out << "  " << c << "\n";
     }
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_user_totp_disable(const UserTotpDisableOptions& opts,
+                                      const OutputStyle& style,
+                                      std::ostream& out,
+                                      std::ostream& err) {
+  if (!PrefixedUuidV7::parse_expecting(opts.user_id, EntityPrefix::User).has_value()) {
+    err << style.err_tag() << "invalid --user-id (expected u_<uuidv7>)\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  const auto existing = store->find_user_by_id(opts.user_id);
+  if (!existing.ok()) {
+    err << style.err_tag() << "user not found: " << opts.user_id << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  if (auto st = store->update_user_totp_config(opts.user_id, {}, false, 0, "[]"); !st.ok()) {
+    err << style.err_tag() << "totp-disable failed: " << st.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const int64_t now = current_utc_ms();
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_USER_TOTP_DISABLED", std::nullopt, opts.user_id,
+      nlohmann::json{{"username", existing.value->username}}.dump(), now);
+
+  if (style.json_output) {
+    out << nlohmann::json{{"user_id", opts.user_id},
+                          {"totp_enabled", false},
+                          {"updated_at_ms", now}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Disabled TOTP and cleared recovery codes for user "
+        << existing.value->username << " (" << opts.user_id << ")\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_user_totp_rotate_kek(const UserTotpRotateKekOptions& opts,
+                                         const OutputStyle& style,
+                                         std::ostream& out,
+                                         std::ostream& err) {
+  if (opts.old_kek_file.empty() || opts.new_kek_file.empty()) {
+    err << style.err_tag() << "--old-kek-file and --new-kek-file are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  const auto old_kek = hex_to_secure_bytes(load_text_file(opts.old_kek_file));
+  const auto new_kek = hex_to_secure_bytes(load_text_file(opts.new_kek_file));
+  if (!old_kek.has_value() || old_kek->size() != TotpAuthenticator::kTotpKekBytes) {
+    err << style.err_tag() << "invalid 32-byte hex --old-kek-file: "
+        << opts.old_kek_file.string() << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  if (!new_kek.has_value() || new_kek->size() != TotpAuthenticator::kTotpKekBytes) {
+    err << style.err_tag() << "invalid 32-byte hex --new-kek-file: "
+        << opts.new_kek_file.string() << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto users_res = store->list_users(100000U);
+  if (!users_res.ok()) {
+    err << style.err_tag() << "list users failed: " << users_res.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  struct RewrappedSecret {
+    server::storage::UserRecord user;
+    std::vector<uint8_t> new_enc;
+  };
+  std::vector<RewrappedSecret> plan;
+  for (const auto& u : *users_res.value) {
+    if (!u.totp_enabled || u.totp_secret_enc.empty()) {
+      continue;
+    }
+    std::optional<shared::crypto::SecureByteBuffer> raw_secret;
+    if (TotpAuthenticator::is_encrypted_totp_secret(u.totp_secret_enc)) {
+      raw_secret = TotpAuthenticator::decrypt_totp_secret(
+          u.totp_secret_enc, old_kek->span(), u.user_id);
+      if (!raw_secret.has_value()) {
+        err << style.err_tag() << "failed to decrypt TOTP secret for user " << u.user_id
+            << " with old KEK; aborting rotation with zero changes\n";
+        return CliExitCode::RuntimeError;
+      }
+    } else if (opts.allow_plaintext_migration) {
+      shared::crypto::SecureByteBuffer buf(u.totp_secret_enc.size());
+      std::copy(u.totp_secret_enc.begin(), u.totp_secret_enc.end(), buf.data());
+      raw_secret = std::move(buf);
+    } else {
+      err << style.err_tag() << "user " << u.user_id
+          << " has unencrypted TOTP secret (pass --allow-plaintext-migration to migrate)\n";
+      return CliExitCode::RuntimeError;
+    }
+
+    const auto reenc = TotpAuthenticator::encrypt_totp_secret(
+        raw_secret->span(), new_kek->span(), u.user_id);
+    if (!reenc.has_value()) {
+      err << style.err_tag() << "failed to re-encrypt TOTP secret for user " << u.user_id << "\n";
+      return CliExitCode::RuntimeError;
+    }
+    plan.push_back(RewrappedSecret{u, *reenc});
+  }
+
+  uint64_t rotated_count = 0;
+  for (const auto& item : plan) {
+    const auto st = store->update_user_totp_config(
+        item.user.user_id, item.new_enc, item.user.totp_enabled, item.user.totp_last_step,
+        item.user.recovery_codes_hash_json);
+    if (!st.ok()) {
+      err << style.err_tag() << "failed to persist re-encrypted TOTP secret for "
+          << item.user.user_id << ": " << st.message << "\n";
+      return CliExitCode::RuntimeError;
+    }
+    ++rotated_count;
+  }
+
+  const int64_t now = current_utc_ms();
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_TOTP_KEK_ROTATED", std::nullopt, std::nullopt,
+      nlohmann::json{{"rotated_users", rotated_count}}.dump(), now);
+
+  if (style.json_output) {
+    out << nlohmann::json{{"rotated_users", rotated_count}, {"updated_at_ms", now}}.dump(2) << "\n";
+  } else {
+    out << style.ok_tag() << "Rotated TOTP KEK for " << rotated_count << " user(s)\n";
   }
   return CliExitCode::Ok;
 }

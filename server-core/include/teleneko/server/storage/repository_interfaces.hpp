@@ -504,12 +504,23 @@ class ITrackAStore {
   /// @brief Replaces a registered user's Argon2id password hash.
   virtual StorageStatus update_user_password_hash(std::string_view user_id,
                                                   std::string_view new_password_hash) = 0;
-  /// @brief Atomically advances `totp_last_step` to prevent TOTP code replay.
+  /// @brief Atomically advances `totp_last_step` only if `totp_last_step < last_step` (replay protection).
   virtual StorageStatus update_user_totp_step(std::string_view user_id, int64_t last_step) = 0;
+  /// @brief Atomically replaces a user's full TOTP configuration (secret, enabled flag, last step, recovery codes).
+  virtual StorageStatus update_user_totp_config(std::string_view user_id,
+                                                const std::vector<uint8_t>& totp_secret_enc,
+                                                bool totp_enabled,
+                                                int64_t totp_last_step,
+                                                std::string_view recovery_codes_hash_json) = 0;
   /// @brief Replaces a user's JSON array of hashed single-use TOTP recovery codes.
   virtual StorageStatus update_user_recovery_codes_json(
       std::string_view user_id,
       std::string_view recovery_codes_hash_json) = 0;
+  /// @brief Atomically compares and swaps `recovery_codes_hash_json` to prevent concurrent recovery-code replay.
+  virtual StorageStatus compare_and_swap_user_recovery_codes_json(
+      std::string_view user_id,
+      std::string_view expected_old_json,
+      std::string_view new_json) = 0;
   /// @brief Registers or updates an enrolled device key bundle for a user.
   virtual StorageStatus register_device(const DeviceRecord& device) = 0;
   /// @brief Marks a device as revoked at @p revoked_at_ms.

@@ -92,9 +92,18 @@ class MysqlTrackAStore final : public ITrackAStore {
   StorageStatus update_user_password_hash(std::string_view user_id,
                                           std::string_view new_password_hash) override;
   StorageStatus update_user_totp_step(std::string_view user_id, int64_t last_step) override;
+  StorageStatus update_user_totp_config(std::string_view user_id,
+                                        const std::vector<uint8_t>& totp_secret_enc,
+                                        bool totp_enabled,
+                                        int64_t totp_last_step,
+                                        std::string_view recovery_codes_hash_json) override;
   StorageStatus update_user_recovery_codes_json(
       std::string_view user_id,
       std::string_view recovery_codes_hash_json) override;
+  StorageStatus compare_and_swap_user_recovery_codes_json(
+      std::string_view user_id,
+      std::string_view expected_old_json,
+      std::string_view new_json) override;
   StorageStatus register_device(const DeviceRecord& device) override;
   StorageStatus revoke_device(std::string_view device_id, int64_t revoked_at_ms) override;
   StorageResult<std::vector<DeviceRecord>> list_active_devices(std::string_view user_id) override;

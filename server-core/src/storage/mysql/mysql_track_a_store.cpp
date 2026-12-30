@@ -643,8 +643,36 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_username(std::string_vi
 
 StorageStatus MysqlTrackAStore::update_user_totp_step(std::string_view user_id, int64_t last_step) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return exec_unlocked("UPDATE users SET totp_last_step=" + std::to_string(last_step) +
-                       " WHERE user_id=" + quote_str_unlocked(user_id));
+  const auto st = exec_unlocked(
+      "UPDATE users SET totp_last_step=" + std::to_string(last_step) +
+      " WHERE user_id=" + quote_str_unlocked(user_id) +
+      " AND totp_last_step < " + std::to_string(last_step));
+  if (!st.ok()) {
+    return st;
+  }
+  if (last_affected_rows_ != 1U) {
+    return StorageStatus::error(ProtocolErrorCode::TotpInvalid,
+                                "TOTP step already consumed or user not found");
+  }
+  return StorageStatus::success();
+}
+
+StorageStatus MysqlTrackAStore::update_user_totp_config(
+    std::string_view user_id,
+    const std::vector<uint8_t>& totp_secret_enc,
+    bool totp_enabled,
+    int64_t totp_last_step,
+    std::string_view recovery_codes_hash_json) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const std::string sec_sql =
+      totp_secret_enc.empty() ? "NULL" : quote_blob(totp_secret_enc.data(), totp_secret_enc.size());
+  return exec_update_expect_found_unlocked(
+      "UPDATE users SET totp_secret_enc=" + sec_sql +
+          ", totp_enabled=" + std::string(totp_enabled ? "1" : "0") +
+          ", totp_last_step=" + std::to_string(totp_last_step) +
+          ", recovery_codes_hash_json=" + quote_str_unlocked(recovery_codes_hash_json) +
+          " WHERE user_id=" + quote_str_unlocked(user_id),
+      "user not found");
 }
 
 StorageResult<std::vector<UserRecord>> MysqlTrackAStore::list_users(uint32_t limit) {
@@ -708,6 +736,26 @@ StorageStatus MysqlTrackAStore::update_user_recovery_codes_json(
   return exec_unlocked("UPDATE users SET recovery_codes_hash_json=" +
                        quote_str_unlocked(recovery_codes_hash_json) +
                        " WHERE user_id=" + quote_str_unlocked(user_id));
+}
+
+StorageStatus MysqlTrackAStore::compare_and_swap_user_recovery_codes_json(
+    std::string_view user_id,
+    std::string_view expected_old_json,
+    std::string_view new_json) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto st = exec_unlocked(
+      "UPDATE users SET recovery_codes_hash_json=" + quote_str_unlocked(new_json) +
+      " WHERE user_id=" + quote_str_unlocked(user_id) +
+      " AND recovery_codes_hash_json = CAST(" + quote_str_unlocked(expected_old_json) +
+      " AS JSON)");
+  if (!st.ok()) {
+    return st;
+  }
+  if (last_affected_rows_ != 1U) {
+    return StorageStatus::error(ProtocolErrorCode::TotpInvalid,
+                                "recovery code already consumed concurrently");
+  }
+  return StorageStatus::success();
 }
 
 StorageStatus MysqlTrackAStore::register_device(const DeviceRecord& d) {

@@ -59,9 +59,26 @@ struct UserSetDmPolicyOptions {
 
 /** @brief Options for `user reset-recovery-codes`. */
 struct UserResetRecoveryCodesOptions {
-  StoreConnectionConfig conn;  ///< Track A store connection configuration.
-  std::string user_id;         ///< Target user ID (`u_<uuidv7>`).
-  size_t count = 8;            ///< Number of fresh single-use recovery codes to generate.
+  StoreConnectionConfig conn;               ///< Track A store connection configuration.
+  std::string user_id;                      ///< Target user ID (`u_<uuidv7>`).
+  size_t count = 8;                         ///< Number of fresh single-use recovery codes to generate.
+  std::string operator_id = "cli_operator"; ///< Operator ID recorded in `audit_logs`.
+};
+
+/** @brief Options for `user totp-disable` (atomically zeroes all TOTP state and recovery codes). */
+struct UserTotpDisableOptions {
+  StoreConnectionConfig conn;               ///< Track A store connection configuration.
+  std::string user_id;                      ///< Target user ID (`u_<uuidv7>`).
+  std::string operator_id = "cli_operator"; ///< Operator ID recorded in `audit_logs`.
+};
+
+/** @brief Options for `user totp-rotate-kek` (re-encrypts all at-rest TOTP secrets from old KEK to new KEK). */
+struct UserTotpRotateKekOptions {
+  StoreConnectionConfig conn;               ///< Track A store connection configuration.
+  std::filesystem::path old_kek_file;       ///< Current 32-byte hex TOTP KEK file.
+  std::filesystem::path new_kek_file;       ///< Replacement 32-byte hex TOTP KEK file.
+  bool allow_plaintext_migration = false;   ///< Also encrypt legacy non-TKT1 plaintext secrets.
+  std::string operator_id = "cli_operator"; ///< Operator ID recorded in `audit_logs`.
 };
 
 /** @brief Options for `user reset-password` (operator Argon2id password reset). */
@@ -331,6 +348,8 @@ CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts, const Outp
 CliExitCode run_cmd_user_set_dm_policy(const UserSetDmPolicyOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Replaces a user's single-use TOTP recovery codes with freshly generated ones. */
 CliExitCode run_cmd_user_reset_recovery_codes(const UserResetRecoveryCodesOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+CliExitCode run_cmd_user_totp_disable(const UserTotpDisableOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+CliExitCode run_cmd_user_totp_rotate_kek(const UserTotpRotateKekOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Resets a registered user's Argon2id password hash and records `CLI_USER_PASSWORD_RESET`. */
 CliExitCode run_cmd_user_reset_password(const UserResetPasswordOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
