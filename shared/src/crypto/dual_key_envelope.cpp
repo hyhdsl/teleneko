@@ -347,6 +347,69 @@ std::optional<AuditPolicyMode> inspect_envelope_audit_mode(
   return header->mode;
 }
 
+bool validate_audit_blob_against_policy(
+    std::span<const uint8_t> wrapped_dek_audit,
+    uint32_t envelope_audit_key_version,
+    uint32_t expected_audit_key_version,
+    const AuditPolicyConfig& active_policy,
+    std::string* error_out) {
+  auto fail = [&](std::string msg) {
+    if (error_out != nullptr) *error_out = std::move(msg);
+    return false;
+  };
+
+  if (envelope_audit_key_version != expected_audit_key_version) {
+    return fail("audit_key_version mismatch (got " + std::to_string(envelope_audit_key_version) +
+                ", expected " + std::to_string(expected_audit_key_version) + ")");
+  }
+  if (!validate_audit_policy_config(active_policy, error_out)) {
+    return false;
+  }
+  const auto header = parse_audit_blob_header(wrapped_dek_audit);
+  if (!header.has_value()) {
+    return fail("malformed or truncated wrapped_dek_audit header");
+  }
+  if (header->mode != active_policy.mode) {
+    return fail("wrapped_dek_audit mode '" +
+                std::string(audit_policy_mode_to_string(header->mode)) +
+                "' does not match active policy mode '" +
+                std::string(audit_policy_mode_to_string(active_policy.mode)) + "'");
+  }
+  if (header->count != active_policy.auditors.size()) {
+    return fail("wrapped_dek_audit slot count mismatch");
+  }
+
+  auto span_is_all_zero = [](std::span<const uint8_t> s) noexcept {
+    return std::all_of(s.begin(), s.end(), [](uint8_t b) { return b == 0; });
+  };
+
+  if (header->mode == AuditPolicyMode::Single) {
+    if (span_is_all_zero(wrapped_dek_audit.subspan(0, X25519KeyPair::kKeyBytes))) {
+      return fail("single audit slot has all-zero ephemeral X25519 public key");
+    }
+    return true;
+  }
+
+  for (uint8_t i = 0; i < header->count; ++i) {
+    const size_t entry_offset =
+        kMultiAuditHeaderBytes + static_cast<size_t>(i) * kMultiAuditEntryBytes;
+    const auto entry_key_id = wrapped_dek_audit.subspan(entry_offset, kAuditorKeyIdBytes);
+    const auto expected_key_id = compute_auditor_key_id(active_policy.auditors[i].public_key);
+    if (!std::equal(expected_key_id.begin(), expected_key_id.end(), entry_key_id.begin())) {
+      return fail("wrapped_dek_audit slot " + std::to_string(i) +
+                  " key_id does not match active auditor '" +
+                  active_policy.auditors[i].auditor_id + "'");
+    }
+    const auto slot_eph = wrapped_dek_audit.subspan(
+        entry_offset + kAuditorKeyIdBytes, X25519KeyPair::kKeyBytes);
+    if (span_is_all_zero(slot_eph)) {
+      return fail("wrapped_dek_audit slot " + std::to_string(i) +
+                  " has all-zero ephemeral X25519 public key");
+    }
+  }
+  return true;
+}
+
 std::optional<DualKeyEnvelope> seal_dual_key_envelope(
     const DualKeyEnvelopeContext& ctx,
     std::span<const uint8_t> plaintext,

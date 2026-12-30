@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <unordered_set>
 
 #include "client_app_engine_internal.hpp"
 #include "control_frames.pb.h"
@@ -327,6 +328,29 @@ std::optional<std::array<uint8_t, 32>> ClientAppEngine::lookup_epoch_key_locked(
   return e_it->second;
 }
 
+void ClientAppEngine::prefetch_sender_device_keys(
+    const std::vector<std::pair<std::string, std::string>>& pairs,
+    std::chrono::milliseconds timeout) {
+  std::vector<std::string> users_to_fetch;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (is_guest_) return;
+    std::unordered_set<std::string> queued;
+    for (const auto& [uid, did] : pairs) {
+      if (uid.empty() || did.empty()) continue;
+      if (known_device_sign_pubs_.find(uid + ":" + did) != known_device_sign_pubs_.end()) {
+        continue;
+      }
+      if (queued.insert(uid).second) {
+        users_to_fetch.push_back(uid);
+      }
+    }
+  }
+  for (const auto& uid : users_to_fetch) {
+    (void)lookup_user_devices(uid, "", timeout);
+  }
+}
+
 storage::CachedTrackAMessage ClientAppEngine::decode_sync_item_locked(
     const void* proto_sync_item) const {
   const auto& item = *static_cast<const teleneko::proto::track_a::SyncMessageItem*>(proto_sync_item);
@@ -356,9 +380,38 @@ storage::CachedTrackAMessage ClientAppEngine::decode_sync_item_locked(
   }
 
   if (!item.is_recalled() && item.has_envelope()) {
+    const auto& env_pb = item.envelope();
+    // End-to-end client-side verification of Ed25519 sig_sender when the sender's
+    // device signing public key is pinned in the local TOFU cache.
+    if (!item.sender_device_id().empty()) {
+      const auto kit = known_device_sign_pubs_.find(item.sender_id() + ":" + item.sender_device_id());
+      if (kit != known_device_sign_pubs_.end()) {
+        std::vector<std::string> media_refs;
+        media_refs.reserve(static_cast<size_t>(item.media_sha256_refs_size()));
+        for (const auto& ref : item.media_sha256_refs()) {
+          media_refs.push_back(ref);
+        }
+        const auto to_span = [](const std::string& s) {
+          return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+        };
+        const auto canonical = shared::crypto::canonical_track_a_message_payload(
+            item.chat_id(), item.message_id(), item.sender_id(), item.sender_device_id(),
+            item.epoch(), item.created_at_ms(), to_span(env_pb.ciphertext()),
+            to_span(env_pb.content_nonce()), to_span(env_pb.wrapped_dek_group()),
+            to_span(env_pb.group_wrap_nonce()), to_span(env_pb.wrapped_dek_audit()),
+            env_pb.audit_key_version(), media_refs);
+        if (item.sig_sender().size() != 64U ||
+            !shared::crypto::ed25519_verify(canonical, to_span(item.sig_sender()), kit->second)) {
+          out.decrypted_ok = false;
+          out.signature_verified = false;
+          return out;
+        }
+        out.signature_verified = true;
+      }
+    }
+
     const auto key = lookup_epoch_key_locked(item.chat_id(), item.epoch());
     if (key.has_value()) {
-      const auto& env_pb = item.envelope();
       if (env_pb.content_nonce().size() == 24U && env_pb.group_wrap_nonce().size() == 24U) {
         DualKeyEnvelope env;
         env.ciphertext.assign(env_pb.ciphertext().begin(), env_pb.ciphertext().end());
@@ -438,6 +491,7 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login(const std::string& username
     username_ = username;
     device_id_ = resp.device_id();
     device_name_ = device_name.empty() ? "teleneko-tui" : device_name;
+    known_device_sign_pubs_[user_id_ + ":" + device_id_] = device_sign_pub_;
     active_audit_key_version_ = key_ver;
     active_audit_policy_ = std::move(policy);
     if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
@@ -506,6 +560,7 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login_with_resume_token(
     username_ = username;
     device_id_ = resp.device_id();
     device_name_ = device_name.empty() ? "teleneko-tui" : device_name;
+    known_device_sign_pubs_[user_id_ + ":" + device_id_] = device_sign_pub_;
     active_audit_key_version_ = key_ver;
     active_audit_policy_ = std::move(policy);
     if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
@@ -575,6 +630,7 @@ EngineResult<AuthSessionInfo> ClientAppEngine::register_with_invite(
     username_ = username;
     device_id_ = resp.device_id();
     device_name_ = device_name.empty() ? "teleneko-tui" : device_name;
+    known_device_sign_pubs_[user_id_ + ":" + device_id_] = device_sign_pub_;
     active_audit_key_version_ = key_ver;
     active_audit_policy_ = std::move(policy);
     if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
@@ -955,6 +1011,7 @@ EngineResult<SendMessageResult> ClientAppEngine::send_track_a_message(
   cached.created_at_ms = created_at_ms;
   cached.is_recalled = false;
   cached.decrypted_ok = true;
+  cached.signature_verified = true;
   cached.reply_to_message_id = content.reply_to_message_id;
   cached.mention_all = content.mention_all;
   for (const auto& m : content.mentions) {
@@ -1009,6 +1066,17 @@ EngineResult<SyncPageView> ClientAppEngine::sync_chat_latest(const std::string& 
   view.effective_cutoff_ms = resp.effective_cutoff_ms();
 
   {
+    std::vector<std::pair<std::string, std::string>> senders;
+    senders.reserve(static_cast<size_t>(resp.items_size()));
+    for (const auto& item : resp.items()) {
+      if (!item.is_recalled() && !item.sender_device_id().empty()) {
+        senders.emplace_back(item.sender_id(), item.sender_device_id());
+      }
+    }
+    prefetch_sender_device_keys(senders, timeout);
+  }
+
+  {
     std::lock_guard<std::mutex> lock(state_mutex_);
     for (const auto& item : resp.items()) {
       if (enforce_auto_sync_window && item.created_at_ms() < window_cutoff_ms) {
@@ -1052,6 +1120,17 @@ EngineResult<SyncPageView> ClientAppEngine::sync_chat_older(const std::string& c
   view.effective_cutoff_ms = resp.effective_cutoff_ms();
 
   {
+    std::vector<std::pair<std::string, std::string>> senders;
+    senders.reserve(static_cast<size_t>(resp.items_size()));
+    for (const auto& item : resp.items()) {
+      if (!item.is_recalled() && !item.sender_device_id().empty()) {
+        senders.emplace_back(item.sender_id(), item.sender_device_id());
+      }
+    }
+    prefetch_sender_device_keys(senders, timeout);
+  }
+
+  {
     std::lock_guard<std::mutex> lock(state_mutex_);
     for (const auto& item : resp.items()) {
       auto decoded = decode_sync_item_locked(&item);
@@ -1089,6 +1168,17 @@ EngineResult<SyncPageView> ClientAppEngine::sync_chat_incremental(
   view.earliest_chat_seq = resp.earliest_chat_seq();
   view.has_more = resp.has_more();
   view.effective_cutoff_ms = resp.effective_cutoff_ms();
+
+  {
+    std::vector<std::pair<std::string, std::string>> senders;
+    senders.reserve(static_cast<size_t>(resp.items_size()));
+    for (const auto& item : resp.items()) {
+      if (!item.is_recalled() && !item.sender_device_id().empty()) {
+        senders.emplace_back(item.sender_id(), item.sender_device_id());
+      }
+    }
+    prefetch_sender_device_keys(senders, timeout);
+  }
 
   {
     std::lock_guard<std::mutex> lock(state_mutex_);

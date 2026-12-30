@@ -250,6 +250,11 @@ TEST(TrackARetentionAndEpochTest, Enforces410GoneAndPrunesExpiredMediaSafely) {
   old_msg.epoch = 1;
   old_msg.created_at_ms = t0;
   old_msg.ciphertext = {1, 2, 3};
+  old_msg.content_nonce.assign(24, 0x11);
+  old_msg.wrapped_dek_group.assign(48, 0x22);
+  old_msg.group_wrap_nonce.assign(24, 0x33);
+  old_msg.wrapped_dek_audit.assign(92, 0x44);
+  old_msg.audit_key_version = 1;
   old_msg.media_sha256_refs = {blob.value->sha256_hex};
   {
     const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(

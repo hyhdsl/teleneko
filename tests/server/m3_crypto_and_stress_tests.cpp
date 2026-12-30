@@ -490,4 +490,106 @@ TEST(ServerTomlConfigAndJsonlLoggerTest, LoadsTomlEmitsJsonlAndRedactsTrackBAndS
   std::filesystem::remove_all(tmp, ec);
 }
 
+TEST(TrackAAuditPolicyComplianceTest, ServerRejectsMissingStaleWrongModeAndWrongAuditorAuditBlobs) {
+  M3TestEnv env;
+  const int64_t now = 1'700'000'000'000LL;
+
+  // Configure AllOfN (2-of-2) tenant audit policy at version 3.
+  const auto aud_a = X25519KeyPair::generate();
+  const auto aud_b = X25519KeyPair::generate();
+  const auto aud_rogue = X25519KeyPair::generate();
+
+  ServerPolicyRecord pol;
+  pol.guest_enabled = true;
+  pol.guest_ttl_sec = 3600;
+  pol.default_retention_days = 90;
+  pol.max_retention_days = 365;
+  pol.active_audit_key_version = 3;
+  pol.active_tak_pub = aud_a.public_key;
+  pol.audit_policy_mode = AuditPolicyMode::AllOfN;
+  pol.active_audit_auditors = {
+      AuditorPublicKey{"party-a", aud_a.public_key},
+      AuditorPublicKey{"party-b", aud_b.public_key},
+  };
+  pol.updated_at_ms = now;
+  ASSERT_TRUE(env.store.upsert_policy(pol).ok());
+
+  const std::string alice_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  const auto alice_sign = Ed25519KeyPair::generate();
+  UserRecord u;
+  u.user_id = alice_id;
+  u.username = "audit_enforce_alice";
+  u.password_hash = *TotpAuthenticator::hash_secret_argon2id("pass-1234");
+  u.identity_ed25519_pub = alice_sign.public_key;
+  u.created_at_ms = now;
+  ASSERT_TRUE(env.store.create_user(u).ok());
+  ASSERT_TRUE(env.store.create_chat(ChatRecord{chat_id, "group", "AuditEnforce", 1, std::nullopt,
+                                               std::nullopt, {}, {}, now})
+                  .ok());
+  ASSERT_TRUE(env.store.upsert_chat_member(ChatMemberRecord{
+                  chat_id, alice_id, ChatRole::Owner, default_permission_mask(ChatRole::Owner),
+                  1, "active", {}, now})
+                  .ok());
+
+  const auto epoch_key = SecureByteBuffer::random(32);
+  const std::vector<uint8_t> pt = {'h', 'i'};
+
+  auto submit_with = [&](const std::vector<uint8_t>& audit_blob, uint32_t ver) {
+    TrackAMessageRecord m;
+    m.message_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+    m.chat_id = chat_id;
+    m.sender_id = alice_id;
+    m.epoch = 1;
+    m.created_at_ms = now;
+    m.ciphertext = {1, 2, 3};
+    m.content_nonce.assign(24, 1);
+    m.wrapped_dek_group.assign(48, 2);
+    m.group_wrap_nonce.assign(24, 3);
+    m.wrapped_dek_audit = audit_blob;
+    m.audit_key_version = ver;
+    const auto pre = canonical_track_a_message_payload(
+        m.chat_id, m.message_id, m.sender_id, m.sender_device_id, m.epoch, m.created_at_ms,
+        m.ciphertext, m.content_nonce, m.wrapped_dek_group, m.group_wrap_nonce,
+        m.wrapped_dek_audit, m.audit_key_version, m.media_sha256_refs);
+    m.sig_sender = *ed25519_sign(pre, alice_sign.secret_key);
+    return env.track_a.send_message(m, now);
+  };
+
+  // 1. Empty audit blob -> rejected.
+  EXPECT_EQ(submit_with({}, 3).status.code, ProtocolErrorCode::InvalidSignature);
+
+  // 2. Single-mode 92-byte blob under AllOfN policy -> rejected.
+  EXPECT_EQ(submit_with(std::vector<uint8_t>(92, 0x05), 3).status.code,
+            ProtocolErrorCode::InvalidSignature);
+
+  // 3. Valid AllOfN envelope with stale audit_key_version (2 instead of 3) -> rejected.
+  AuditPolicyConfig valid_cfg{AuditPolicyMode::AllOfN, pol.active_audit_auditors};
+  const std::string mid_stale = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const auto env_stale = seal_dual_key_envelope(
+      DualKeyEnvelopeContext{chat_id, mid_stale, 1, 2}, pt, epoch_key.span(), valid_cfg);
+  ASSERT_TRUE(env_stale.has_value());
+  EXPECT_EQ(submit_with(env_stale->wrapped_dek_audit, 2).status.code,
+            ProtocolErrorCode::InvalidSignature);
+
+  // 4. AllOfN envelope with a rogue auditor public key (key_id mismatch) -> rejected.
+  AuditPolicyConfig rogue_cfg{
+      AuditPolicyMode::AllOfN,
+      {AuditorPublicKey{"party-a", aud_a.public_key},
+       AuditorPublicKey{"rogue", aud_rogue.public_key}}};
+  const std::string mid_rogue = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const auto env_rogue = seal_dual_key_envelope(
+      DualKeyEnvelopeContext{chat_id, mid_rogue, 1, 3}, pt, epoch_key.span(), rogue_cfg);
+  ASSERT_TRUE(env_rogue.has_value());
+  EXPECT_EQ(submit_with(env_rogue->wrapped_dek_audit, 3).status.code,
+            ProtocolErrorCode::InvalidSignature);
+
+  // 5. Compliant AllOfN envelope at version 3 -> accepted!
+  const std::string mid_ok = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const auto env_ok = seal_dual_key_envelope(
+      DualKeyEnvelopeContext{chat_id, mid_ok, 1, 3}, pt, epoch_key.span(), valid_cfg);
+  ASSERT_TRUE(env_ok.has_value());
+  EXPECT_TRUE(submit_with(env_ok->wrapped_dek_audit, 3).ok());
+}
+
 }  // namespace

@@ -928,7 +928,7 @@ TEST(GatewayLimitsAndMessageRateLimitE2E, EnforcesConnectionCapAndReactionBurstL
   seed_msg.content_nonce.assign(24, 0x11);
   seed_msg.wrapped_dek_group.assign(48, 0x22);
   seed_msg.group_wrap_nonce.assign(24, 0x33);
-  seed_msg.wrapped_dek_audit.assign(80, 0x44);
+  seed_msg.wrapped_dek_audit.assign(92, 0x44);
   seed_msg.audit_key_version = 1;
   {
     const auto pre = canonical_track_a_message_payload(

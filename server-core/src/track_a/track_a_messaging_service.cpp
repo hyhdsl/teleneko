@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include "teleneko/server/policy/retention_policy_engine.hpp"
+#include "teleneko/shared/crypto/dual_key_envelope.hpp"
 #include "teleneko/shared/crypto/epoch_key_distributor.hpp"
 #include "teleneko/shared/crypto/merkle_hash_tree.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
@@ -169,6 +170,32 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
   if (!shared::crypto::ed25519_verify(canonical_msg, msg.sig_sender, signer_pub)) {
     return storage::StorageResult<uint64_t>::failure(
         ProtocolErrorCode::InvalidSignature, "Track A message Ed25519 sig_sender verification failed");
+  }
+
+  // Enforce tenant offline audit policy compliance on wrapped_dek_audit (version, mode,
+  // slot count, and per-slot auditor key IDs) so modified clients cannot silently bypass audit.
+  if (const auto pol_res = store_.get_policy(); pol_res.ok()) {
+    shared::crypto::AuditPolicyConfig active_cfg;
+    active_cfg.mode = pol_res.value->audit_policy_mode;
+    active_cfg.auditors = pol_res.value->active_audit_auditors;
+    const bool tak_non_zero = std::any_of(
+        pol_res.value->active_tak_pub.begin(), pol_res.value->active_tak_pub.end(),
+        [](uint8_t b) { return b != 0; });
+    if (active_cfg.mode == shared::crypto::AuditPolicyMode::Single &&
+        active_cfg.auditors.empty() && tak_non_zero) {
+      active_cfg.auditors.push_back(
+          shared::crypto::AuditorPublicKey{"primary", pol_res.value->active_tak_pub});
+    }
+    if (!active_cfg.auditors.empty()) {
+      std::string audit_err;
+      if (!shared::crypto::validate_audit_blob_against_policy(
+              msg.wrapped_dek_audit, msg.audit_key_version,
+              pol_res.value->active_audit_key_version, active_cfg, &audit_err)) {
+        return storage::StorageResult<uint64_t>::failure(
+            ProtocolErrorCode::InvalidSignature,
+            "Track A wrapped_dek_audit violates active tenant audit policy: " + audit_err);
+      }
+    }
   }
 
   // Validate optional quoted/replied-to message exists in the exact same Track A chat.

@@ -52,7 +52,7 @@ TrackAMessageRecord make_signed_msg(const std::string& chat_id,
   m.content_nonce.assign(24, 0x11);
   m.wrapped_dek_group.assign(48, 0x22);
   m.group_wrap_nonce.assign(24, 0x33);
-  m.wrapped_dek_audit.assign(80, 0x44);
+  m.wrapped_dek_audit.assign(92, 0x44);
   m.audit_key_version = 1;
   m.mention_all = mentions_all;
   const auto pre = canonical_track_a_message_payload(

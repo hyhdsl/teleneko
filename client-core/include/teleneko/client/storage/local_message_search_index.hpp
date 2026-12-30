@@ -45,6 +45,7 @@ struct CachedTrackAMessage {
   int64_t created_at_ms = 0;       ///< Message timestamp (UTC epoch milliseconds).
   bool is_recalled = false;        ///< True if replaced by a recall tombstone.
   bool decrypted_ok = false;       ///< True if `content` was successfully decrypted.
+  bool signature_verified = false; ///< True if `sig_sender` was cryptographically verified on client.
   shared::protocol::StructuredMessageContent content{};  ///< Decrypted structured payload.
   std::string reply_to_message_id; ///< Optional replied-to message ID (`m_*`).
   uint64_t reply_to_chat_seq = 0;  ///< Optional replied-to message sequence number.

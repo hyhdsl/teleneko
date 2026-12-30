@@ -892,6 +892,8 @@ class ClientAppEngine {
   std::optional<std::array<uint8_t, 32>> lookup_epoch_key_locked(const std::string& chat_id,
                                                                  uint64_t epoch) const;
   storage::CachedTrackAMessage decode_sync_item_locked(const void* proto_sync_item) const;
+  void prefetch_sender_device_keys(const std::vector<std::pair<std::string, std::string>>& pairs,
+                                   std::chrono::milliseconds timeout);
   EngineResult<EvtResponseFrame> send_rpc_frame(
       shared::protocol::FrameTrack track,
       shared::protocol::FrameMsgType msg_type,
