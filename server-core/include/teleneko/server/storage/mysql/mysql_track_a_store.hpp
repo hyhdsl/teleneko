@@ -73,6 +73,9 @@ class MysqlTrackAStore final : public ITrackAStore {
   const std::string& last_connect_error() const noexcept { return connect_error_; }
 
   StorageStatus apply_migrations(std::string_view migration_sql) override;
+  StorageStatus apply_versioned_migration(std::string_view version,
+                                          std::string_view migration_sql,
+                                          int64_t applied_at_ms) override;
 
   StorageResult<ServerPolicyRecord> get_policy() override;
   StorageStatus upsert_policy(const ServerPolicyRecord& policy) override;
@@ -239,6 +242,8 @@ class MysqlTrackAStore final : public ITrackAStore {
   static std::string quote_blob(const uint8_t* ptr, size_t len);
   /// @brief Executes a single SQL statement while `mutex_` is held and returns a `StorageStatus`.
   StorageStatus exec_unlocked(const std::string& sql);
+  /// @brief Executes an UPDATE statement and returns `NotFound` if zero rows matched (`CLIENT_FOUND_ROWS`).
+  StorageStatus exec_update_expect_found_unlocked(const std::string& sql, const char* not_found_msg);
 
   MysqlConnectionConfig cfg_; ///< Saved connection & TLS/mTLS parameters for automatic reconnect.
   std::mutex mutex_;          ///< Serializes all queries and transactions on `conn_`.

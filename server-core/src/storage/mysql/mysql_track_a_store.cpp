@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cstring>
 #include <nlohmann/json.hpp>
+
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include <unordered_map>
 
 namespace teleneko::server::storage {
@@ -171,7 +173,7 @@ bool MysqlTrackAStore::connect_unlocked() {
                          cfg_.database.c_str(),
                          cfg_.port,
                          nullptr,
-                         CLIENT_MULTI_STATEMENTS) == nullptr) {
+                         CLIENT_MULTI_STATEMENTS | CLIENT_FOUND_ROWS) == nullptr) {
     connect_error_ = mysql_error(conn_);
     mysql_close(conn_);
     conn_ = nullptr;
@@ -259,9 +261,71 @@ StorageStatus MysqlTrackAStore::exec_unlocked(const std::string& sql) {
   return StorageStatus::success();
 }
 
+StorageStatus MysqlTrackAStore::exec_update_expect_found_unlocked(const std::string& sql,
+                                                                  const char* not_found_msg) {
+  auto st = exec_unlocked(sql);
+  if (!st.ok()) return st;
+  if (mysql_affected_rows(conn_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, not_found_msg);
+  }
+  return StorageStatus::success();
+}
+
 StorageStatus MysqlTrackAStore::apply_migrations(std::string_view migration_sql) {
   std::lock_guard<std::mutex> lock(mutex_);
   return exec_unlocked(std::string(migration_sql));
+}
+
+StorageStatus MysqlTrackAStore::apply_versioned_migration(std::string_view version,
+                                                          std::string_view migration_sql,
+                                                          int64_t applied_at_ms) {
+  if (version.empty() || version.size() > 64U) {
+    return StorageStatus::error(ProtocolErrorCode::InvalidIdentifier,
+                                "migration version must be 1..64 characters");
+  }
+  const std::string checksum = shared::crypto::sha256_hex(std::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(migration_sql.data()), migration_sql.size()));
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, "not connected");
+  }
+  if (auto st = exec_unlocked(
+          "CREATE TABLE IF NOT EXISTS schema_migrations ("
+          "  version VARCHAR(64) PRIMARY KEY,"
+          "  checksum_sha256 CHAR(64) NOT NULL,"
+          "  applied_at_ms BIGINT NOT NULL"
+          ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin");
+      !st.ok()) {
+    return st;
+  }
+
+  const std::string check_sql =
+      "SELECT checksum_sha256 FROM schema_migrations WHERE version=" + quote_str_unlocked(version);
+  if (mysql_real_query(conn_, check_sql.data(), static_cast<unsigned long>(check_sql.size())) != 0) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  {
+    MysqlResGuard g{mysql_store_result(conn_)};
+    if (MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr; row != nullptr) {
+      auto* lens = mysql_fetch_lengths(g.res);
+      const std::string existing = field_str(row, lens, 0);
+      if (existing != checksum) {
+        return StorageStatus::error(ProtocolErrorCode::InvalidSignature,
+                                    "schema migration checksum mismatch for version: " +
+                                        std::string(version));
+      }
+      return StorageStatus::success();
+    }
+  }
+
+  if (auto st = exec_unlocked(std::string(migration_sql)); !st.ok()) {
+    return st;
+  }
+  return exec_unlocked(
+      "INSERT INTO schema_migrations (version, checksum_sha256, applied_at_ms) VALUES (" +
+      quote_str_unlocked(version) + "," + quote_str_unlocked(checksum) + "," +
+      std::to_string(applied_at_ms) + ")");
 }
 
 StorageResult<ServerPolicyRecord> MysqlTrackAStore::get_policy() {
@@ -326,16 +390,20 @@ StorageStatus MysqlTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
 
 StorageStatus MysqlTrackAStore::create_user(const UserRecord& u) {
   std::lock_guard<std::mutex> lock(mutex_);
+  const std::string_view dm_pol = u.dm_policy.empty() ? std::string_view("everyone") : u.dm_policy;
   const std::string sql =
       "INSERT INTO users (user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, "
-      "totp_enabled, totp_last_step, recovery_codes_hash_json, status, created_at_ms) VALUES (" +
+      "totp_enabled, totp_last_step, recovery_codes_hash_json, status, created_at_ms, "
+      "display_name, avatar_sha256, bio, dm_policy) VALUES (" +
       quote_str_unlocked(u.user_id) + "," + quote_str_unlocked(u.username) + "," +
       quote_str_unlocked(u.password_hash) + "," +
       quote_blob(u.identity_ed25519_pub.data(), u.identity_ed25519_pub.size()) + "," +
       (u.totp_secret_enc.empty() ? "NULL" : quote_blob(u.totp_secret_enc.data(), u.totp_secret_enc.size())) + "," +
       std::to_string(u.totp_enabled ? 1 : 0) + "," + std::to_string(u.totp_last_step) + "," +
       quote_str_unlocked(u.recovery_codes_hash_json) + "," + quote_str_unlocked(u.status) + "," +
-      std::to_string(u.created_at_ms) + ")";
+      std::to_string(u.created_at_ms) + "," + quote_str_unlocked(u.display_name) + "," +
+      quote_str_unlocked(u.avatar_sha256) + "," + quote_str_unlocked(u.bio) + "," +
+      quote_str_unlocked(dm_pol) + ")";
   return exec_unlocked(sql);
 }
 
@@ -457,15 +525,19 @@ StorageResult<std::vector<UserRecord>> MysqlTrackAStore::list_users(uint32_t lim
 StorageStatus MysqlTrackAStore::update_user_status(std::string_view user_id,
                                                    std::string_view status) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return exec_unlocked("UPDATE users SET status=" + quote_str_unlocked(status) +
-                       " WHERE user_id=" + quote_str_unlocked(user_id));
+  return exec_update_expect_found_unlocked(
+      "UPDATE users SET status=" + quote_str_unlocked(status) +
+          " WHERE user_id=" + quote_str_unlocked(user_id),
+      "user not found");
 }
 
 StorageStatus MysqlTrackAStore::update_user_password_hash(std::string_view user_id,
                                                           std::string_view new_password_hash) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return exec_unlocked("UPDATE users SET password_hash=" + quote_str_unlocked(new_password_hash) +
-                       " WHERE user_id=" + quote_str_unlocked(user_id));
+  return exec_update_expect_found_unlocked(
+      "UPDATE users SET password_hash=" + quote_str_unlocked(new_password_hash) +
+          " WHERE user_id=" + quote_str_unlocked(user_id),
+      "user not found");
 }
 
 StorageStatus MysqlTrackAStore::update_user_recovery_codes_json(
@@ -1603,8 +1675,10 @@ StorageResult<std::vector<InviteTokenRecord>> MysqlTrackAStore::list_invite_toke
 StorageStatus MysqlTrackAStore::revoke_invite_token(std::string_view invite_id,
                                                     int64_t revoked_at_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return exec_unlocked("UPDATE invite_tokens SET revoked_at_ms=" + std::to_string(revoked_at_ms) +
-                       " WHERE invite_id=" + quote_str_unlocked(invite_id));
+  return exec_update_expect_found_unlocked(
+      "UPDATE invite_tokens SET revoked_at_ms=" + std::to_string(revoked_at_ms) +
+          " WHERE invite_id=" + quote_str_unlocked(invite_id),
+      "invite token not found");
 }
 
 StorageStatus MysqlTrackAStore::update_user_profile(std::string_view user_id,
@@ -1614,25 +1688,31 @@ StorageStatus MysqlTrackAStore::update_user_profile(std::string_view user_id,
                                                     std::string_view gpg_key_fingerprint,
                                                     std::string_view gpg_public_key_armored) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return exec_unlocked("UPDATE users SET display_name=" + quote_str_unlocked(display_name) +
-                       ", avatar_sha256=" + quote_str_unlocked(avatar_sha256) +
-                       ", bio=" + quote_str_unlocked(bio) +
-                       ", gpg_key_fingerprint=" + quote_str_unlocked(gpg_key_fingerprint) +
-                       ", gpg_public_key_armored=" + quote_str_unlocked(gpg_public_key_armored) +
-                       " WHERE user_id=" + quote_str_unlocked(user_id));
+  return exec_update_expect_found_unlocked(
+      "UPDATE users SET display_name=" + quote_str_unlocked(display_name) +
+          ", avatar_sha256=" + quote_str_unlocked(avatar_sha256) +
+          ", bio=" + quote_str_unlocked(bio) +
+          ", gpg_key_fingerprint=" + quote_str_unlocked(gpg_key_fingerprint) +
+          ", gpg_public_key_armored=" + quote_str_unlocked(gpg_public_key_armored) +
+          " WHERE user_id=" + quote_str_unlocked(user_id),
+      "user not found");
 }
 
 StorageStatus MysqlTrackAStore::set_user_dm_policy(std::string_view user_id,
                                                    std::string_view dm_policy) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return exec_unlocked("UPDATE users SET dm_policy=" + quote_str_unlocked(dm_policy) +
-                       " WHERE user_id=" + quote_str_unlocked(user_id));
+  return exec_update_expect_found_unlocked(
+      "UPDATE users SET dm_policy=" + quote_str_unlocked(dm_policy) +
+          " WHERE user_id=" + quote_str_unlocked(user_id),
+      "user not found");
 }
 
 StorageStatus MysqlTrackAStore::rename_chat(std::string_view chat_id, std::string_view new_title) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return exec_unlocked("UPDATE chats SET title=" + quote_str_unlocked(new_title) +
-                       " WHERE chat_id=" + quote_str_unlocked(chat_id));
+  return exec_update_expect_found_unlocked(
+      "UPDATE chats SET title=" + quote_str_unlocked(new_title) +
+          " WHERE chat_id=" + quote_str_unlocked(chat_id),
+      "chat not found");
 }
 
 StorageStatus MysqlTrackAStore::transfer_chat_ownership_atomic(std::string_view chat_id,
@@ -1671,11 +1751,13 @@ StorageStatus MysqlTrackAStore::set_member_muted_until(std::string_view chat_id,
                                                        int64_t muted_until_ms,
                                                        int64_t now_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return exec_unlocked("UPDATE chat_members SET muted_until_ms=" + std::to_string(muted_until_ms) +
-                       ", updated_at_ms=" + std::to_string(now_ms) +
-                       " WHERE chat_id=" + quote_str_unlocked(chat_id) +
-                       " AND principal_id=" + quote_str_unlocked(target_principal_id) +
-                       " AND join_state='active'");
+  return exec_update_expect_found_unlocked(
+      "UPDATE chat_members SET muted_until_ms=" + std::to_string(muted_until_ms) +
+          ", updated_at_ms=" + std::to_string(now_ms) +
+          " WHERE chat_id=" + quote_str_unlocked(chat_id) +
+          " AND principal_id=" + quote_str_unlocked(target_principal_id) +
+          " AND join_state='active'",
+      "active chat member not found");
 }
 
 StorageStatus MysqlTrackAStore::set_member_notifications_muted_until(
@@ -1684,12 +1766,14 @@ StorageStatus MysqlTrackAStore::set_member_notifications_muted_until(
     int64_t muted_until_ms,
     int64_t now_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return exec_unlocked("UPDATE chat_members SET notifications_muted_until_ms=" +
-                       std::to_string(muted_until_ms) +
-                       ", updated_at_ms=" + std::to_string(now_ms) +
-                       " WHERE chat_id=" + quote_str_unlocked(chat_id) +
-                       " AND principal_id=" + quote_str_unlocked(principal_id) +
-                       " AND join_state='active'");
+  return exec_update_expect_found_unlocked(
+      "UPDATE chat_members SET notifications_muted_until_ms=" +
+          std::to_string(muted_until_ms) +
+          ", updated_at_ms=" + std::to_string(now_ms) +
+          " WHERE chat_id=" + quote_str_unlocked(chat_id) +
+          " AND principal_id=" + quote_str_unlocked(principal_id) +
+          " AND join_state='active'",
+      "active chat member not found");
 }
 
 StorageStatus MysqlTrackAStore::update_chat_slow_mode(std::string_view chat_id,
@@ -1698,11 +1782,10 @@ StorageStatus MysqlTrackAStore::update_chat_slow_mode(std::string_view chat_id,
   if (conn_ == nullptr) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, "not connected");
   }
-  const auto st = exec_unlocked("UPDATE chats SET slow_mode_max_msgs_per_min=" +
-                                std::to_string(max_msgs_per_min) +
-                                " WHERE chat_id=" + quote_str_unlocked(chat_id));
-  if (!st.ok()) return st;
-  return StorageStatus::success();
+  return exec_update_expect_found_unlocked(
+      "UPDATE chats SET slow_mode_max_msgs_per_min=" + std::to_string(max_msgs_per_min) +
+          " WHERE chat_id=" + quote_str_unlocked(chat_id),
+      "chat not found");
 }
 
 StorageStatus MysqlTrackAStore::update_chat_policy(std::string_view chat_id,
@@ -1727,7 +1810,7 @@ StorageStatus MysqlTrackAStore::update_chat_policy(std::string_view chat_id,
       quote_str_unlocked(policy.extra_policy_json.empty() ? std::string_view("{}")
                                                           : policy.extra_policy_json) +
       " WHERE chat_id=" + quote_str_unlocked(chat_id);
-  return exec_unlocked(sql);
+  return exec_update_expect_found_unlocked(sql, "chat not found");
 }
 
 StorageResult<uint32_t> MysqlTrackAStore::count_recent_messages_by_sender(

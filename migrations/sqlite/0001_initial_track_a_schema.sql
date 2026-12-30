@@ -5,6 +5,12 @@ PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version TEXT PRIMARY KEY,
+  checksum_sha256 TEXT NOT NULL CHECK (length(checksum_sha256) = 64),
+  applied_at_ms INTEGER NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS server_policies (
   policy_id INTEGER PRIMARY KEY CHECK (policy_id = 1),
   guest_enabled INTEGER NOT NULL DEFAULT 0 CHECK (guest_enabled IN (0, 1)),

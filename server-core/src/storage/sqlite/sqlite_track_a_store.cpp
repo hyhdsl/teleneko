@@ -17,6 +17,8 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
+
 namespace teleneko::server::storage {
 
 namespace {
@@ -195,6 +197,65 @@ StorageStatus SqliteTrackAStore::apply_migrations(std::string_view migration_sql
   return exec_sql_unlocked(migration_sql);
 }
 
+StorageStatus SqliteTrackAStore::apply_versioned_migration(std::string_view version,
+                                                           std::string_view migration_sql,
+                                                           int64_t applied_at_ms) {
+  if (version.empty() || version.size() > 64U) {
+    return StorageStatus::error(ProtocolErrorCode::InvalidIdentifier,
+                                "migration version must be 1..64 characters");
+  }
+  const std::string checksum = shared::crypto::sha256_hex(std::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(migration_sql.data()), migration_sql.size()));
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto st = exec_sql_unlocked(
+          "CREATE TABLE IF NOT EXISTS schema_migrations ("
+          "  version TEXT PRIMARY KEY,"
+          "  checksum_sha256 TEXT NOT NULL CHECK (length(checksum_sha256) = 64),"
+          "  applied_at_ms INTEGER NOT NULL"
+          ") STRICT;");
+      !st.ok()) {
+    return st;
+  }
+
+  {
+    StmtGuard g;
+    if (sqlite3_prepare_v2(db_, "SELECT checksum_sha256 FROM schema_migrations WHERE version = ?",
+                           -1, &g.stmt, nullptr) != SQLITE_OK) {
+      return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+    }
+    bind_text(g.stmt, 1, version);
+    const int rc = sqlite3_step(g.stmt);
+    if (rc == SQLITE_ROW) {
+      const std::string existing = col_text(g.stmt, 0);
+      if (existing != checksum) {
+        return StorageStatus::error(ProtocolErrorCode::InvalidSignature,
+                                    "schema migration checksum mismatch for version: " +
+                                        std::string(version));
+      }
+      return StorageStatus::success();
+    }
+  }
+
+  if (auto st = exec_sql_unlocked(migration_sql); !st.ok()) {
+    return st;
+  }
+  StmtGuard ins;
+  if (sqlite3_prepare_v2(
+          db_,
+          "INSERT INTO schema_migrations (version, checksum_sha256, applied_at_ms) VALUES (?, ?, ?)",
+          -1, &ins.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(ins.stmt, 1, version);
+  bind_text(ins.stmt, 2, checksum);
+  sqlite3_bind_int64(ins.stmt, 3, applied_at_ms);
+  if (sqlite3_step(ins.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  return StorageStatus::success();
+}
+
 StorageResult<ServerPolicyRecord> SqliteTrackAStore::get_policy() {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -268,8 +329,9 @@ StorageStatus SqliteTrackAStore::create_user(const UserRecord& u) {
   StmtGuard g;
   const char* sql =
       "INSERT INTO users (user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, "
-      "totp_enabled, totp_last_step, recovery_codes_hash_json, status, created_at_ms) "
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+      "totp_enabled, totp_last_step, recovery_codes_hash_json, status, created_at_ms, "
+      "display_name, avatar_sha256, bio, dm_policy) "
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -287,6 +349,10 @@ StorageStatus SqliteTrackAStore::create_user(const UserRecord& u) {
   bind_text(g.stmt, 8, u.recovery_codes_hash_json);
   bind_text(g.stmt, 9, u.status);
   sqlite3_bind_int64(g.stmt, 10, u.created_at_ms);
+  bind_text(g.stmt, 11, u.display_name);
+  bind_text(g.stmt, 12, u.avatar_sha256);
+  bind_text(g.stmt, 13, u.bio);
+  bind_text(g.stmt, 14, u.dm_policy.empty() ? std::string_view("everyone") : u.dm_policy);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
