@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <unordered_set>
 
 #include "client_app_engine_internal.hpp"
 #include "control_frames.pb.h"
@@ -68,6 +69,12 @@ ClientAppEngine::~ClientAppEngine() {
   std::lock_guard<std::mutex> lock(state_mutex_);
   sodium_memzero(device_sign_seed_.data(), device_sign_seed_.size());
   sodium_memzero(device_dh_secret_.data(), device_dh_secret_.size());
+  for (auto& [cid, epochs] : chat_epoch_keys_) {
+    for (auto& [ep, key] : epochs) {
+      sodium_memzero(key.data(), key.size());
+    }
+  }
+  chat_epoch_keys_.clear();
   wipe_string(stored_creds_.resume_token);
 }
 
@@ -295,7 +302,8 @@ EngineResult<EvtResponseFrame> ClientAppEngine::send_rpc_frame(
 bool ClientAppEngine::install_wrapped_epoch_key_locked(const std::string& chat_id,
                                                        uint64_t epoch,
                                                        std::span<const uint8_t> wrapped_bundle) {
-  if (wrapped_bundle.empty() || device_id_.empty() || !device_keys_initialized_) {
+  const std::string slot_id = is_guest_ ? user_id_ : device_id_;
+  if (wrapped_bundle.empty() || slot_id.empty() || !device_keys_initialized_) {
     return false;
   }
   const auto entries = EpochKeyDistributor::decode_device_key_bundle(wrapped_bundle);
@@ -305,9 +313,9 @@ bool ClientAppEngine::install_wrapped_epoch_key_locked(const std::string& chat_i
   std::memcpy(dh_sk.data(), device_dh_secret_.data(), device_dh_secret_.size());
 
   for (const auto& entry : *entries) {
-    if (entry.device_id != device_id_) continue;
+    if (entry.device_id != slot_id) continue;
     const auto opened = EpochKeyDistributor::open_for_device(
-        chat_id, epoch, device_id_, entry.sealed_blob, dh_sk);
+        chat_id, epoch, slot_id, entry.sealed_blob, dh_sk);
     if (!opened.has_value() || opened->size() != 32U) continue;
     std::array<uint8_t, 32> key{};
     std::memcpy(key.data(), opened->data(), 32U);
@@ -325,6 +333,29 @@ std::optional<std::array<uint8_t, 32>> ClientAppEngine::lookup_epoch_key_locked(
   const auto e_it = c_it->second.find(epoch);
   if (e_it == c_it->second.end()) return std::nullopt;
   return e_it->second;
+}
+
+void ClientAppEngine::prefetch_sender_device_keys(
+    const std::vector<std::pair<std::string, std::string>>& pairs,
+    std::chrono::milliseconds timeout) {
+  std::vector<std::string> users_to_fetch;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (is_guest_) return;
+    std::unordered_set<std::string> queued;
+    for (const auto& [uid, did] : pairs) {
+      if (uid.empty() || did.empty()) continue;
+      if (known_device_sign_pubs_.find(uid + ":" + did) != known_device_sign_pubs_.end()) {
+        continue;
+      }
+      if (queued.insert(uid).second) {
+        users_to_fetch.push_back(uid);
+      }
+    }
+  }
+  for (const auto& uid : users_to_fetch) {
+    (void)lookup_user_devices(uid, "", timeout);
+  }
 }
 
 storage::CachedTrackAMessage ClientAppEngine::decode_sync_item_locked(
@@ -356,9 +387,38 @@ storage::CachedTrackAMessage ClientAppEngine::decode_sync_item_locked(
   }
 
   if (!item.is_recalled() && item.has_envelope()) {
+    const auto& env_pb = item.envelope();
+    // End-to-end client-side verification of Ed25519 sig_sender when the sender's
+    // device signing public key is pinned in the local TOFU cache.
+    if (!item.sender_device_id().empty()) {
+      const auto kit = known_device_sign_pubs_.find(item.sender_id() + ":" + item.sender_device_id());
+      if (kit != known_device_sign_pubs_.end()) {
+        std::vector<std::string> media_refs;
+        media_refs.reserve(static_cast<size_t>(item.media_sha256_refs_size()));
+        for (const auto& ref : item.media_sha256_refs()) {
+          media_refs.push_back(ref);
+        }
+        const auto to_span = [](const std::string& s) {
+          return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+        };
+        const auto canonical = shared::crypto::canonical_track_a_message_payload(
+            item.chat_id(), item.message_id(), item.sender_id(), item.sender_device_id(),
+            item.epoch(), item.created_at_ms(), to_span(env_pb.ciphertext()),
+            to_span(env_pb.content_nonce()), to_span(env_pb.wrapped_dek_group()),
+            to_span(env_pb.group_wrap_nonce()), to_span(env_pb.wrapped_dek_audit()),
+            env_pb.audit_key_version(), media_refs);
+        if (item.sig_sender().size() != 64U ||
+            !shared::crypto::ed25519_verify(canonical, to_span(item.sig_sender()), kit->second)) {
+          out.decrypted_ok = false;
+          out.signature_verified = false;
+          return out;
+        }
+        out.signature_verified = true;
+      }
+    }
+
     const auto key = lookup_epoch_key_locked(item.chat_id(), item.epoch());
     if (key.has_value()) {
-      const auto& env_pb = item.envelope();
       if (env_pb.content_nonce().size() == 24U && env_pb.group_wrap_nonce().size() == 24U) {
         DualKeyEnvelope env;
         env.ciphertext.assign(env_pb.ciphertext().begin(), env_pb.ciphertext().end());
@@ -438,6 +498,7 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login(const std::string& username
     username_ = username;
     device_id_ = resp.device_id();
     device_name_ = device_name.empty() ? "teleneko-tui" : device_name;
+    known_device_sign_pubs_[user_id_ + ":" + device_id_] = device_sign_pub_;
     active_audit_key_version_ = key_ver;
     active_audit_policy_ = std::move(policy);
     if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
@@ -506,6 +567,7 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login_with_resume_token(
     username_ = username;
     device_id_ = resp.device_id();
     device_name_ = device_name.empty() ? "teleneko-tui" : device_name;
+    known_device_sign_pubs_[user_id_ + ":" + device_id_] = device_sign_pub_;
     active_audit_key_version_ = key_ver;
     active_audit_policy_ = std::move(policy);
     if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
@@ -575,6 +637,7 @@ EngineResult<AuthSessionInfo> ClientAppEngine::register_with_invite(
     username_ = username;
     device_id_ = resp.device_id();
     device_name_ = device_name.empty() ? "teleneko-tui" : device_name;
+    known_device_sign_pubs_[user_id_ + ":" + device_id_] = device_sign_pub_;
     active_audit_key_version_ = key_ver;
     active_audit_policy_ = std::move(policy);
     if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
@@ -658,6 +721,46 @@ EngineResult<std::vector<ChatSummaryView>> ClientAppEngine::refresh_chats(
   return EngineResult<std::vector<ChatSummaryView>>::success(std::move(list));
 }
 
+std::optional<std::unordered_map<std::string, std::vector<uint8_t>>>
+ClientAppEngine::seal_epoch_key_for_users(const std::string& chat_id,
+                                          uint64_t epoch,
+                                          std::span<const uint8_t> epoch_key,
+                                          const std::vector<std::string>& user_ids,
+                                          std::chrono::milliseconds timeout) {
+  if (epoch_key.size() != EpochKeyDistributor::kEpochKeyBytes || user_ids.empty()) {
+    return std::nullopt;
+  }
+  std::unordered_set<std::string> unique_uids;
+  for (const auto& uid : user_ids) {
+    const auto parsed = PrefixedUuidV7::parse(uid);
+    if (!parsed.has_value() || !parsed->is_registered_user()) {
+      // Guest ephemeral X25519 keys are server-scoped; let server seal mixed guest groups.
+      return std::nullopt;
+    }
+    unique_uids.insert(uid);
+  }
+
+  std::unordered_map<std::string, std::vector<uint8_t>> bundles;
+  for (const auto& uid : unique_uids) {
+    const auto dir = lookup_user_devices(uid, "", timeout);
+    if (!dir.ok || dir.value->devices.empty()) {
+      return std::nullopt;
+    }
+    std::vector<shared::crypto::DeviceWrappedEpochKey> wrapped;
+    wrapped.reserve(dir.value->devices.size());
+    for (const auto& dev : dir.value->devices) {
+      const auto sealed = EpochKeyDistributor::seal_for_device(
+          chat_id, epoch, dev.device_id, epoch_key, dev.dh_x25519_pub);
+      if (!sealed.has_value()) {
+        return std::nullopt;
+      }
+      wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{dev.device_id, *sealed});
+    }
+    bundles.emplace(uid, EpochKeyDistributor::encode_device_key_bundle(wrapped));
+  }
+  return bundles;
+}
+
 EngineResult<std::string> ClientAppEngine::create_chat(
     const std::string& chat_type,
     const std::string& title,
@@ -669,6 +772,33 @@ EngineResult<std::string> ClientAppEngine::create_chat(
   for (const auto& mid : initial_member_ids) {
     req.add_initial_member_ids(mid);
   }
+
+  // Client-driven E2EE epoch 1 key generation: seal locally to all participating devices
+  // so the server never generates or observes the plaintext Track A epoch key.
+  std::string self_uid;
+  bool guest_mode = false;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    self_uid = user_id_;
+    guest_mode = is_guest_;
+  }
+  if (!guest_mode && !self_uid.empty()) {
+    const std::string client_chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+    const auto fresh_key = SecureByteBuffer::random(EpochKeyDistributor::kEpochKeyBytes);
+    std::vector<std::string> all_uids = initial_member_ids;
+    all_uids.push_back(self_uid);
+    if (const auto bundles = seal_epoch_key_for_users(
+            client_chat_id, 1U, fresh_key.span(), all_uids, timeout);
+        bundles.has_value()) {
+      req.set_client_chat_id(client_chat_id);
+      for (const auto& [pid, bundle] : *bundles) {
+        auto* entry = req.add_client_wrapped_epoch_keys();
+        entry->set_principal_id(pid);
+        entry->set_wrapped_epoch_key_for_devices(bundle.data(), bundle.size());
+      }
+    }
+  }
+
   const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackACreateChat,
                                   serialize_proto(req), timeout);
   if (!rpc.ok) {
@@ -763,6 +893,38 @@ EngineResult<EmptyOk> ClientAppEngine::invite_member(const std::string& chat_id,
   req.set_chat_id(chat_id);
   req.set_target_principal_id(target_principal_id);
   req.set_role(role);
+
+  // Attempt client-driven E2EE epoch key rotation so the server never sees the plaintext key.
+  uint64_t next_epoch = 0;
+  bool guest_mode = false;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    guest_mode = is_guest_;
+    if (const auto it = chats_.find(chat_id); it != chats_.end()) {
+      next_epoch = it->second.current_epoch + 1U;
+    }
+  }
+  if (!guest_mode && next_epoch > 1U) {
+    if (const auto members = list_members(chat_id, timeout); members.ok) {
+      std::vector<std::string> all_uids;
+      all_uids.reserve(members.value->size() + 1U);
+      for (const auto& m : *members.value) {
+        all_uids.push_back(m.principal_id);
+      }
+      all_uids.push_back(target_principal_id);
+      const auto fresh_key = SecureByteBuffer::random(EpochKeyDistributor::kEpochKeyBytes);
+      if (const auto bundles = seal_epoch_key_for_users(
+              chat_id, next_epoch, fresh_key.span(), all_uids, timeout);
+          bundles.has_value()) {
+        for (const auto& [pid, bundle] : *bundles) {
+          auto* entry = req.add_client_wrapped_epoch_keys();
+          entry->set_principal_id(pid);
+          entry->set_wrapped_epoch_key_for_devices(bundle.data(), bundle.size());
+        }
+      }
+    }
+  }
+
   const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAInviteMember,
                                   serialize_proto(req), timeout);
   if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
@@ -776,11 +938,98 @@ EngineResult<EmptyOk> ClientAppEngine::kick_member(const std::string& chat_id,
   teleneko::proto::track_a::KickMemberRequest req;
   req.set_chat_id(chat_id);
   req.set_target_principal_id(target_principal_id);
+
+  // Attempt client-driven E2EE epoch rotation for all remaining members (zero-plaintext server).
+  uint64_t next_epoch = 0;
+  bool guest_mode = false;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    guest_mode = is_guest_;
+    if (const auto it = chats_.find(chat_id); it != chats_.end()) {
+      next_epoch = it->second.current_epoch + 1U;
+    }
+  }
+  if (!guest_mode && next_epoch > 1U) {
+    if (const auto members = list_members(chat_id, timeout); members.ok) {
+      std::vector<std::string> remaining_uids;
+      for (const auto& m : *members.value) {
+        if (m.principal_id != target_principal_id) {
+          remaining_uids.push_back(m.principal_id);
+        }
+      }
+      const auto fresh_key = SecureByteBuffer::random(EpochKeyDistributor::kEpochKeyBytes);
+      if (const auto bundles = seal_epoch_key_for_users(
+              chat_id, next_epoch, fresh_key.span(), remaining_uids, timeout);
+          bundles.has_value()) {
+        for (const auto& [pid, bundle] : *bundles) {
+          auto* entry = req.add_client_wrapped_epoch_keys();
+          entry->set_principal_id(pid);
+          entry->set_wrapped_epoch_key_for_devices(bundle.data(), bundle.size());
+        }
+      }
+    }
+  }
+
   const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAKickMember,
                                   serialize_proto(req), timeout);
   if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
   (void)refresh_chats(timeout);
   return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<uint32_t> ClientAppEngine::sync_epoch_keys_to_own_devices(
+    const std::string& chat_id,
+    std::chrono::milliseconds timeout) {
+  std::string self_uid;
+  uint64_t current_epoch = 0;
+  std::array<uint8_t, 32> epoch_key{};
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!authenticated_ || is_guest_ || user_id_.empty()) {
+      return EngineResult<uint32_t>::failure(ProtocolErrorCode::Forbidden,
+                                             "registered user authentication required");
+    }
+    const auto cit = chats_.find(chat_id);
+    if (cit == chats_.end()) {
+      return EngineResult<uint32_t>::failure(ProtocolErrorCode::NotFound,
+                                             "chat not found in local state");
+    }
+    current_epoch = cit->second.current_epoch;
+    const auto key_opt = lookup_epoch_key_locked(chat_id, current_epoch);
+    if (!key_opt.has_value()) {
+      return EngineResult<uint32_t>::failure(ProtocolErrorCode::NotFound,
+                                             "local device does not hold current epoch key");
+    }
+    self_uid = user_id_;
+    epoch_key = *key_opt;
+  }
+
+  const auto bundles = seal_epoch_key_for_users(chat_id, current_epoch, epoch_key, {self_uid},
+                                                timeout);
+  sodium_memzero(epoch_key.data(), epoch_key.size());
+  if (!bundles.has_value() || bundles->empty()) {
+    return EngineResult<uint32_t>::failure(ProtocolErrorCode::InternalError,
+                                           "failed to seal epoch key to own active devices");
+  }
+
+  teleneko::proto::track_a::DistributeEpochKeysRequest req;
+  req.set_chat_id(chat_id);
+  req.set_epoch(current_epoch);
+  for (const auto& [pid, bundle] : *bundles) {
+    auto* entry = req.add_member_keys();
+    entry->set_principal_id(pid);
+    entry->set_wrapped_epoch_key_for_devices(bundle.data(), bundle.size());
+  }
+
+  const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackADistributeEpochKeys,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<uint32_t>::failure(rpc.code, rpc.error);
+  teleneko::proto::track_a::DistributeEpochKeysResponse resp;
+  if (!parse_proto(rpc.value->payload, resp)) {
+    return EngineResult<uint32_t>::failure(ProtocolErrorCode::BadFrameHeader,
+                                           "malformed DistributeEpochKeysResponse");
+  }
+  return EngineResult<uint32_t>::success(resp.updated_members());
 }
 
 EngineResult<EmptyOk> ClientAppEngine::leave_chat(const std::string& chat_id,
@@ -955,6 +1204,7 @@ EngineResult<SendMessageResult> ClientAppEngine::send_track_a_message(
   cached.created_at_ms = created_at_ms;
   cached.is_recalled = false;
   cached.decrypted_ok = true;
+  cached.signature_verified = true;
   cached.reply_to_message_id = content.reply_to_message_id;
   cached.mention_all = content.mention_all;
   for (const auto& m : content.mentions) {
@@ -1009,6 +1259,17 @@ EngineResult<SyncPageView> ClientAppEngine::sync_chat_latest(const std::string& 
   view.effective_cutoff_ms = resp.effective_cutoff_ms();
 
   {
+    std::vector<std::pair<std::string, std::string>> senders;
+    senders.reserve(static_cast<size_t>(resp.items_size()));
+    for (const auto& item : resp.items()) {
+      if (!item.is_recalled() && !item.sender_device_id().empty()) {
+        senders.emplace_back(item.sender_id(), item.sender_device_id());
+      }
+    }
+    prefetch_sender_device_keys(senders, timeout);
+  }
+
+  {
     std::lock_guard<std::mutex> lock(state_mutex_);
     for (const auto& item : resp.items()) {
       if (enforce_auto_sync_window && item.created_at_ms() < window_cutoff_ms) {
@@ -1052,6 +1313,17 @@ EngineResult<SyncPageView> ClientAppEngine::sync_chat_older(const std::string& c
   view.effective_cutoff_ms = resp.effective_cutoff_ms();
 
   {
+    std::vector<std::pair<std::string, std::string>> senders;
+    senders.reserve(static_cast<size_t>(resp.items_size()));
+    for (const auto& item : resp.items()) {
+      if (!item.is_recalled() && !item.sender_device_id().empty()) {
+        senders.emplace_back(item.sender_id(), item.sender_device_id());
+      }
+    }
+    prefetch_sender_device_keys(senders, timeout);
+  }
+
+  {
     std::lock_guard<std::mutex> lock(state_mutex_);
     for (const auto& item : resp.items()) {
       auto decoded = decode_sync_item_locked(&item);
@@ -1089,6 +1361,17 @@ EngineResult<SyncPageView> ClientAppEngine::sync_chat_incremental(
   view.earliest_chat_seq = resp.earliest_chat_seq();
   view.has_more = resp.has_more();
   view.effective_cutoff_ms = resp.effective_cutoff_ms();
+
+  {
+    std::vector<std::pair<std::string, std::string>> senders;
+    senders.reserve(static_cast<size_t>(resp.items_size()));
+    for (const auto& item : resp.items()) {
+      if (!item.is_recalled() && !item.sender_device_id().empty()) {
+        senders.emplace_back(item.sender_id(), item.sender_device_id());
+      }
+    }
+    prefetch_sender_device_keys(senders, timeout);
+  }
 
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1473,10 +1756,10 @@ void ClientAppEngine::on_session_event(const ClientEvent& ev) {
       // Track B is strictly online-only: zeroize all active sessions & handshakes on disconnect.
       for (auto& [sid, entry] : track_b_sessions_) {
         entry.ratchet.emergency_shutdown_wipe();
-        entry.media_key.wipe();
         entry.unread_notices.clear();
         entry.burn_acks.clear();
         for (auto& [mid, st] : entry.pending_media_streams) {
+          st.stream_key.wipe();
           if (!st.assembled.empty()) sodium_memzero(st.assembled.data(), st.assembled.size());
         }
         entry.pending_media_streams.clear();

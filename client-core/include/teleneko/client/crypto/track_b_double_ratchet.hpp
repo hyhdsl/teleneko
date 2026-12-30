@@ -13,6 +13,8 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -29,10 +31,11 @@ namespace teleneko::client::crypto {
 struct TrackBRatchetPacket {
   std::string session_id;            ///< Canonical Track B session ID (`s_<uuidv7>`).
   std::array<uint8_t, 32> dh_pub{};  ///< Sender's current ephemeral X25519 public key.
-  uint32_t msg_num = 0;              ///< Message sequence number within the sender's current DH chain.
+  uint32_t prev_chain_len = 0;       ///< Number of messages sent on sender's previous DH chain (`PN`).
+  uint32_t msg_num = 0;              ///< Message sequence number within the sender's current DH chain (`N`).
   std::array<uint8_t, 24> nonce{};   ///< 192-bit XChaCha20-Poly1305 AEAD nonce.
   std::vector<uint8_t> ciphertext;   ///< AEAD ciphertext with appended 16-byte Poly1305 tag.
-  uint32_t burn_after_read_sec = 30; ///< TTL (in seconds) after decryption before automatic wipe.
+  uint32_t burn_after_read_sec = 30; ///< TTL (in seconds) after decryption (authenticated in AEAD AAD).
 };
 
 /**
@@ -176,15 +179,33 @@ class TrackBDoubleRatchetSession {
   bool is_wiped() const noexcept { return wiped_; }
   /** @brief Returns the number of unread volatile messages currently held in RAM. */
   size_t volatile_message_count() const noexcept { return volatile_messages_.size(); }
+  /** @brief Returns the number of cached skipped message keys (`MKSKIPPED`) currently held in RAM. */
+  size_t skipped_key_count() const noexcept { return skipped_keys_.size(); }
 
  private:
+  static constexpr uint32_t kMaxSkipPerPacket = 64;
+  static constexpr size_t kMaxSkippedMessageKeys = 128;
+
+  struct SkippedKeyId {
+    std::array<uint8_t, 32> dh_pub{};
+    uint32_t msg_num = 0;
+    bool operator<(const SkippedKeyId& o) const noexcept {
+      if (dh_pub != o.dh_pub) return dh_pub < o.dh_pub;
+      return msg_num < o.msg_num;
+    }
+  };
+
   TrackBDoubleRatchetSession() = default;
 
   /**
    * @brief Builds deterministic AEAD associated data bound to session, sorted
-   *        device endpoints, and message sequence number.
+   *        device endpoints, ratchet header (`dh_pub`, `prev_chain_len`, `msg_num`),
+   *        and `burn_after_read_sec` TTL.
    */
-  std::vector<uint8_t> build_aad(uint32_t msg_num) const;
+  std::vector<uint8_t> build_aad(const std::array<uint8_t, 32>& dh_pub,
+                                 uint32_t prev_chain_len,
+                                 uint32_t msg_num,
+                                 uint32_t burn_after_read_sec) const;
 
   std::string session_id_;      ///< Prefixed Track B session ID (`s_<uuidv7>`).
   std::string own_user_id_;     ///< Local user ID (`u_<uuidv7>`).
@@ -198,8 +219,11 @@ class TrackBDoubleRatchetSession {
   shared::crypto::X25519KeyPair own_dh_;             ///< Local ephemeral X25519 ratchet keypair.
   std::array<uint8_t, 32> peer_dh_pub_{};            ///< Most recently observed peer X25519 public key.
   bool has_peer_dh_ = false;                         ///< Whether `peer_dh_pub_` has been initialized.
-  uint32_t send_msg_num_ = 0;                        ///< Outgoing message counter in current DH epoch.
-  uint32_t recv_msg_num_ = 0;                        ///< Next expected incoming message counter.
+  uint32_t prev_send_chain_len_ = 0;                 ///< Outgoing message count on prior DH chain (`PN`).
+  uint32_t send_msg_num_ = 0;                        ///< Outgoing message counter in current DH epoch (`Ns`).
+  uint32_t recv_msg_num_ = 0;                        ///< Next expected incoming message counter (`Nr`).
+  std::map<SkippedKeyId, shared::crypto::SecureByteBuffer> skipped_keys_; ///< Bounded `MKSKIPPED` cache.
+  std::deque<SkippedKeyId> skipped_key_order_;       ///< FIFO eviction order for `skipped_keys_`.
 
   uint64_t next_volatile_id_ = 1;                    ///< Monotonic handle allocator for volatile messages.
   std::vector<EphemeralBurnMessage> volatile_messages_;  ///< RAM-only unread burn-after-read messages.

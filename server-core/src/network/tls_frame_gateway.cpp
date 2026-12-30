@@ -564,7 +564,15 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         std::copy_n(reinterpret_cast<const uint8_t*>(req.ephemeral_ed25519_pub().data()), 32,
                     eph_pub.begin());
       }
-      const auto lease_res = auth_svc_.issue_guest_lease(req.display_name(), eph_pub, now);
+      std::optional<std::array<uint8_t, 32>> eph_x25519_pub;
+      if (req.ephemeral_x25519_pub().size() == 32) {
+        std::array<uint8_t, 32> xpub{};
+        std::copy_n(reinterpret_cast<const uint8_t*>(req.ephemeral_x25519_pub().data()), 32,
+                    xpub.begin());
+        eph_x25519_pub = xpub;
+      }
+      const auto lease_res =
+          auth_svc_.issue_guest_lease(req.display_name(), eph_pub, now, eph_x25519_pub);
       if (!lease_res.ok()) {
         const auto err = TrackIsolationRouter::make_error(
             lease_res.status.code, lease_res.status.message, true, hdr.request_id);

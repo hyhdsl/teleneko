@@ -65,22 +65,39 @@ size_t TrackAChatService::seal_fresh_epoch_key_for_active_members(
   }
   for (auto member : *active_members.value) {
     const auto parsed = PrefixedUuidV7::parse(member.principal_id);
-    if (!parsed.has_value() || !parsed->is_registered_user()) {
-      continue;
-    }
-    const auto devs = store_.list_active_devices(member.principal_id);
-    if (!devs.ok()) {
+    if (!parsed.has_value()) {
       continue;
     }
     std::vector<shared::crypto::DeviceWrappedEpochKey> wrapped;
-    wrapped.reserve(devs.value->size());
-    for (const auto& dev : *devs.value) {
+    if (parsed->is_registered_user()) {
+      const auto devs = store_.list_active_devices(member.principal_id);
+      if (!devs.ok()) {
+        continue;
+      }
+      wrapped.reserve(devs.value->size());
+      for (const auto& dev : *devs.value) {
+        const auto sealed = shared::crypto::EpochKeyDistributor::seal_for_device(
+            chat_id, epoch, dev.device_id, fresh_epoch_key.span(), dev.dh_x25519_pub);
+        if (sealed.has_value()) {
+          wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{dev.device_id, *sealed});
+          ++sealed_device_count;
+        }
+      }
+    } else if (parsed->is_guest()) {
+      // Seal epoch key to the guest's ephemeral X25519 public key (keyed by guest_id slot).
+      const auto guest = store_.find_valid_guest(member.principal_id, now_ms);
+      if (!guest.ok() || !guest.value->ephemeral_x25519_pub.has_value()) {
+        continue;
+      }
       const auto sealed = shared::crypto::EpochKeyDistributor::seal_for_device(
-          chat_id, epoch, dev.device_id, fresh_epoch_key.span(), dev.dh_x25519_pub);
+          chat_id, epoch, member.principal_id, fresh_epoch_key.span(),
+          *guest.value->ephemeral_x25519_pub);
       if (sealed.has_value()) {
-        wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{dev.device_id, *sealed});
+        wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{member.principal_id, *sealed});
         ++sealed_device_count;
       }
+    } else {
+      continue;
     }
     member.wrapped_epoch_key_for_devices =
         shared::crypto::EpochKeyDistributor::encode_device_key_bundle(wrapped);
@@ -92,6 +109,40 @@ size_t TrackAChatService::seal_fresh_epoch_key_for_active_members(
     (void)store_.upsert_chat_member(member);
   }
   return sealed_device_count;
+}
+
+size_t TrackAChatService::apply_client_wrapped_epoch_keys(
+    std::string_view chat_id,
+    int64_t now_ms,
+    const ClientWrappedEpochKeyMap& client_wrapped_keys,
+    std::string_view capture_principal_id,
+    std::vector<uint8_t>* captured_bundle) {
+  size_t applied_devices = 0;
+  const auto active_members = store_.list_active_chat_members(chat_id);
+  if (!active_members.ok()) {
+    return 0;
+  }
+  for (auto member : *active_members.value) {
+    const auto it = client_wrapped_keys.find(member.principal_id);
+    if (it == client_wrapped_keys.end() || it->second.empty()) {
+      continue;
+    }
+    const auto decoded =
+        shared::crypto::EpochKeyDistributor::decode_device_key_bundle(it->second);
+    if (!decoded.has_value() || decoded->empty()) {
+      continue;
+    }
+    member.wrapped_epoch_key_for_devices = it->second;
+    member.updated_at_ms = now_ms;
+    if (captured_bundle != nullptr && !capture_principal_id.empty() &&
+        member.principal_id == capture_principal_id) {
+      *captured_bundle = member.wrapped_epoch_key_for_devices;
+    }
+    if (store_.upsert_chat_member(member).ok()) {
+      applied_devices += decoded->size();
+    }
+  }
+  return applied_devices;
 }
 
 storage::StorageResult<std::vector<storage::ChatSummaryRecord>>
@@ -239,7 +290,9 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
     std::string_view title,
     const std::vector<std::string>& initial_member_ids,
     int64_t now_ms,
-    bool* out_already_existed) {
+    bool* out_already_existed,
+    std::string_view client_chat_id,
+    const ClientWrappedEpochKeyMap* client_wrapped_keys) {
   if (out_already_existed != nullptr) {
     *out_already_existed = false;
   }
@@ -332,7 +385,16 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
   }
 
   storage::ChatRecord chat;
-  chat.chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  if (!client_chat_id.empty()) {
+    const auto parsed_cid = PrefixedUuidV7::parse_expecting(client_chat_id, EntityPrefix::ChatA);
+    if (!parsed_cid.has_value()) {
+      return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+          ProtocolErrorCode::InvalidIdentifier, "client_chat_id must be a valid c_<uuidv7>");
+    }
+    chat.chat_id = std::string(client_chat_id);
+  } else {
+    chat.chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  }
   chat.chat_type = std::string(chat_type);
   chat.title = std::string(title);
   chat.current_epoch = 1;
@@ -369,9 +431,16 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
     (void)store_.upsert_chat_member(m);
   }
 
-  // Generate epoch 1 symmetric group key and seal it to every active registered member's devices.
-  (void)seal_fresh_epoch_key_for_active_members(
-      chat.chat_id, 1, now_ms, creator_user_id, &owner.wrapped_epoch_key_for_devices);
+  // Prefer client-sealed opaque epoch 1 bundles (server never sees plaintext epoch key);
+  // fall back to server-side sealing only for legacy callers/CLI that omit client bundles.
+  if (client_wrapped_keys != nullptr && !client_wrapped_keys->empty()) {
+    (void)apply_client_wrapped_epoch_keys(
+        chat.chat_id, now_ms, *client_wrapped_keys, creator_user_id,
+        &owner.wrapped_epoch_key_for_devices);
+  } else {
+    (void)seal_fresh_epoch_key_for_active_members(
+        chat.chat_id, 1, now_ms, creator_user_id, &owner.wrapped_epoch_key_for_devices);
+  }
 
   (void)record_audit_event(creator_user_id, "user", "TRACK_A_CHAT_CREATED",
                            chat.chat_id, chat.chat_id,
@@ -389,7 +458,8 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
     std::string_view actor_user_id,
     std::string_view target_principal_id,
     shared::identity::ChatRole role,
-    int64_t now_ms) {
+    int64_t now_ms,
+    const ClientWrappedEpochKeyMap* client_wrapped_keys) {
   const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
   if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
     return storage::StorageResult<storage::ChatMemberRecord>::failure(
@@ -453,15 +523,21 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
   if (auto st = store_.upsert_chat_member(rec); !st.ok()) {
     return storage::StorageResult<storage::ChatMemberRecord>::failure(st.code, st.message);
   }
-  // Rotate to a fresh epoch and seal the new 256-bit epoch key to all active registered members
-  // (including the newly invited member) for immediate participation and backward secrecy.
+  // Rotate to a fresh epoch and install client-sealed opaque bundles (zero-plaintext server)
+  // or fall back to server-side sealing for legacy callers/CLI.
   uint64_t active_epoch = rec.joined_epoch;
   const auto new_epoch = store_.increment_chat_epoch(chat_id);
   if (new_epoch.ok()) {
     active_epoch = *new_epoch.value;
     rec.joined_epoch = active_epoch;
-    (void)seal_fresh_epoch_key_for_active_members(
-        chat_id, active_epoch, now_ms, target_principal_id, &rec.wrapped_epoch_key_for_devices);
+    if (client_wrapped_keys != nullptr && !client_wrapped_keys->empty()) {
+      (void)apply_client_wrapped_epoch_keys(
+          chat_id, now_ms, *client_wrapped_keys, target_principal_id,
+          &rec.wrapped_epoch_key_for_devices);
+    } else {
+      (void)seal_fresh_epoch_key_for_active_members(
+          chat_id, active_epoch, now_ms, target_principal_id, &rec.wrapped_epoch_key_for_devices);
+    }
   }
   (void)record_audit_event(actor_user_id, "admin", "TRACK_A_MEMBER_INVITED",
                            std::string(chat_id), std::string(target_principal_id),
@@ -496,7 +572,8 @@ storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch
     std::string_view chat_id,
     std::string_view actor_user_id,
     std::string_view target_principal_id,
-    int64_t now_ms) {
+    int64_t now_ms,
+    const ClientWrappedEpochKeyMap* client_wrapped_keys) {
   const auto chat = store_.find_chat(chat_id);
   if (!chat.ok()) {
     return storage::StorageResult<uint64_t>::failure(ProtocolErrorCode::NotFound, "chat not found");
@@ -538,9 +615,11 @@ storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch
     return new_epoch;
   }
 
-  // Generate fresh 256-bit epoch key and seal it via X25519 to each remaining active device.
+  // Install client-sealed opaque bundles (zero-plaintext server) or fall back to server sealing.
   const size_t sealed_device_count =
-      seal_fresh_epoch_key_for_active_members(chat_id, *new_epoch.value, now_ms);
+      (client_wrapped_keys != nullptr && !client_wrapped_keys->empty())
+          ? apply_client_wrapped_epoch_keys(chat_id, now_ms, *client_wrapped_keys)
+          : seal_fresh_epoch_key_for_active_members(chat_id, *new_epoch.value, now_ms);
 
   (void)record_audit_event(
       actor_user_id, "admin", "TRACK_A_MEMBER_KICK_EPOCH_ROTATE",
@@ -549,6 +628,65 @@ storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch
           ",\"sealed_devices\":" + std::to_string(sealed_device_count) + "}",
       now_ms);
   return new_epoch;
+}
+
+storage::StorageResult<uint32_t> TrackAChatService::distribute_epoch_keys(
+    std::string_view chat_id,
+    std::string_view actor_user_id,
+    uint64_t epoch,
+    const ClientWrappedEpochKeyMap& member_keys,
+    int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageResult<uint32_t>::failure(
+        ProtocolErrorCode::TrackViolation, "distribute_epoch_keys requires c_<uuidv7>");
+  }
+  const auto chat = store_.find_chat(chat_id);
+  if (!chat.ok()) {
+    return storage::StorageResult<uint32_t>::failure(ProtocolErrorCode::NotFound, "chat not found");
+  }
+  if (epoch != chat.value->current_epoch) {
+    return storage::StorageResult<uint32_t>::failure(
+        ProtocolErrorCode::Forbidden, "epoch mismatch for distribute_epoch_keys");
+  }
+  const auto actor = store_.find_chat_member(chat_id, actor_user_id);
+  if (!actor.ok() || actor.value->join_state != "active") {
+    return storage::StorageResult<uint32_t>::failure(
+        ProtocolErrorCode::Forbidden, "caller is not an active chat member");
+  }
+  const bool can_distribute_others =
+      has_permission(actor.value->permission_mask, PermissionBit::InviteMembers) ||
+      has_permission(actor.value->permission_mask, PermissionBit::KickMembers);
+  if (member_keys.empty()) {
+    return storage::StorageResult<uint32_t>::failure(
+        ProtocolErrorCode::BadFrameHeader, "member_keys must be non-empty");
+  }
+
+  uint32_t updated = 0;
+  for (const auto& [target_pid, bundle] : member_keys) {
+    if (target_pid != actor_user_id && !can_distribute_others) {
+      return storage::StorageResult<uint32_t>::failure(
+          ProtocolErrorCode::Forbidden,
+          "non-admin member may only distribute epoch keys for own devices");
+    }
+    const auto decoded = shared::crypto::EpochKeyDistributor::decode_device_key_bundle(bundle);
+    if (!decoded.has_value() || decoded->empty()) {
+      return storage::StorageResult<uint32_t>::failure(
+          ProtocolErrorCode::BadFrameHeader, "invalid wrapped_epoch_key_for_devices bundle");
+    }
+    auto target_member = store_.find_chat_member(chat_id, target_pid);
+    if (!target_member.ok() || target_member.value->join_state != "active") {
+      return storage::StorageResult<uint32_t>::failure(
+          ProtocolErrorCode::NotFound, "target active chat member not found");
+    }
+    target_member.value->wrapped_epoch_key_for_devices = bundle;
+    target_member.value->updated_at_ms = now_ms;
+    if (auto st = store_.upsert_chat_member(*target_member.value); !st.ok()) {
+      return storage::StorageResult<uint32_t>::failure(st.code, st.message);
+    }
+    ++updated;
+  }
+  return storage::StorageResult<uint32_t>::success(updated);
 }
 
 storage::StorageResult<uint64_t> TrackAChatService::leave_chat_and_rotate_epoch(

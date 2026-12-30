@@ -22,7 +22,10 @@ message SessionBindAccept {
   string peer_device_id = 3;     // d_<uuidv7>
   bytes ephemeral_x25519_pub = 4;// 32 bytes
   int64 accepted_at_ms = 5;
-  bytes bind_sig = 6;
+  bytes bind_sig = 6;            // Ed25519 over Canonical("teleneko.v2.track_b.bind.accept", full transcript)
+  string initiator_user_id = 7;  // u_<uuidv7> (bound in v2 transcript signature)
+  string initiator_device_id = 8;// d_<uuidv7> (bound in v2 transcript signature)
+  bytes initiator_ephemeral_x25519_pub = 9; // 32 bytes initiator ephemeral pubkey (anti-MitM transcript binding)
 }
 
 message RatchetMessageFrame {
@@ -32,7 +35,7 @@ message RatchetMessageFrame {
   uint32 msg_num = 4;
   bytes nonce = 5;               // 24 bytes XChaCha20-Poly1305
   bytes ciphertext = 6;
-  uint32 burn_after_read_sec = 7;// Client-enforced volatile TTL after read
+  uint32 burn_after_read_sec = 7;// Client-enforced volatile TTL after read (authenticated in AEAD AAD)
 }
 
 message EphemeralMediaChunkFrame {
@@ -42,6 +45,8 @@ message EphemeralMediaChunkFrame {
   bool is_final_chunk = 4;
   bytes nonce = 5;
   bytes ciphertext = 6;
+  uint32 burn_after_read_sec = 7;// Authenticated volatile TTL for this ephemeral media stream
+  RatchetMessageFrame key_envelope = 8; // Chunk 0 carries Double-Ratchet-encrypted 32-byte per-stream media key
 }
 
 // Read-and-burn acknowledgement relayed in RAM only between bound Track B devices.

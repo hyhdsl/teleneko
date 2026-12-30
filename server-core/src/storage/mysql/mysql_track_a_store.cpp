@@ -15,6 +15,8 @@
 #include <cstring>
 #include <nlohmann/json.hpp>
 
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/merkle_hash_tree.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include <unordered_map>
 
@@ -603,13 +605,18 @@ StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_active_devices(s
 
 StorageStatus MysqlTrackAStore::upsert_guest_lease(const GuestLeaseRecord& gl) {
   std::lock_guard<std::mutex> lock(mutex_);
+  const std::string x_pub = gl.ephemeral_x25519_pub.has_value()
+                                ? quote_blob(gl.ephemeral_x25519_pub->data(),
+                                             gl.ephemeral_x25519_pub->size())
+                                : "NULL";
   const std::string sql =
-      "INSERT INTO guest_leases (guest_id, display_name, ephemeral_ed25519_pub, issued_at_ms, "
-      "expires_at_ms, revoked_at_ms) VALUES (" +
+      "INSERT INTO guest_leases (guest_id, display_name, ephemeral_ed25519_pub, "
+      "ephemeral_x25519_pub, issued_at_ms, expires_at_ms, revoked_at_ms) VALUES (" +
       quote_str_unlocked(gl.guest_id) + "," + quote_str_unlocked(gl.display_name) + "," +
       quote_blob(gl.ephemeral_ed25519_pub.data(), gl.ephemeral_ed25519_pub.size()) + "," +
-      std::to_string(gl.issued_at_ms) + "," + std::to_string(gl.expires_at_ms) +
-      ",NULL) ON DUPLICATE KEY UPDATE expires_at_ms=VALUES(expires_at_ms)";
+      x_pub + "," + std::to_string(gl.issued_at_ms) + "," + std::to_string(gl.expires_at_ms) +
+      ",NULL) ON DUPLICATE KEY UPDATE expires_at_ms=VALUES(expires_at_ms), "
+      "ephemeral_x25519_pub=COALESCE(VALUES(ephemeral_x25519_pub), ephemeral_x25519_pub)";
   return exec_unlocked(sql);
 }
 
@@ -617,7 +624,8 @@ StorageResult<GuestLeaseRecord> MysqlTrackAStore::find_valid_guest(std::string_v
   std::lock_guard<std::mutex> lock(mutex_);
   if (conn_ == nullptr) return StorageResult<GuestLeaseRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
-      "SELECT guest_id, display_name, ephemeral_ed25519_pub, issued_at_ms, expires_at_ms "
+      "SELECT guest_id, display_name, ephemeral_ed25519_pub, ephemeral_x25519_pub, "
+      "issued_at_ms, expires_at_ms "
       "FROM guest_leases WHERE guest_id=" + quote_str_unlocked(guest_id) +
       " AND revoked_at_ms IS NULL AND expires_at_ms > " + std::to_string(now_ms);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
@@ -631,8 +639,11 @@ StorageResult<GuestLeaseRecord> MysqlTrackAStore::find_valid_guest(std::string_v
   r.guest_id = field_str(row, lens, 0);
   r.display_name = field_str(row, lens, 1);
   r.ephemeral_ed25519_pub = field_fixed<32>(row, lens, 2);
-  r.issued_at_ms = field_i64(row, 3);
-  r.expires_at_ms = field_i64(row, 4);
+  if (row[3] != nullptr && lens[3] == 32) {
+    r.ephemeral_x25519_pub = field_fixed<32>(row, lens, 3);
+  }
+  r.issued_at_ms = field_i64(row, 4);
+  r.expires_at_ms = field_i64(row, 5);
   return StorageResult<GuestLeaseRecord>::success(std::move(r));
 }
 
@@ -1020,6 +1031,19 @@ StorageResult<uint64_t> MysqlTrackAStore::append_message(const TrackAMessageReco
       next_seq = field_u64(row, 0);
     }
   }
+  std::array<uint8_t, 32> leaf_hash = msg.merkle_leaf_hash;
+  if (std::all_of(leaf_hash.begin(), leaf_hash.end(), [](uint8_t b) { return b == 0; })) {
+    const auto canonical = shared::crypto::canonical_track_a_message_payload(
+        msg.chat_id, msg.message_id, msg.sender_id, msg.sender_device_id, msg.epoch,
+        msg.created_at_ms, msg.ciphertext, msg.content_nonce, msg.wrapped_dek_group,
+        msg.group_wrap_nonce, msg.wrapped_dek_audit, msg.audit_key_version,
+        msg.media_sha256_refs);
+    const auto digest = shared::crypto::sha256_digest(canonical);
+    leaf_hash = shared::crypto::MerkleHashTree::compute_leaf_hash(
+        msg.chat_id, next_seq, shared::crypto::MerkleLeafKind::TrackAMessage, msg.message_id,
+        digest, msg.sig_sender);
+  }
+
   std::string mentions_json = "[";
   for (size_t i = 0; i < msg.mentioned_principal_ids.size(); ++i) {
     if (i > 0) mentions_json.push_back(',');
@@ -1045,7 +1069,7 @@ StorageResult<uint64_t> MysqlTrackAStore::append_message(const TrackAMessageReco
       quote_blob(msg.wrapped_dek_audit.data(), msg.wrapped_dek_audit.size()) + "," +
       std::to_string(msg.audit_key_version) + "," +
       quote_blob(msg.sig_sender.data(), msg.sig_sender.size()) + "," +
-      quote_blob(msg.merkle_leaf_hash.data(), msg.merkle_leaf_hash.size()) + "," +
+      quote_blob(leaf_hash.data(), leaf_hash.size()) + "," +
       ((msg.reply_to_message_id && !msg.reply_to_message_id->empty())
            ? quote_str_unlocked(*msg.reply_to_message_id)
            : "NULL") + "," +

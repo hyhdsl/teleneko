@@ -17,6 +17,8 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/merkle_hash_tree.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 
 namespace teleneko::server::storage {
@@ -598,17 +600,24 @@ StorageStatus SqliteTrackAStore::upsert_guest_lease(const GuestLeaseRecord& gl) 
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
   const char* sql =
-      "INSERT INTO guest_leases (guest_id, display_name, ephemeral_ed25519_pub, issued_at_ms, "
-      "expires_at_ms, revoked_at_ms) VALUES (?, ?, ?, ?, ?, NULL) "
-      "ON CONFLICT(guest_id) DO UPDATE SET expires_at_ms=excluded.expires_at_ms";
+      "INSERT INTO guest_leases (guest_id, display_name, ephemeral_ed25519_pub, "
+      "ephemeral_x25519_pub, issued_at_ms, expires_at_ms, revoked_at_ms) "
+      "VALUES (?, ?, ?, ?, ?, ?, NULL) "
+      "ON CONFLICT(guest_id) DO UPDATE SET expires_at_ms=excluded.expires_at_ms, "
+      "ephemeral_x25519_pub=COALESCE(excluded.ephemeral_x25519_pub, guest_leases.ephemeral_x25519_pub)";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
   bind_text(g.stmt, 1, gl.guest_id);
   bind_text(g.stmt, 2, gl.display_name);
   bind_blob(g.stmt, 3, gl.ephemeral_ed25519_pub.data(), gl.ephemeral_ed25519_pub.size());
-  sqlite3_bind_int64(g.stmt, 4, gl.issued_at_ms);
-  sqlite3_bind_int64(g.stmt, 5, gl.expires_at_ms);
+  if (gl.ephemeral_x25519_pub.has_value()) {
+    bind_blob(g.stmt, 4, gl.ephemeral_x25519_pub->data(), gl.ephemeral_x25519_pub->size());
+  } else {
+    sqlite3_bind_null(g.stmt, 4);
+  }
+  sqlite3_bind_int64(g.stmt, 5, gl.issued_at_ms);
+  sqlite3_bind_int64(g.stmt, 6, gl.expires_at_ms);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -620,7 +629,8 @@ StorageResult<GuestLeaseRecord> SqliteTrackAStore::find_valid_guest(std::string_
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
   const char* sql =
-      "SELECT guest_id, display_name, ephemeral_ed25519_pub, issued_at_ms, expires_at_ms "
+      "SELECT guest_id, display_name, ephemeral_ed25519_pub, ephemeral_x25519_pub, "
+      "issued_at_ms, expires_at_ms "
       "FROM guest_leases WHERE guest_id = ? AND revoked_at_ms IS NULL AND expires_at_ms > ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<GuestLeaseRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -634,8 +644,11 @@ StorageResult<GuestLeaseRecord> SqliteTrackAStore::find_valid_guest(std::string_
   r.guest_id = col_text(g.stmt, 0);
   r.display_name = col_text(g.stmt, 1);
   r.ephemeral_ed25519_pub = col_fixed_blob<32>(g.stmt, 2);
-  r.issued_at_ms = sqlite3_column_int64(g.stmt, 3);
-  r.expires_at_ms = sqlite3_column_int64(g.stmt, 4);
+  if (sqlite3_column_type(g.stmt, 3) != SQLITE_NULL && sqlite3_column_bytes(g.stmt, 3) == 32) {
+    r.ephemeral_x25519_pub = col_fixed_blob<32>(g.stmt, 3);
+  }
+  r.issued_at_ms = sqlite3_column_int64(g.stmt, 4);
+  r.expires_at_ms = sqlite3_column_int64(g.stmt, 5);
   return StorageResult<GuestLeaseRecord>::success(std::move(r));
 }
 
@@ -1068,6 +1081,20 @@ StorageResult<uint64_t> SqliteTrackAStore::append_message(const TrackAMessageRec
     }
   }
 
+  // Bind the Merkle leaf hash to the exact allocated chat_seq when caller left it zero.
+  std::array<uint8_t, 32> leaf_hash = msg.merkle_leaf_hash;
+  if (std::all_of(leaf_hash.begin(), leaf_hash.end(), [](uint8_t b) { return b == 0; })) {
+    const auto canonical = shared::crypto::canonical_track_a_message_payload(
+        msg.chat_id, msg.message_id, msg.sender_id, msg.sender_device_id, msg.epoch,
+        msg.created_at_ms, msg.ciphertext, msg.content_nonce, msg.wrapped_dek_group,
+        msg.group_wrap_nonce, msg.wrapped_dek_audit, msg.audit_key_version,
+        msg.media_sha256_refs);
+    const auto digest = shared::crypto::sha256_digest(canonical);
+    leaf_hash = shared::crypto::MerkleHashTree::compute_leaf_hash(
+        msg.chat_id, next_seq, shared::crypto::MerkleLeafKind::TrackAMessage, msg.message_id,
+        digest, msg.sig_sender);
+  }
+
   {
     auto encode_mentions_json = [](const std::vector<std::string>& ids) -> std::string {
       std::string out = "[";
@@ -1109,7 +1136,7 @@ StorageResult<uint64_t> SqliteTrackAStore::append_message(const TrackAMessageRec
     bind_blob(ins.stmt, 12, msg.wrapped_dek_audit.data(), msg.wrapped_dek_audit.size());
     sqlite3_bind_int64(ins.stmt, 13, msg.audit_key_version);
     bind_blob(ins.stmt, 14, msg.sig_sender.data(), msg.sig_sender.size());
-    bind_blob(ins.stmt, 15, msg.merkle_leaf_hash.data(), msg.merkle_leaf_hash.size());
+    bind_blob(ins.stmt, 15, leaf_hash.data(), leaf_hash.size());
     if (msg.reply_to_message_id.has_value() && !msg.reply_to_message_id->empty()) {
       bind_text(ins.stmt, 16, *msg.reply_to_message_id);
     } else {

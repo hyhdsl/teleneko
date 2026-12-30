@@ -156,6 +156,28 @@ std::optional<AuditPolicyMode> inspect_envelope_audit_mode(
     const DualKeyEnvelope& envelope) noexcept;
 
 /**
+ * @brief Validates that a Track A message's `wrapped_dek_audit` and `audit_key_version`
+ *        structurally conform to the tenant's active @ref AuditPolicyConfig.
+ *
+ * Enforced server-side during `send_message()` to prevent modified clients from silently
+ * bypassing offline audit compliance by submitting empty, truncated, stale-version,
+ * wrong-mode, or mismatched-auditor-key-ID audit blobs.
+ *
+ * @param wrapped_dek_audit Wire bytes from `DualKeyEnvelope::wrapped_dek_audit`.
+ * @param envelope_audit_key_version Key version declared in the message envelope.
+ * @param expected_audit_key_version Tenant's active `audit_key_version`.
+ * @param active_policy Tenant's validated active single- or multi-auditor policy.
+ * @param error_out Optional diagnostic reason populated on failure.
+ * @return `true` if compliant; `false` otherwise.
+ */
+bool validate_audit_blob_against_policy(
+    std::span<const uint8_t> wrapped_dek_audit,
+    uint32_t envelope_audit_key_version,
+    uint32_t expected_audit_key_version,
+    const AuditPolicyConfig& active_policy,
+    std::string* error_out = nullptr);
+
+/**
  * @brief Seals @p plaintext into a Track A DualKeyEnvelope using a single `TAK_pub` (v1 format).
  *
  * Generates a fresh 256-bit DEK (automatically zeroized on return), encrypts @p plaintext,

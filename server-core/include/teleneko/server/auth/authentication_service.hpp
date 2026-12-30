@@ -92,7 +92,8 @@ class AuthenticationService {
   storage::StorageResult<storage::GuestLeaseRecord> issue_guest_lease(
       std::string_view display_name,
       const std::array<uint8_t, 32>& ephemeral_ed25519_pub,
-      int64_t now_ms);
+      int64_t now_ms,
+      std::optional<std::array<uint8_t, 32>> ephemeral_x25519_pub = std::nullopt);
 
   /**
    * @brief Revokes a previously enrolled device belonging to a registered user.

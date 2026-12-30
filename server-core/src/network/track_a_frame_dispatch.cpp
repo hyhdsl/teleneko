@@ -479,6 +479,20 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    auto parse_client_wrapped_keys =
+        [](const google::protobuf::RepeatedPtrField<teleneko::proto::track_a::MemberWrappedEpochKey>&
+               items) -> track_a::TrackAChatService::ClientWrappedEpochKeyMap {
+      track_a::TrackAChatService::ClientWrappedEpochKeyMap out;
+      for (const auto& entry : items) {
+        if (!entry.principal_id().empty() && !entry.wrapped_epoch_key_for_devices().empty()) {
+          out[entry.principal_id()] = std::vector<uint8_t>(
+              entry.wrapped_epoch_key_for_devices().begin(),
+              entry.wrapped_epoch_key_for_devices().end());
+        }
+      }
+      return out;
+    };
+
     if (header.msg_type == FrameMsgType::TrackACreateChat) {
       teleneko::proto::track_a::CreateChatRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -486,10 +500,12 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       }
       std::vector<std::string> init_members(req.initial_member_ids().begin(),
                                             req.initial_member_ids().end());
+      const auto client_keys = parse_client_wrapped_keys(req.client_wrapped_epoch_keys());
       bool already_existed = false;
       const auto res = track_a_.create_chat_online(
           principal.principal_id, req.chat_type(), req.title(), init_members, now_ms,
-          &already_existed);
+          &already_existed, req.client_chat_id(),
+          client_keys.empty() ? nullptr : &client_keys);
       if (!res.ok()) {
         return make_error(res.status.code, res.status.message, false, header.request_id);
       }
@@ -534,8 +550,10 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
         return make_error(ProtocolErrorCode::InvalidIdentifier, "unknown role name");
       }
 
+      const auto client_keys = parse_client_wrapped_keys(req.client_wrapped_epoch_keys());
       const auto res = track_a_.invite_member(
-          req.chat_id(), principal.principal_id, req.target_principal_id(), *parsed_role, now_ms);
+          req.chat_id(), principal.principal_id, req.target_principal_id(), *parsed_role, now_ms,
+          client_keys.empty() ? nullptr : &client_keys);
       if (!res.ok()) {
         return make_error(res.status.code, res.status.message,
                           res.status.code == ProtocolErrorCode::TrackViolation);
@@ -572,8 +590,10 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
         return make_error(ProtocolErrorCode::BadFrameHeader, "malformed KickMemberRequest");
       }
+      const auto client_keys = parse_client_wrapped_keys(req.client_wrapped_epoch_keys());
       const auto epoch_res = track_a_.kick_member_and_rotate_epoch(
-          req.chat_id(), principal.principal_id, req.target_principal_id(), now_ms);
+          req.chat_id(), principal.principal_id, req.target_principal_id(), now_ms,
+          client_keys.empty() ? nullptr : &client_keys);
       if (!epoch_res.ok()) {
         return make_error(epoch_res.status.code, epoch_res.status.message,
                           epoch_res.status.code == ProtocolErrorCode::TrackViolation);
@@ -593,6 +613,56 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       return RoutedFrameResponse{
           FrameTrack::TrackA,
           FrameMsgType::TrackAEpochRotate,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackADistributeEpochKeys) {
+      if (principal.is_guest) {
+        return make_error(ProtocolErrorCode::Forbidden,
+                          "guests cannot distribute Track A epoch keys");
+      }
+      teleneko::proto::track_a::DistributeEpochKeysRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader,
+                          "malformed DistributeEpochKeysRequest");
+      }
+      const auto member_keys = parse_client_wrapped_keys(req.member_keys());
+      const auto res = track_a_.distribute_epoch_keys(
+          req.chat_id(), principal.principal_id, req.epoch(), member_keys, now_ms);
+      if (!res.ok()) {
+        return make_error(res.status.code, res.status.message,
+                          res.status.code == ProtocolErrorCode::TrackViolation);
+      }
+      // Notify affected online members/other own devices so newly enrolled devices refresh keys.
+      teleneko::proto::track_a::EpochRotateEvent ev;
+      ev.set_chat_id(req.chat_id());
+      ev.set_new_epoch(req.epoch());
+      ev.set_rotated_at_ms(now_ms);
+      std::string push_wire;
+      if (ev.SerializeToString(&push_wire)) {
+        if (same_user_push_fn_) {
+          same_user_push_fn_(principal.principal_id, principal.device_id,
+                             FrameMsgType::TrackAEpochRotate,
+                             std::vector<uint8_t>(push_wire.begin(), push_wire.end()));
+        }
+        if (track_a_push_fanout_ && member_keys.size() > 1U) {
+          track_a_push_fanout_(req.chat_id(), principal.principal_id, principal.device_id,
+                               FrameMsgType::TrackAEpochRotate,
+                               std::vector<uint8_t>(push_wire.begin(), push_wire.end()));
+        }
+      }
+      teleneko::proto::track_a::DistributeEpochKeysResponse resp;
+      resp.set_chat_id(req.chat_id());
+      resp.set_epoch(req.epoch());
+      resp.set_updated_members(*res.value);
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackADistributeEpochKeys,
           std::vector<uint8_t>(wire.begin(), wire.end()),
           false,
           true,

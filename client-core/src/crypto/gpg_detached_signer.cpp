@@ -10,7 +10,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -64,15 +66,8 @@ bool write_file_bytes(const std::filesystem::path& path, std::string_view data) 
   return static_cast<bool>(ofs);
 }
 
-std::optional<std::string> read_file_bytes(const std::filesystem::path& path) {
-  std::ifstream ifs(path, std::ios::binary);
-  if (!ifs) return std::nullopt;
-  std::ostringstream oss;
-  oss << ifs.rdbuf();
-  return oss.str();
-}
-
-ProcessResult run_gpg_process(const std::vector<std::string>& args) {
+ProcessResult run_gpg_process(const std::vector<std::string>& args,
+                              std::optional<std::string_view> stdin_payload = std::nullopt) {
   ProcessResult res;
 #if defined(_WIN32)
   SECURITY_ATTRIBUTES sa{};
@@ -84,6 +79,17 @@ ProcessResult run_gpg_process(const std::vector<std::string>& args) {
     return res;
   }
   SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+  HANDLE stdin_read = nullptr;
+  HANDLE stdin_write = nullptr;
+  if (stdin_payload.has_value()) {
+    if (!CreatePipe(&stdin_read, &stdin_write, &sa, 0)) {
+      CloseHandle(read_pipe);
+      CloseHandle(write_pipe);
+      return res;
+    }
+    SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT, 0);
+  }
 
   std::string cmdline = "gpg";
   for (const auto& a : args) {
@@ -99,7 +105,7 @@ ProcessResult run_gpg_process(const std::vector<std::string>& args) {
   si.dwFlags = STARTF_USESTDHANDLES;
   si.hStdOutput = write_pipe;
   si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-  si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  si.hStdInput = stdin_payload.has_value() ? stdin_read : GetStdHandle(STD_INPUT_HANDLE);
 
   PROCESS_INFORMATION pi{};
   std::vector<char> mutable_cmd(cmdline.begin(), cmdline.end());
@@ -108,10 +114,30 @@ ProcessResult run_gpg_process(const std::vector<std::string>& args) {
                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
     CloseHandle(read_pipe);
     CloseHandle(write_pipe);
+    if (stdin_read != nullptr) CloseHandle(stdin_read);
+    if (stdin_write != nullptr) CloseHandle(stdin_write);
     return res;
   }
   CloseHandle(write_pipe);
+  if (stdin_read != nullptr) CloseHandle(stdin_read);
   res.launched = true;
+
+  std::thread writer_thread;
+  if (stdin_write != nullptr) {
+    const std::string_view payload = *stdin_payload;
+    writer_thread = std::thread([stdin_write, payload]() {
+      size_t off = 0;
+      while (off < payload.size()) {
+        DWORD written = 0;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(payload.size() - off, 65536U));
+        if (!WriteFile(stdin_write, payload.data() + off, chunk, &written, nullptr) || written == 0) {
+          break;
+        }
+        off += written;
+      }
+      CloseHandle(stdin_write);
+    });
+  }
 
   char buf[4096];
   DWORD bytes_read = 0;
@@ -119,6 +145,7 @@ ProcessResult run_gpg_process(const std::vector<std::string>& args) {
     res.stdout_text.append(buf, bytes_read);
   }
   CloseHandle(read_pipe);
+  if (writer_thread.joinable()) writer_thread.join();
 
   WaitForSingleObject(pi.hProcess, 15000);
   DWORD code = 1;
@@ -128,26 +155,39 @@ ProcessResult run_gpg_process(const std::vector<std::string>& args) {
   CloseHandle(pi.hProcess);
   return res;
 #else
-  int pipefd[2]{-1, -1};
-  if (::pipe(pipefd) != 0) {
+  int out_pipe[2]{-1, -1};
+  if (::pipe(out_pipe) != 0) {
+    return res;
+  }
+  int in_pipe[2]{-1, -1};
+  if (stdin_payload.has_value() && ::pipe(in_pipe) != 0) {
+    ::close(out_pipe[0]);
+    ::close(out_pipe[1]);
     return res;
   }
   const pid_t pid = ::fork();
   if (pid < 0) {
-    ::close(pipefd[0]);
-    ::close(pipefd[1]);
+    ::close(out_pipe[0]);
+    ::close(out_pipe[1]);
+    if (in_pipe[0] >= 0) ::close(in_pipe[0]);
+    if (in_pipe[1] >= 0) ::close(in_pipe[1]);
     return res;
   }
   if (pid == 0) {
-    // Child process: redirect stdout to pipe and stderr to /dev/null; execvp("gpg", ...).
-    ::dup2(pipefd[1], STDOUT_FILENO);
+    // Child process: wire stdin pipe (when supplied), redirect stdout to pipe and stderr to /dev/null.
+    if (in_pipe[0] >= 0) {
+      ::dup2(in_pipe[0], STDIN_FILENO);
+      ::close(in_pipe[0]);
+      ::close(in_pipe[1]);
+    }
+    ::dup2(out_pipe[1], STDOUT_FILENO);
     const int devnull = ::open("/dev/null", O_WRONLY);
     if (devnull >= 0) {
       ::dup2(devnull, STDERR_FILENO);
       ::close(devnull);
     }
-    ::close(pipefd[0]);
-    ::close(pipefd[1]);
+    ::close(out_pipe[0]);
+    ::close(out_pipe[1]);
 
     std::vector<char*> argv;
     argv.reserve(args.size() + 2U);
@@ -162,13 +202,31 @@ ProcessResult run_gpg_process(const std::vector<std::string>& args) {
     ::_exit(127);
   }
 
-  ::close(pipefd[1]);
+  ::close(out_pipe[1]);
+  if (in_pipe[0] >= 0) ::close(in_pipe[0]);
+
+  std::thread writer_thread;
+  if (in_pipe[1] >= 0) {
+    const int write_fd = in_pipe[1];
+    const std::string_view payload = *stdin_payload;
+    writer_thread = std::thread([write_fd, payload]() {
+      size_t off = 0;
+      while (off < payload.size()) {
+        const ssize_t w = ::write(write_fd, payload.data() + off, payload.size() - off);
+        if (w <= 0) break;
+        off += static_cast<size_t>(w);
+      }
+      ::close(write_fd);
+    });
+  }
+
   char buf[4096];
   ssize_t n = 0;
-  while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0) {
+  while ((n = ::read(out_pipe[0], buf, sizeof(buf))) > 0) {
     res.stdout_text.append(buf, static_cast<size_t>(n));
   }
-  ::close(pipefd[0]);
+  ::close(out_pipe[0]);
+  if (writer_thread.joinable()) writer_thread.join();
 
   int status = 0;
   if (::waitpid(pid, &status, 0) > 0 && WIFEXITED(status)) {
@@ -243,14 +301,7 @@ GpgSignResult GpgDetachedSigner::sign_detached(std::string_view payload,
     return out;
   }
 
-  EphemeralGpgDir work("teleneko_gpg_sign");
-  const auto msg_path = work.dir / "payload.bin";
-  const auto sig_path = work.dir / "payload.asc";
-  if (!write_file_bytes(msg_path, payload)) {
-    out.diagnostic = "failed to write temporary signing payload";
-    return out;
-  }
-
+  // Feed message plaintext exclusively via stdin pipe so plaintext never touches disk.
   std::vector<std::string> args;
   if (!custom_gnupghome.empty()) {
     args.push_back("--homedir");
@@ -262,11 +313,8 @@ GpgSignResult GpgDetachedSigner::sign_detached(std::string_view payload,
   args.push_back("--detach-sign");
   args.push_back("--local-user");
   args.push_back(MessageContentCodec::normalize_gpg_fingerprint(key_fingerprint));
-  args.push_back("--output");
-  args.push_back(sig_path.string());
-  args.push_back(msg_path.string());
 
-  const auto proc = run_gpg_process(args);
+  const auto proc = run_gpg_process(args, payload);
   if (!proc.launched) {
     out.gpg_available = false;
     out.diagnostic = "failed to launch gpg binary";
@@ -276,14 +324,12 @@ GpgSignResult GpgDetachedSigner::sign_detached(std::string_view payload,
     out.diagnostic = "gpg detached signing failed with exit code " + std::to_string(proc.exit_code);
     return out;
   }
-  const auto sig_bytes = read_file_bytes(sig_path);
-  if (!sig_bytes.has_value() ||
-      !MessageContentCodec::is_valid_gpg_signature_armored(*sig_bytes)) {
+  if (!MessageContentCodec::is_valid_gpg_signature_armored(proc.stdout_text)) {
     out.diagnostic = "gpg produced missing or invalid armored signature block";
     return out;
   }
   out.ok = true;
-  out.armored_signature = std::move(*sig_bytes);
+  out.armored_signature = proc.stdout_text;
   out.diagnostic = "ok";
   return out;
 }
@@ -312,13 +358,12 @@ GpgVerifyResult GpgDetachedSigner::verify_detached(
     return out;
   }
 
-  // Run verification inside a completely isolated ephemeral 0700 GNUPGHOME.
+  // Run verification inside an isolated ephemeral 0700 GNUPGHOME; stream plaintext via stdin
+  // (`--verify sig_path -`) so message plaintext never touches disk.
   EphemeralGpgDir iso("teleneko_gpg_verify");
   const auto pub_path = iso.dir / "sender.pub.asc";
-  const auto msg_path = iso.dir / "payload.bin";
   const auto sig_path = iso.dir / "payload.sig.asc";
   if (!write_file_bytes(pub_path, expected_public_key_armored) ||
-      !write_file_bytes(msg_path, payload) ||
       !write_file_bytes(sig_path, armored_signature)) {
     out.diagnostic = "failed to stage temporary verification files";
     return out;
@@ -334,7 +379,8 @@ GpgVerifyResult GpgDetachedSigner::verify_detached(
 
   const auto ver = run_gpg_process(
       {"--homedir", iso.dir.string(), "--batch", "--status-fd", "1",
-       "--verify", sig_path.string(), msg_path.string()});
+       "--verify", sig_path.string(), "-"},
+      payload);
   if (!ver.launched) {
     out.gpg_available = false;
     out.diagnostic = "failed to launch gpg binary for verification";

@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include "teleneko/server/policy/retention_policy_engine.hpp"
+#include "teleneko/shared/crypto/dual_key_envelope.hpp"
 #include "teleneko/shared/crypto/epoch_key_distributor.hpp"
 #include "teleneko/shared/crypto/merkle_hash_tree.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
@@ -171,6 +172,32 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
         ProtocolErrorCode::InvalidSignature, "Track A message Ed25519 sig_sender verification failed");
   }
 
+  // Enforce tenant offline audit policy compliance on wrapped_dek_audit (version, mode,
+  // slot count, and per-slot auditor key IDs) so modified clients cannot silently bypass audit.
+  if (const auto pol_res = store_.get_policy(); pol_res.ok()) {
+    shared::crypto::AuditPolicyConfig active_cfg;
+    active_cfg.mode = pol_res.value->audit_policy_mode;
+    active_cfg.auditors = pol_res.value->active_audit_auditors;
+    const bool tak_non_zero = std::any_of(
+        pol_res.value->active_tak_pub.begin(), pol_res.value->active_tak_pub.end(),
+        [](uint8_t b) { return b != 0; });
+    if (active_cfg.mode == shared::crypto::AuditPolicyMode::Single &&
+        active_cfg.auditors.empty() && tak_non_zero) {
+      active_cfg.auditors.push_back(
+          shared::crypto::AuditorPublicKey{"primary", pol_res.value->active_tak_pub});
+    }
+    if (!active_cfg.auditors.empty()) {
+      std::string audit_err;
+      if (!shared::crypto::validate_audit_blob_against_policy(
+              msg.wrapped_dek_audit, msg.audit_key_version,
+              pol_res.value->active_audit_key_version, active_cfg, &audit_err)) {
+        return storage::StorageResult<uint64_t>::failure(
+            ProtocolErrorCode::InvalidSignature,
+            "Track A wrapped_dek_audit violates active tenant audit policy: " + audit_err);
+      }
+    }
+  }
+
   // Validate optional quoted/replied-to message exists in the exact same Track A chat.
   if (msg.reply_to_message_id.has_value() && !msg.reply_to_message_id->empty()) {
     const auto parsed_reply = PrefixedUuidV7::parse(*msg.reply_to_message_id);
@@ -253,27 +280,29 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
     }
   }
 
-  // Auto-populate Merkle leaf hash deterministically when caller leaves it all-zero.
+  // Leave merkle_leaf_hash zeroed when not explicitly pre-supplied so store_.append_message()
+  // binds the Merkle leaf atomically to the real allocated chat_seq inside its DB transaction.
   storage::TrackAMessageRecord persisted_msg = msg;
   if (!dedup_mentions.empty()) {
     persisted_msg.mentioned_principal_ids = std::move(dedup_mentions);
   }
-  const bool leaf_is_zero = std::all_of(
+  const bool leaf_was_zero = std::all_of(
       persisted_msg.merkle_leaf_hash.begin(), persisted_msg.merkle_leaf_hash.end(),
       [](uint8_t b) { return b == 0; });
-  if (leaf_is_zero) {
-    const auto canonical_digest = shared::crypto::sha256_digest(canonical_msg);
-    persisted_msg.merkle_leaf_hash = shared::crypto::MerkleHashTree::compute_leaf_hash(
-        persisted_msg.chat_id, 0, shared::crypto::MerkleLeafKind::TrackAMessage,
-        persisted_msg.message_id, canonical_digest, persisted_msg.sig_sender);
-  }
 
   auto seq_res = store_.append_message(persisted_msg);
   if (!seq_res.ok()) {
     return seq_res;
   }
   if (out_leaf_hash != nullptr) {
-    *out_leaf_hash = persisted_msg.merkle_leaf_hash;
+    if (leaf_was_zero) {
+      const auto canonical_digest = shared::crypto::sha256_digest(canonical_msg);
+      *out_leaf_hash = shared::crypto::MerkleHashTree::compute_leaf_hash(
+          persisted_msg.chat_id, *seq_res.value, shared::crypto::MerkleLeafKind::TrackAMessage,
+          persisted_msg.message_id, canonical_digest, persisted_msg.sig_sender);
+    } else {
+      *out_leaf_hash = persisted_msg.merkle_leaf_hash;
+    }
   }
 
   for (const auto& sha : persisted_msg.media_sha256_refs) {

@@ -938,4 +938,154 @@ TEST(ClientCoreComprehensiveE2E, Totp2FaAutoReconnectWithRotatingResumeToken) {
   EXPECT_FALSE(after_revoke.ok());
 }
 
+TEST(ClientCoreComprehensiveE2E, ClientDrivenEpochKeySealingMultiDeviceSyncAndGuestX25519) {
+  LiveTestServer srv("teleneko_e2ee_key_dist");
+  const std::string alice_id = srv.seed_user("e2ee_alice", "AlicePass#1");
+  const std::string bob_id = srv.seed_user("e2ee_bob", "BobPass#1");
+  const std::string carol_id = srv.seed_user("e2ee_carol", "CarolPass#1");
+
+  ClientAppEngine alice1(srv.make_client_cfg());
+  ClientAppEngine bob(srv.make_client_cfg());
+  ClientAppEngine carol(srv.make_client_cfg());
+  ASSERT_TRUE(alice1.connect().ok);
+  ASSERT_TRUE(bob.connect().ok);
+  ASSERT_TRUE(carol.connect().ok);
+  ASSERT_TRUE(alice1.login("e2ee_alice", "AlicePass#1", "", "alice-laptop").ok);
+  ASSERT_TRUE(bob.login("e2ee_bob", "BobPass#1", "", "bob-phone").ok);
+  ASSERT_TRUE(carol.login("e2ee_carol", "CarolPass#1", "", "carol-desktop").ok);
+
+  // 1. Client-driven zero-plaintext-server create_chat -> invite_member -> kick_member.
+  const auto grp = alice1.create_chat("group", "ZeroServerKeyRoom", {bob_id});
+  ASSERT_TRUE(grp.ok) << grp.error;
+  const std::string chat_id = *grp.value;
+  ASSERT_TRUE(bob.refresh_chats().ok);
+
+  StructuredMessageContent m1;
+  m1.kind = MessageContentKind::Text;
+  m1.body = "epoch1-client-sealed-secret";
+  ASSERT_TRUE(alice1.send_track_a_message(chat_id, m1).ok);
+
+  const auto bob_sync1 = bob.sync_chat_latest(chat_id, 20, false);
+  ASSERT_TRUE(bob_sync1.ok) << bob_sync1.error;
+  ASSERT_EQ(bob_sync1.value->items.size(), 1U);
+  EXPECT_TRUE(bob_sync1.value->items[0].decrypted_ok);
+  EXPECT_TRUE(bob_sync1.value->items[0].signature_verified);
+  EXPECT_EQ(bob_sync1.value->items[0].content.body, "epoch1-client-sealed-secret");
+
+  // Invite Carol (client seals epoch 2 locally for Alice, Bob, Carol).
+  ASSERT_TRUE(alice1.invite_member(chat_id, carol_id, "member").ok);
+  ASSERT_TRUE(bob.refresh_chats().ok);
+  ASSERT_TRUE(carol.refresh_chats().ok);
+  StructuredMessageContent m2;
+  m2.kind = MessageContentKind::Text;
+  m2.body = "epoch2-with-carol";
+  ASSERT_TRUE(alice1.send_track_a_message(chat_id, m2).ok);
+
+  const auto carol_sync2 = carol.sync_chat_latest(chat_id, 20, false);
+  ASSERT_TRUE(carol_sync2.ok);
+  bool carol_saw_m2 = false;
+  for (const auto& item : carol_sync2.value->items) {
+    if (item.content.body == "epoch2-with-carol") {
+      EXPECT_TRUE(item.decrypted_ok);
+      EXPECT_TRUE(item.signature_verified);
+      carol_saw_m2 = true;
+    }
+  }
+  EXPECT_TRUE(carol_saw_m2);
+
+  // Kick Carol (client seals epoch 3 locally for Alice & Bob only).
+  ASSERT_TRUE(alice1.kick_member(chat_id, carol_id).ok);
+  ASSERT_TRUE(bob.refresh_chats().ok);
+  StructuredMessageContent m3;
+  m3.kind = MessageContentKind::Text;
+  m3.body = "epoch3-after-kick";
+  ASSERT_TRUE(alice1.send_track_a_message(chat_id, m3).ok);
+
+  const auto bob_sync3 = bob.sync_chat_latest(chat_id, 20, false);
+  ASSERT_TRUE(bob_sync3.ok);
+  bool bob_saw_m3 = false;
+  for (const auto& item : bob_sync3.value->items) {
+    if (item.content.body == "epoch3-after-kick") {
+      EXPECT_TRUE(item.decrypted_ok);
+      EXPECT_TRUE(item.signature_verified);
+      bob_saw_m3 = true;
+    }
+  }
+  EXPECT_TRUE(bob_saw_m3);
+
+  // 2. Multi-device sync: Alice enrolls a brand-new 2nd device AFTER epoch 3 already exists.
+  ClientAppEngine alice2(srv.make_client_cfg());
+  ASSERT_TRUE(alice2.connect().ok);
+  ASSERT_TRUE(alice2.login("e2ee_alice", "AlicePass#1", "", "alice-tablet").ok);
+  const auto pre_sync_chats = alice2.refresh_chats();
+  ASSERT_TRUE(pre_sync_chats.ok);
+  ASSERT_EQ(pre_sync_chats.value->size(), 1U);
+  EXPECT_FALSE((*pre_sync_chats.value)[0].has_epoch_key);
+
+  // Alice's original device re-seals epoch 3 key to all own active devices via TrackADistributeEpochKeys.
+  const auto dist = alice1.sync_epoch_keys_to_own_devices(chat_id);
+  ASSERT_TRUE(dist.ok) << dist.error;
+  EXPECT_EQ(*dist.value, 1U);
+
+  const auto post_sync_chats = alice2.refresh_chats();
+  ASSERT_TRUE(post_sync_chats.ok);
+  ASSERT_EQ(post_sync_chats.value->size(), 1U);
+  EXPECT_TRUE((*post_sync_chats.value)[0].has_epoch_key);
+
+  const auto a2_sync = alice2.sync_chat_latest(chat_id, 20, false);
+  ASSERT_TRUE(a2_sync.ok);
+  bool a2_decrypted_m3 = false;
+  for (const auto& item : a2_sync.value->items) {
+    if (item.content.body == "epoch3-after-kick") {
+      EXPECT_TRUE(item.decrypted_ok);
+      EXPECT_TRUE(item.signature_verified);
+      a2_decrypted_m3 = true;
+    }
+  }
+  EXPECT_TRUE(a2_decrypted_m3);
+
+  // 3. Guest ephemeral X25519 key in Track A public_channel (decrypt + send encrypted message).
+  const auto pub = alice1.create_chat("public_channel", "PublicCryptoLobby", {});
+  ASSERT_TRUE(pub.ok) << pub.error;
+  const std::string pub_id = *pub.value;
+
+  ClientAppEngine guest(srv.make_client_cfg());
+  ASSERT_TRUE(guest.connect().ok);
+  ASSERT_TRUE(guest.login_as_guest("GuestX25519").ok);
+  ASSERT_TRUE(guest.join_public_chat(pub_id).ok);
+  ASSERT_TRUE(alice1.refresh_chats().ok);
+
+  const auto g_chats = guest.refresh_chats();
+  ASSERT_TRUE(g_chats.ok);
+  ASSERT_EQ(g_chats.value->size(), 1U);
+  EXPECT_TRUE((*g_chats.value)[0].has_epoch_key);
+
+  StructuredMessageContent pub_m1;
+  pub_m1.kind = MessageContentKind::Text;
+  pub_m1.body = "hello-encrypted-guest";
+  ASSERT_TRUE(alice1.send_track_a_message(pub_id, pub_m1).ok);
+
+  const auto g_sync = guest.sync_chat_latest(pub_id, 20, false);
+  ASSERT_TRUE(g_sync.ok);
+  ASSERT_EQ(g_sync.value->items.size(), 1U);
+  EXPECT_TRUE(g_sync.value->items[0].decrypted_ok);
+  EXPECT_EQ(g_sync.value->items[0].content.body, "hello-encrypted-guest");
+
+  StructuredMessageContent g_reply;
+  g_reply.kind = MessageContentKind::Text;
+  g_reply.body = "guest-encrypted-reply";
+  ASSERT_TRUE(guest.send_track_a_message(pub_id, g_reply).ok);
+
+  const auto a_pub_sync = alice1.sync_chat_latest(pub_id, 20, false);
+  ASSERT_TRUE(a_pub_sync.ok);
+  bool alice_saw_guest = false;
+  for (const auto& item : a_pub_sync.value->items) {
+    if (item.content.body == "guest-encrypted-reply") {
+      EXPECT_TRUE(item.decrypted_ok);
+      alice_saw_guest = true;
+    }
+  }
+  EXPECT_TRUE(alice_saw_guest);
+}
+
 }  // namespace

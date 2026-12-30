@@ -23,6 +23,8 @@
 #include <string_view>
 #include <vector>
 
+#include "teleneko/shared/crypto/secure_byte_buffer.hpp"
+
 namespace teleneko::client::storage {
 
 /**
@@ -68,6 +70,27 @@ struct LocalVaultData {
   std::vector<VaultTrackAChatKeyState> track_a_chats;   ///< Track A chat epoch keys (never Track B).
   std::vector<VaultChatDraft> chat_drafts;              ///< Unsent Track A chat drafts (never Track B).
   std::vector<VaultHistoricalEpochKey> historical_epoch_keys; ///< Prior Track A epoch keys for history.
+
+  LocalVaultData() = default;
+  LocalVaultData(const LocalVaultData&) = default;
+  LocalVaultData& operator=(const LocalVaultData&) = default;
+  LocalVaultData(LocalVaultData&&) noexcept = default;
+  LocalVaultData& operator=(LocalVaultData&&) noexcept = default;
+
+  /// @brief Securely wipes all private key material and Track A epoch keys held in RAM.
+  void wipe() noexcept {
+    shared::crypto::wipe_memory(device_sign_ed25519_seed.data(), device_sign_ed25519_seed.size());
+    shared::crypto::wipe_memory(device_dh_x25519_secret.data(), device_dh_x25519_secret.size());
+    for (auto& c : track_a_chats) {
+      shared::crypto::wipe_memory(c.epoch_key.data(), c.epoch_key.size());
+    }
+    for (auto& h : historical_epoch_keys) {
+      shared::crypto::wipe_memory(h.epoch_key.data(), h.epoch_key.size());
+    }
+  }
+
+  /// @brief Automatically zeroizes all sensitive key material on destruction.
+  ~LocalVaultData() { wipe(); }
 };
 
 /**
