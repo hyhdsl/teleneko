@@ -1,0 +1,8 @@
+# Scoped ThreadSanitizer suppressions for third-party library false positives.
+#
+# Standalone Asio 1.28+ (Ubuntu 24.04 libasio-dev) decrements the shared target
+# executor refcount via fetch_sub(memory_order_release) followed by
+# atomic_thread_fence(memory_order_acquire). GCC ThreadSanitizer does not
+# instrument std::atomic_thread_fence, producing a false-positive race report
+# on shared_target_executor::impl::~impl() across strand/thread_pool handoffs.
+race:asio::execution::detail::shared_target_executor

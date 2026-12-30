@@ -191,17 +191,22 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
   // Enforce route-scoped least-privilege Bearer token authentication when configured:
   // - `/mcp` requires `mcp_bearer_token_` (falling back to legacy `bearer_token_`).
   // - `/v1/review/*` requires `review_bearer_token_` (falling back to legacy `bearer_token_`).
+  // - If ANY control token is configured, a route whose effective token is empty fails closed
+  //   with 401 rather than allowing unauthenticated access.
   // - Unknown routes reject unauthenticated callers when any control token is configured.
   const auto segs = split_path(target);
   const bool is_mcp_route = (method == "POST" && target == "/mcp");
   const bool is_review_route =
       (segs.size() >= 2 && segs[0] == "v1" && segs[1] == "review");
+  const bool any_token_configured =
+      !bearer_token_.empty() || !review_bearer_token_.empty() || !mcp_bearer_token_.empty();
 
   if (is_mcp_route) {
     const std::string_view expected =
         !mcp_bearer_token_.empty() ? std::string_view(mcp_bearer_token_)
                                    : std::string_view(bearer_token_);
-    if (!verify_bearer_token(auth_header, expected)) {
+    if ((any_token_configured && expected.empty()) ||
+        !verify_bearer_token(auth_header, expected)) {
       auth_failures_total_.fetch_add(1, std::memory_order_relaxed);
       return make_http_error(401, "UNAUTHORIZED", "missing or invalid MCP bearer token", request_id);
     }
@@ -209,12 +214,13 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
     const std::string_view expected =
         !review_bearer_token_.empty() ? std::string_view(review_bearer_token_)
                                       : std::string_view(bearer_token_);
-    if (!verify_bearer_token(auth_header, expected)) {
+    if ((any_token_configured && expected.empty()) ||
+        !verify_bearer_token(auth_header, expected)) {
       auth_failures_total_.fetch_add(1, std::memory_order_relaxed);
       return make_http_error(401, "UNAUTHORIZED", "missing or invalid review bearer token",
                              request_id);
     }
-  } else if (!bearer_token_.empty() || !review_bearer_token_.empty() || !mcp_bearer_token_.empty()) {
+  } else if (any_token_configured) {
     const bool ok_any =
         (!bearer_token_.empty() && verify_bearer_token(auth_header, bearer_token_)) ||
         (!review_bearer_token_.empty() && verify_bearer_token(auth_header, review_bearer_token_)) ||

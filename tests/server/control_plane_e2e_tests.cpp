@@ -375,6 +375,73 @@ TEST(CoreHardeningTest, ControlPlaneBearerAuthAndAuditChainContinuityAndTotpKekA
   io_ctx.stop();
   srv_thread.join();
 
+  // Regression: configuring ONLY review_bearer_token MUST fail closed (401) on /mcp,
+  // and configuring ONLY mcp_bearer_token MUST fail closed (401) on /v1/review/*.
+  {
+    asio::io_context io_review_only;
+    ControlPlaneHttpConfig rcfg;
+    rcfg.bind_address = "127.0.0.1";
+    rcfg.port = 0;
+    rcfg.review_bearer_token = "only-review-secret";
+    ControlPlaneHttpServer r_srv(io_review_only, rcfg, review_api, mcp_adapter);
+    const uint16_t r_port = r_srv.bound_port();
+    r_srv.start();
+    std::thread r_thr([&io_review_only]() { io_review_only.run(); });
+
+    const auto r_mcp_no_auth = send_http_request(
+        r_port,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        "Content-Length: " +
+            std::to_string(init_body.size()) + "\r\n\r\n" + init_body);
+    EXPECT_EQ(r_mcp_no_auth.status_code, 401);
+
+    const auto r_mcp_with_review_tok = send_http_request(
+        r_port,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer only-review-secret\r\n"
+        "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(init_body.size()) + "\r\n\r\n" + init_body);
+    EXPECT_EQ(r_mcp_with_review_tok.status_code, 401);
+
+    asio::post(io_review_only, [&r_srv]() { r_srv.stop(); });
+    io_review_only.stop();
+    r_thr.join();
+  }
+  {
+    asio::io_context io_mcp_only;
+    ControlPlaneHttpConfig mcfg;
+    mcfg.bind_address = "127.0.0.1";
+    mcfg.port = 0;
+    mcfg.mcp_bearer_token = "only-mcp-secret";
+    ControlPlaneHttpServer m_srv(io_mcp_only, mcfg, review_api, mcp_adapter);
+    const uint16_t m_port = m_srv.bound_port();
+    m_srv.start();
+    std::thread m_thr([&io_mcp_only]() { io_mcp_only.run(); });
+
+    const std::string fake_chat = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+    const auto r_rev_no_auth = send_http_request(
+        m_port,
+        "GET /v1/review/chats/" + fake_chat + "/checkpoints/latest HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    EXPECT_EQ(r_rev_no_auth.status_code, 401);
+
+    const auto r_rev_with_mcp_tok = send_http_request(
+        m_port,
+        "GET /v1/review/chats/" + fake_chat +
+            "/checkpoints/latest HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Authorization: Bearer only-mcp-secret\r\n\r\n");
+    EXPECT_EQ(r_rev_with_mcp_tok.status_code, 401);
+
+    const auto r_mcp_valid = send_http_request(
+        m_port,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer only-mcp-secret\r\n"
+        "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(init_body.size()) + "\r\n\r\n" + init_body);
+    EXPECT_EQ(r_mcp_valid.status_code, 200);
+
+    asio::post(io_mcp_only, [&m_srv]() { m_srv.stop(); });
+    io_mcp_only.stop();
+    m_thr.join();
+  }
+
   std::error_code ec;
   std::filesystem::remove_all(tmp, ec);
 }

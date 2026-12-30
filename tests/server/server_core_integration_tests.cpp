@@ -341,6 +341,50 @@ TEST(TrackBIsolationAndRamRelayTest, EnforcesOnlineOnlyDeviceBindingBackpressure
   EXPECT_EQ(relay.active_session_count(), 0U);
 }
 
+TEST(TrackBIsolationAndRamRelayTest, EnforcesPerEndpointAndGlobalSessionCapsAndReclaimsOnDisconnect) {
+  RamOnlyFrameForwarder::Limits lim;
+  lim.max_sessions_per_endpoint = 2;
+  lim.max_total_sessions = 3;
+  RamOnlyFrameForwarder relay(lim);
+
+  const DeviceEndpointKey ep_a{PrefixedUuidV7::generate(EntityPrefix::User).str(),
+                               PrefixedUuidV7::generate(EntityPrefix::Device).str()};
+  const DeviceEndpointKey ep_b{PrefixedUuidV7::generate(EntityPrefix::User).str(),
+                               PrefixedUuidV7::generate(EntityPrefix::Device).str()};
+  const DeviceEndpointKey ep_c{PrefixedUuidV7::generate(EntityPrefix::User).str(),
+                               PrefixedUuidV7::generate(EntityPrefix::Device).str()};
+  const DeviceEndpointKey ep_d{PrefixedUuidV7::generate(EntityPrefix::User).str(),
+                               PrefixedUuidV7::generate(EntityPrefix::Device).str()};
+
+  ASSERT_EQ(relay.register_online_device(ep_a, nullptr), ProtocolErrorCode::Ok);
+  ASSERT_EQ(relay.register_online_device(ep_b, nullptr), ProtocolErrorCode::Ok);
+  ASSERT_EQ(relay.register_online_device(ep_c, nullptr), ProtocolErrorCode::Ok);
+  ASSERT_EQ(relay.register_online_device(ep_d, nullptr), ProtocolErrorCode::Ok);
+
+  // Per-endpoint cap (2): ep_a can bind 2 sessions, 3rd rejected with TrackBBackpressureFull.
+  ASSERT_EQ(relay.bind_session(PrefixedUuidV7::generate(EntityPrefix::SecretB).str(), ep_a, ep_b),
+            ProtocolErrorCode::Ok);
+  ASSERT_EQ(relay.bind_session(PrefixedUuidV7::generate(EntityPrefix::SecretB).str(), ep_a, ep_c),
+            ProtocolErrorCode::Ok);
+  EXPECT_EQ(relay.bind_session(PrefixedUuidV7::generate(EntityPrefix::SecretB).str(), ep_a, ep_d),
+            ProtocolErrorCode::TrackBBackpressureFull);
+  EXPECT_EQ(relay.active_session_count(), 2U);
+
+  // Global cap (3): ep_c + ep_d reaches 3 total, then ep_b + ep_d is rejected by global cap.
+  ASSERT_EQ(relay.bind_session(PrefixedUuidV7::generate(EntityPrefix::SecretB).str(), ep_c, ep_d),
+            ProtocolErrorCode::Ok);
+  EXPECT_EQ(relay.bind_session(PrefixedUuidV7::generate(EntityPrefix::SecretB).str(), ep_b, ep_d),
+            ProtocolErrorCode::TrackBBackpressureFull);
+  EXPECT_EQ(relay.active_session_count(), 3U);
+
+  // Disconnecting ep_b tears down (ep_a, ep_b) and releases ep_a's per-endpoint slot + global slot.
+  relay.unregister_online_device(ep_b);
+  EXPECT_EQ(relay.active_session_count(), 2U);
+  EXPECT_EQ(relay.bind_session(PrefixedUuidV7::generate(EntityPrefix::SecretB).str(), ep_a, ep_d),
+            ProtocolErrorCode::Ok);
+  EXPECT_EQ(relay.active_session_count(), 3U);
+}
+
 TEST(ReviewApiAndMcpIsolationTest, HardBlocksAndFiltersTrackBSessions) {
   TestEnv env;
   const int64_t now = 1'700'000'000'000LL;

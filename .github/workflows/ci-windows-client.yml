@@ -36,6 +36,7 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-ccache
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-libsodium
@@ -43,8 +44,23 @@ jobs:
             mingw-w64-ucrt-x86_64-asio
             mingw-w64-ucrt-x86_64-gtest
 
+      - name: Restore ccache
+        uses: actions/cache@v5
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-win-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'proto/*.proto', '**/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-win-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'proto/*.proto', '**/CMakeLists.txt') }}-
+            ccache-win-${{ matrix.preset }}-
+
       - name: Configure, build (-Werror), and test (Windows Client)
         run: |
-          cmake --preset ${{ matrix.preset }} -DTELENEKO_WERROR=ON
+          export CCACHE_DIR="$(pwd)/.ccache"
+          export CCACHE_BASEDIR="$(pwd)"
+          export CCACHE_MAXSIZE=1G
+          export CCACHE_COMPRESS=true
+          ccache --zero-stats
+          cmake --preset ${{ matrix.preset }} -DTELENEKO_WERROR=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset ${{ matrix.preset }}
-          ctest --preset ${{ matrix.preset }} --output-on-failure
+          ccache --show-stats
+          ctest --preset ${{ matrix.preset }} --output-on-failure --parallel $(nproc)

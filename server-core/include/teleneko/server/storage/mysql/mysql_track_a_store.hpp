@@ -249,6 +249,7 @@ class MysqlTrackAStore final : public ITrackAStore {
   std::mutex mutex_;          ///< Serializes all queries and transactions on `conn_`.
   MYSQL* conn_ = nullptr;     ///< Owned MariaDB/MySQL C client connection handle.
   bool in_transaction_ = false; ///< True between `START TRANSACTION` and `COMMIT`/`ROLLBACK`.
+  uint64_t last_affected_rows_ = 0; ///< Affected/matched row count captured before draining results in `exec_unlocked()`.
   std::string connect_error_; ///< Diagnostic captured if `mysql_real_connect()` failed.
 };
 
