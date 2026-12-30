@@ -80,6 +80,11 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
           ProtocolErrorCode::Forbidden,
           "stale or mismatched chat epoch; refresh chat epoch key before sending");
     }
+    if (!msg.media_sha256_refs.empty() &&
+        !has_permission(member.value->permission_mask, PermissionBit::UploadMedia)) {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::Forbidden, "sender lacks UploadMedia permission");
+    }
     if (cached_chat_meta.has_value() && !cached_chat_meta->allow_media_upload &&
         !msg.media_sha256_refs.empty()) {
       return storage::StorageResult<uint64_t>::failure(
@@ -87,6 +92,7 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
     }
     if (cached_chat_meta.has_value() && cached_chat_meta->chat_type != "direct" &&
         cached_chat_meta->slow_mode_max_msgs_per_min > 0 &&
+        !has_permission(member.value->permission_mask, PermissionBit::MuteMembers) &&
         !has_permission(member.value->permission_mask, PermissionBit::KickMembers)) {
       const auto recent = store_.count_recent_messages_by_sender(
           msg.chat_id, msg.sender_id, now_ms - 60'000LL);
@@ -312,6 +318,29 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
   return seq_res;
 }
 
+namespace {
+
+// Computes the minimum Track A epoch visible to a chat member.
+// Private/group/direct chats strictly enforce `epoch >= member.joined_epoch`; only a
+// `public_channel` with explicit L2 `extra_policy_json.allow_history_for_new_members == true`
+// permits syncing pre-join history.
+uint64_t effective_member_min_epoch(const storage::ChatRecord& chat,
+                                    const storage::ChatMemberRecord& member) {
+  if (chat.chat_type == "public_channel" && !chat.extra_policy_json.empty() &&
+      chat.extra_policy_json != "{}") {
+    try {
+      const auto extra = nlohmann::json::parse(chat.extra_policy_json);
+      if (extra.is_object() && extra.value("allow_history_for_new_members", false)) {
+        return 0;
+      }
+    } catch (...) {
+    }
+  }
+  return member.joined_epoch;
+}
+
+}  // namespace
+
 storage::StorageResult<storage::SyncPageResult> TrackAChatService::sync_messages(
     std::string_view chat_id,
     std::string_view requester_principal_id,
@@ -338,17 +367,18 @@ storage::StorageResult<storage::SyncPageResult> TrackAChatService::sync_messages
         ProtocolErrorCode::NotFound, "chat or server policy not found");
   }
 
-  // Compute effective retention cutoff (clamped by global max_retention_days) so
-  // expired messages are never returned during pagination (HTTP 410 Gone semantics).
+  // Compute effective retention cutoff (clamped by global max_retention_days) and enforce
+  // pre-join epoch cutoff (`epoch >= effective_member_min_epoch`).
   const policy::RetentionPolicyConfig cfg{pol.value->default_retention_days,
                                           pol.value->max_retention_days};
   const int64_t cutoff_ms = policy::RetentionPolicyEngine::compute_effective_cutoff_ms(
       now_ms, cfg, chat.value->retention_days_override);
+  const uint64_t min_epoch = effective_member_min_epoch(*chat.value, *member.value);
 
   if (before_chat_seq > 0) {
-    return store_.fetch_sync_page_before(chat_id, before_chat_seq, cutoff_ms, limit);
+    return store_.fetch_sync_page_before(chat_id, before_chat_seq, cutoff_ms, limit, min_epoch);
   }
-  auto res = store_.fetch_sync_page(chat_id, after_chat_seq, cutoff_ms, limit);
+  auto res = store_.fetch_sync_page(chat_id, after_chat_seq, cutoff_ms, limit, min_epoch);
   if (res.ok() && !res.value->items.empty()) {
     res.value->earliest_chat_seq = res.value->items.front().message.chat_seq;
   }
@@ -358,7 +388,8 @@ storage::StorageResult<storage::SyncPageResult> TrackAChatService::sync_messages
 storage::StorageResult<int64_t> TrackAChatService::authorize_active_member_and_cutoff(
     std::string_view chat_id,
     std::string_view requester_principal_id,
-    int64_t now_ms) {
+    int64_t now_ms,
+    uint64_t* out_min_epoch) {
   const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
   if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
     return storage::StorageResult<int64_t>::failure(
@@ -374,6 +405,44 @@ storage::StorageResult<int64_t> TrackAChatService::authorize_active_member_and_c
   if (!chat.ok() || !pol.ok()) {
     return storage::StorageResult<int64_t>::failure(
         ProtocolErrorCode::NotFound, "chat or server policy not found");
+  }
+  if (out_min_epoch != nullptr) {
+    *out_min_epoch = effective_member_min_epoch(*chat.value, *member.value);
+  }
+  const policy::RetentionPolicyConfig cfg{pol.value->default_retention_days,
+                                          pol.value->max_retention_days};
+  return storage::StorageResult<int64_t>::success(
+      policy::RetentionPolicyEngine::compute_effective_cutoff_ms(
+          now_ms, cfg, chat.value->retention_days_override));
+}
+
+storage::StorageResult<int64_t> TrackAChatService::authorize_media_upload(
+    std::string_view chat_id,
+    std::string_view requester_principal_id,
+    int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageResult<int64_t>::failure(
+        ProtocolErrorCode::TrackViolation, "Track A media upload requires c_<uuidv7>");
+  }
+  const auto member = store_.find_chat_member(chat_id, requester_principal_id);
+  if (!member.ok() || member.value->join_state != "active") {
+    return storage::StorageResult<int64_t>::failure(
+        ProtocolErrorCode::Forbidden, "requester is not an active chat member");
+  }
+  if (!has_permission(member.value->permission_mask, PermissionBit::UploadMedia)) {
+    return storage::StorageResult<int64_t>::failure(
+        ProtocolErrorCode::Forbidden, "requester lacks UploadMedia permission");
+  }
+  const auto chat = store_.find_chat(chat_id);
+  const auto pol = store_.get_policy();
+  if (!chat.ok() || !pol.ok()) {
+    return storage::StorageResult<int64_t>::failure(
+        ProtocolErrorCode::NotFound, "chat or server policy not found");
+  }
+  if (!chat.value->allow_media_upload) {
+    return storage::StorageResult<int64_t>::failure(
+        ProtocolErrorCode::Forbidden, "media uploads are disabled by chat policy");
   }
   const policy::RetentionPolicyConfig cfg{pol.value->default_retention_days,
                                           pol.value->max_retention_days};
@@ -405,32 +474,45 @@ storage::StorageResult<storage::RecallEventRecord> TrackAChatService::recall_mes
         ProtocolErrorCode::Forbidden, "actor is not an active chat member");
   }
 
-  // Authorize either administrative RecallAnyMessage (unrestricted window)
-  // OR normal member self-recall of own active message within `self_recall_window_sec`.
-  const bool is_mod_recall =
+  // Resolve active message owner so both self-recall windows and strict role hierarchy
+  // (`Owner > Admin > Moderator > Member > Guest`) can be enforced uniformly.
+  const auto msg_owner = store_.find_message_sender(chat_id, target_message_id);
+  if (!msg_owner.ok()) {
+    return storage::StorageResult<storage::RecallEventRecord>::failure(
+        msg_owner.status.code, msg_owner.status.message);
+  }
+  const bool is_self_recall = (msg_owner.value->sender_id == actor_user_id);
+  const bool has_mod_recall =
       has_permission(member.value->permission_mask, PermissionBit::RecallAnyMessage);
-  if (!is_mod_recall) {
-    const auto msg_owner = store_.find_message_sender(chat_id, target_message_id);
-    if (!msg_owner.ok()) {
-      return storage::StorageResult<storage::RecallEventRecord>::failure(
-          msg_owner.status.code, msg_owner.status.message);
+  if (is_self_recall) {
+    if (!has_mod_recall) {
+      const auto pol = store_.get_policy();
+      const uint32_t window_sec = pol.ok() ? pol.value->self_recall_window_sec : 120U;
+      if (window_sec == 0U) {
+        return storage::StorageResult<storage::RecallEventRecord>::failure(
+            ProtocolErrorCode::Forbidden, "member self-recall is disabled by server policy");
+      }
+      const int64_t age_ms = now_ms - msg_owner.value->created_at_ms;
+      if (age_ms > static_cast<int64_t>(window_sec) * 1000LL) {
+        return storage::StorageResult<storage::RecallEventRecord>::failure(
+            ProtocolErrorCode::Forbidden, "self-recall time window expired");
+      }
     }
-    if (msg_owner.value->sender_id != actor_user_id) {
+  } else {
+    if (!has_mod_recall) {
       return storage::StorageResult<storage::RecallEventRecord>::failure(
           ProtocolErrorCode::Forbidden, "actor lacks RecallAnyMessage permission");
     }
-    const auto pol = store_.get_policy();
-    const uint32_t window_sec = pol.ok() ? pol.value->self_recall_window_sec : 120U;
-    if (window_sec == 0U) {
+    const auto sender_member = store_.find_chat_member(chat_id, msg_owner.value->sender_id);
+    if (sender_member.ok() && sender_member.value->join_state == "active" &&
+        shared::identity::role_rank(member.value->role) <=
+            shared::identity::role_rank(sender_member.value->role)) {
       return storage::StorageResult<storage::RecallEventRecord>::failure(
-          ProtocolErrorCode::Forbidden, "member self-recall is disabled by server policy");
-    }
-    const int64_t age_ms = now_ms - msg_owner.value->created_at_ms;
-    if (age_ms > static_cast<int64_t>(window_sec) * 1000LL) {
-      return storage::StorageResult<storage::RecallEventRecord>::failure(
-          ProtocolErrorCode::Forbidden, "self-recall time window expired");
+          ProtocolErrorCode::Forbidden,
+          "cannot recall a message authored by a member with equal or higher role");
     }
   }
+  const bool is_mod_recall = !is_self_recall;
 
   storage::RecallEventRecord rec;
   rec.recall_event_id = PrefixedUuidV7::generate(EntityPrefix::Recall).str();
@@ -520,6 +602,16 @@ storage::StorageStatus TrackAChatService::toggle_pin(
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
                                          "actor lacks PinMessage permission");
   }
+  // Reject pinning/unpinning recalled messages (recall atomically unpins them).
+  const auto target_msg = store_.find_message_sender(chat_id, message_id);
+  if (!target_msg.ok()) {
+    if (store_.fetch_retained_message(chat_id, message_id).ok()) {
+      return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                           "cannot pin or unpin a recalled message");
+    }
+    return storage::StorageStatus::error(ProtocolErrorCode::NotFound,
+                                         "target message not found");
+  }
   const auto st = store_.set_pinned_flag(chat_id, message_id, actor_user_id, pinned, now_ms);
   if (st.ok()) {
     (void)record_audit_event(actor_user_id, "admin", "TRACK_A_PIN_TOGGLED",
@@ -570,8 +662,12 @@ storage::StorageStatus TrackAChatService::toggle_reaction(std::string_view chat_
   // Verify target message exists and has not been recalled.
   const auto target_msg = store_.find_message_sender(chat_id, message_id);
   if (!target_msg.ok()) {
+    if (store_.fetch_retained_message(chat_id, message_id).ok()) {
+      return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                           "cannot react to a recalled message");
+    }
     return storage::StorageStatus::error(ProtocolErrorCode::NotFound,
-                                         "target message not found or already recalled");
+                                         "target message not found");
   }
   return store_.toggle_message_reaction(chat_id, message_id, principal_id, emoji, add, now_ms);
 }

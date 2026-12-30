@@ -73,6 +73,12 @@ MaintenanceRunReport TrackAMaintenanceRunner::run_once(int64_t now_ms) {
   if (gc.ok()) {
     report.pruned_media_blobs = *gc.value;
   }
+
+  // 4. Evict expired or revoked guest leases from active chats and purge stale lease rows.
+  const auto pruned_guests = store_.prune_expired_guest_leases(now_ms);
+  if (pruned_guests.ok()) {
+    report.pruned_guest_leases = *pruned_guests.value;
+  }
   return report;
 }
 

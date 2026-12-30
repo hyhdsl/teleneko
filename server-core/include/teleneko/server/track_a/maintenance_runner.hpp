@@ -24,6 +24,7 @@ struct MaintenanceRunReport {
   uint64_t pruned_messages = 0;     ///< Expired Track A messages deleted across all chats.
   uint64_t pruned_media_blobs = 0;  ///< Unreferenced CAS media blobs physically unlinked.
   uint64_t checkpoints_created = 0; ///< New signed Merkle checkpoints sealed for active chats.
+  uint64_t pruned_guest_leases = 0; ///< Expired or revoked Track A guest leases purged.
 };
 
 /**

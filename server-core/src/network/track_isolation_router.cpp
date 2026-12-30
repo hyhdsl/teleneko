@@ -285,6 +285,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     if (!res.ok()) {
       return make_error(res.status.code, res.status.message);
     }
+    const bool hide_presence =
+        (res.value->user_id != principal.principal_id) &&
+        track_a_.is_blocked_between(principal.principal_id, res.value->user_id);
     teleneko::proto::control::UserDeviceLookupResponse resp;
     resp.set_user_id(res.value->user_id);
     resp.set_username(res.value->username);
@@ -296,12 +299,12 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       out->set_dh_x25519_pub(d.dh_x25519_pub.data(), d.dh_x25519_pub.size());
       const bool revoked = d.revoked_at_ms.has_value();
       const bool online =
-          (!revoked && device_online_check_fn_)
+          (!hide_presence && !revoked && device_online_check_fn_)
               ? device_online_check_fn_(res.value->user_id, d.device_id)
               : false;
       out->set_is_online(online);
       out->set_is_revoked(revoked);
-      out->set_last_seen_ms(d.last_seen_ms);
+      out->set_last_seen_ms(hide_presence ? 0 : d.last_seen_ms);
       out->set_created_at_ms(d.created_at_ms);
     }
     std::string wire;
@@ -520,7 +523,11 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     for (const auto& uid : req.user_ids()) {
       auto* item = resp.add_items();
       item->set_user_id(uid);
-      item->set_status(presence_query_fn_ ? presence_query_fn_(uid) : "offline");
+      const bool hide_presence =
+          (uid != principal.principal_id) &&
+          track_a_.is_blocked_between(principal.principal_id, uid);
+      item->set_status(
+          (!hide_presence && presence_query_fn_) ? presence_query_fn_(uid) : "offline");
     }
     std::string wire;
     resp.SerializeToString(&wire);

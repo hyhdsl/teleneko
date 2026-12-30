@@ -26,29 +26,10 @@ using shared::identity::EntityPrefix;
 using shared::identity::PermissionBit;
 using shared::identity::PrefixedUuidV7;
 using shared::identity::has_permission;
+using shared::identity::role_rank;
 using shared::identity::role_to_string;
 using shared::protocol::CanonicalSerializer;
 using shared::protocol::ProtocolErrorCode;
-
-namespace {
-
-int chat_role_rank(shared::identity::ChatRole role) noexcept {
-  switch (role) {
-    case shared::identity::ChatRole::Guest:
-      return 0;
-    case shared::identity::ChatRole::Member:
-      return 1;
-    case shared::identity::ChatRole::Moderator:
-      return 2;
-    case shared::identity::ChatRole::Admin:
-      return 3;
-    case shared::identity::ChatRole::Owner:
-      return 4;
-  }
-  return 0;
-}
-
-}  // namespace
 
 size_t TrackAChatService::seal_fresh_epoch_key_for_active_members(
     std::string_view chat_id,
@@ -238,18 +219,20 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::join_publi
   m.joined_epoch = chat.value->current_epoch;
   m.join_state = "active";
   m.updated_at_ms = now_ms;
-  if (auto st = store_.upsert_chat_member(m); !st.ok()) {
-    return storage::StorageResult<storage::ChatSummaryRecord>::failure(st.code, st.message);
-  }
 
-  // Rotate to a fresh epoch and seal the new 256-bit epoch key for all active registered
-  // members (including the newly joined member) so the joiner can immediately participate
-  // while preserving backward secrecy for prior epochs.
+  // Rotate to a fresh epoch BEFORE persisting the joiner's membership so `joined_epoch`
+  // in DB accurately records the new epoch (preserving pre-join history cutoff), then seal
+  // the new 256-bit epoch key for all active registered members.
   auto updated_chat = *chat.value;
   const auto new_epoch = store_.increment_chat_epoch(chat_id);
   if (new_epoch.ok()) {
     updated_chat.current_epoch = *new_epoch.value;
     m.joined_epoch = *new_epoch.value;
+  }
+  if (auto st = store_.upsert_chat_member(m); !st.ok()) {
+    return storage::StorageResult<storage::ChatSummaryRecord>::failure(st.code, st.message);
+  }
+  if (new_epoch.ok()) {
     (void)seal_fresh_epoch_key_for_active_members(
         chat_id, *new_epoch.value, now_ms, principal_id, &m.wrapped_epoch_key_for_devices);
   }
@@ -493,6 +476,17 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
     return storage::StorageResult<storage::ChatMemberRecord>::failure(
         ProtocolErrorCode::Forbidden, "invalid target principal or disallowed role for principal");
   }
+  // Enforce single-Owner invariant and role-rank ceiling on invited roles.
+  if (role == shared::identity::ChatRole::Owner) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::Forbidden,
+        "cannot invite a second Owner; ownership changes must use transfer_ownership");
+  }
+  if (!allowed_by_member_policy && role_rank(actor.value->role) <= role_rank(role)) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::Forbidden,
+        "cannot invite a member with equal or higher role than actor");
+  }
   // Enforce L1 && L2 guest allowance whenever inviting a Track A guest (`g_<uuidv7>`).
   if (parsed_target->is_guest()) {
     const auto pol = store_.get_policy();
@@ -511,25 +505,27 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
     }
   }
 
+  // Rotate to a fresh epoch BEFORE persisting membership so DB `joined_epoch` equals the
+  // new epoch (enforcing strict pre-join history/media cutoff), then install client-sealed
+  // opaque bundles (zero-plaintext server) or fall back to server-side sealing.
+  uint64_t active_epoch = chat.value->current_epoch;
+  const auto new_epoch = store_.increment_chat_epoch(chat_id);
+  if (new_epoch.ok()) {
+    active_epoch = *new_epoch.value;
+  }
   storage::ChatMemberRecord rec;
   rec.chat_id = std::string(chat_id);
   rec.principal_id = std::string(target_principal_id);
   rec.role = role;
   rec.permission_mask = shared::identity::sanitize_permissions_for_principal(
       parsed_target->prefix(), shared::identity::default_permission_mask(role));
-  rec.joined_epoch = chat.value->current_epoch;
+  rec.joined_epoch = active_epoch;
   rec.join_state = "active";
   rec.updated_at_ms = now_ms;
   if (auto st = store_.upsert_chat_member(rec); !st.ok()) {
     return storage::StorageResult<storage::ChatMemberRecord>::failure(st.code, st.message);
   }
-  // Rotate to a fresh epoch and install client-sealed opaque bundles (zero-plaintext server)
-  // or fall back to server-side sealing for legacy callers/CLI.
-  uint64_t active_epoch = rec.joined_epoch;
-  const auto new_epoch = store_.increment_chat_epoch(chat_id);
   if (new_epoch.ok()) {
-    active_epoch = *new_epoch.value;
-    rec.joined_epoch = active_epoch;
     if (client_wrapped_keys != nullptr && !client_wrapped_keys->empty()) {
       (void)apply_client_wrapped_epoch_keys(
           chat_id, now_ms, *client_wrapped_keys, target_principal_id,
@@ -602,7 +598,7 @@ storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch
         ProtocolErrorCode::NotFound, "active target member not found in chat");
   }
   if (target.value->role == shared::identity::ChatRole::Owner ||
-      chat_role_rank(actor.value->role) <= chat_role_rank(target.value->role)) {
+      role_rank(actor.value->role) <= role_rank(target.value->role)) {
     return storage::StorageResult<uint64_t>::failure(
         ProtocolErrorCode::Forbidden, "insufficient role hierarchy to kick target member");
   }
@@ -767,6 +763,12 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::set_member_
     return storage::StorageResult<storage::ChatMemberRecord>::failure(
         ProtocolErrorCode::Forbidden, "actor lacks ManageRoles permission");
   }
+  // Enforce single-Owner invariant: Owner role cannot be granted via set_member_role().
+  if (new_role == shared::identity::ChatRole::Owner) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::Forbidden,
+        "cannot assign Owner role via set_member_role; use transfer_ownership instead");
+  }
   const auto parsed_target = PrefixedUuidV7::parse(target_principal_id);
   if (!parsed_target.has_value() ||
       !shared::identity::is_role_allowed_for_principal(parsed_target->prefix(), new_role)) {
@@ -778,19 +780,11 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::set_member_
     return storage::StorageResult<storage::ChatMemberRecord>::failure(
         ProtocolErrorCode::NotFound, "active target member not found");
   }
-  if (target.value->role == shared::identity::ChatRole::Owner &&
-      new_role != shared::identity::ChatRole::Owner) {
-    const auto active = store_.list_active_chat_members(chat_id);
-    size_t owner_count = 0;
-    if (active.ok()) {
-      for (const auto& m : *active.value) {
-        if (m.role == shared::identity::ChatRole::Owner) ++owner_count;
-      }
-    }
-    if (owner_count <= 1U) {
-      return storage::StorageResult<storage::ChatMemberRecord>::failure(
-          ProtocolErrorCode::Forbidden, "cannot demote the sole active owner");
-    }
+  if (target.value->role == shared::identity::ChatRole::Owner ||
+      role_rank(actor.value->role) <= role_rank(target.value->role)) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::Forbidden,
+        "cannot alter role of Owner or member with equal/higher rank");
   }
 
   target.value->role = new_role;
@@ -831,9 +825,9 @@ storage::StorageStatus TrackAChatService::rename_chat(std::string_view chat_id,
   }
   const auto actor = store_.find_chat_member(chat_id, actor_user_id);
   if (!actor.ok() || actor.value->join_state != "active" ||
-      !has_permission(actor.value->permission_mask, PermissionBit::UpdateAnnouncement)) {
+      !has_permission(actor.value->permission_mask, PermissionBit::ManageChatProfile)) {
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
-                                         "actor lacks UpdateAnnouncement permission to rename chat");
+                                         "actor lacks ManageChatProfile permission to rename chat");
   }
   const auto st = store_.rename_chat(chat_id, new_title);
   if (st.ok()) {
@@ -894,16 +888,16 @@ storage::StorageStatus TrackAChatService::mute_member(std::string_view chat_id,
   }
   const auto actor = store_.find_chat_member(chat_id, actor_user_id);
   if (!actor.ok() || actor.value->join_state != "active" ||
-      !has_permission(actor.value->permission_mask, PermissionBit::KickMembers)) {
+      !has_permission(actor.value->permission_mask, PermissionBit::MuteMembers)) {
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
-                                         "actor lacks moderation permission to mute members");
+                                         "actor lacks MuteMembers permission to mute members");
   }
   const auto target = store_.find_chat_member(chat_id, target_principal_id);
   if (!target.ok() || target.value->join_state != "active") {
     return storage::StorageStatus::error(ProtocolErrorCode::NotFound,
                                          "target active member not found");
   }
-  if (static_cast<uint8_t>(actor.value->role) <= static_cast<uint8_t>(target.value->role)) {
+  if (role_rank(actor.value->role) <= role_rank(target.value->role)) {
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
                                          "cannot mute a member with equal or higher role");
   }
@@ -952,9 +946,9 @@ storage::StorageStatus TrackAChatService::set_chat_slow_mode(std::string_view ch
   }
   const auto actor = store_.find_chat_member(chat_id, actor_user_id);
   if (!actor.ok() || actor.value->join_state != "active" ||
-      !has_permission(actor.value->permission_mask, PermissionBit::UpdateAnnouncement)) {
+      !has_permission(actor.value->permission_mask, PermissionBit::ManageChatPolicy)) {
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
-                                         "actor lacks permission to configure chat slow mode");
+                                         "actor lacks ManageChatPolicy permission to configure chat slow mode");
   }
   const auto st = store_.update_chat_slow_mode(chat_id, max_msgs_per_min);
   if (st.ok()) {
@@ -986,8 +980,34 @@ storage::StorageResult<storage::ChatPolicyRecord> TrackAChatService::update_chat
         ProtocolErrorCode::Forbidden, "per-chat policies are not supported on direct chats");
   }
   const auto actor = store_.find_chat_member(chat_id, actor_user_id);
-  if (!actor.ok() || actor.value->join_state != "active" ||
-      !has_permission(actor.value->permission_mask, PermissionBit::UpdateAnnouncement)) {
+  if (!actor.ok() || actor.value->join_state != "active") {
+    return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+        ProtocolErrorCode::Forbidden, "actor is not an active chat member");
+  }
+  const bool touches_retention =
+      patch.retention_days_override.has_value() || patch.clear_retention_days_override;
+  const bool touches_other_policy =
+      patch.slow_mode_max_msgs_per_min.has_value() ||
+      patch.mention_all_daily_limit_override.has_value() ||
+      patch.clear_mention_all_daily_limit_override ||
+      patch.allow_guests_override.has_value() || patch.clear_allow_guests_override ||
+      patch.allow_media_upload.has_value() || patch.allow_member_invite.has_value() ||
+      patch.extra_policy_json.has_value();
+  if (touches_retention &&
+      !has_permission(actor.value->permission_mask, PermissionBit::ManageRetentionOverride)) {
+    return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+        ProtocolErrorCode::Forbidden,
+        "actor lacks ManageRetentionOverride permission to modify chat retention");
+  }
+  if (touches_other_policy &&
+      !has_permission(actor.value->permission_mask, PermissionBit::ManageChatPolicy)) {
+    return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+        ProtocolErrorCode::Forbidden,
+        "actor lacks ManageChatPolicy permission to update chat policy");
+  }
+  if (!touches_retention && !touches_other_policy &&
+      !has_permission(actor.value->permission_mask, PermissionBit::ManageChatPolicy) &&
+      !has_permission(actor.value->permission_mask, PermissionBit::ManageRetentionOverride)) {
     return storage::StorageResult<storage::ChatPolicyRecord>::failure(
         ProtocolErrorCode::Forbidden, "actor lacks permission to update chat policy");
   }
@@ -1280,6 +1300,18 @@ storage::StorageResult<std::vector<std::string>> TrackAChatService::list_blocked
         ProtocolErrorCode::Forbidden, "block list requires a registered u_<uuidv7> user");
   }
   return store_.list_blocked_users(blocker_user_id);
+}
+
+bool TrackAChatService::is_blocked_between(std::string_view user_a, std::string_view user_b) {
+  if (user_a.empty() || user_b.empty() || user_a == user_b) {
+    return false;
+  }
+  const auto blk1 = store_.is_user_blocked(user_a, user_b);
+  if (blk1.ok() && *blk1.value) {
+    return true;
+  }
+  const auto blk2 = store_.is_user_blocked(user_b, user_a);
+  return blk2.ok() && *blk2.value;
 }
 
 }  // namespace teleneko::server::track_a

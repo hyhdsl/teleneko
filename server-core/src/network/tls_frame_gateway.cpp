@@ -329,6 +329,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         stream_(std::move(socket), ssl_ctx),
         io_timer_(strand_),
         flush_wait_timer_(strand_),
+        guest_expiry_timer_(strand_),
         store_(store),
         auth_svc_(auth_svc),
         track_a_(track_a),
@@ -362,12 +363,17 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         asio::detached);
   }
 
-  // Thread-safe async push onto this session's TLS 1.3 stream (used by Track B relay).
+  // Thread-safe async push onto this session's TLS 1.3 stream (used by Track A/B pushes).
+  // Drops pushes immediately once a guest lease has expired (zero grace period).
   void enqueue_push(FrameTrack track, FrameMsgType msg_type, uint16_t flags,
                     std::vector<uint8_t> payload) {
     auto self = shared_from_this();
     auto wire = pack_wire_frame(track, msg_type, flags, payload);
     asio::post(strand_, [self, frame = std::move(wire)]() mutable {
+      if (self->is_guest_expired_on_strand(now_utc_ms())) {
+        self->evict_expired_guest_on_strand();
+        return;
+      }
       self->queue_write_on_strand(std::move(frame));
     });
   }
@@ -379,6 +385,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       self->closed_ = true;
       self->io_timer_.cancel();
       self->flush_wait_timer_.cancel();
+      self->guest_expiry_timer_.cancel();
       self->write_queue_.clear();
       self->queued_bytes_ = 0;
       asio::error_code ec;
@@ -387,6 +394,38 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
   }
 
  private:
+  bool is_guest_expired_on_strand(int64_t now_ms) const noexcept {
+    return principal_.is_guest && guest_expires_at_ms_ > 0 && now_ms >= guest_expires_at_ms_;
+  }
+
+  // Hard-evicts an expired guest session on strand_ immediately (zero grace period).
+  void evict_expired_guest_on_strand() {
+    if (closed_) return;
+    closed_ = true;
+    io_timer_.cancel();
+    flush_wait_timer_.cancel();
+    guest_expiry_timer_.cancel();
+    write_queue_.clear();
+    queued_bytes_ = 0;
+    if (registered_in_online_registry_ && registry_) {
+      registry_->remove(this);
+      registered_in_online_registry_ = false;
+    }
+    asio::error_code close_ec;
+    stream_.lowest_layer().close(close_ec);
+  }
+
+  void arm_guest_expiry_timer(int64_t remaining_ms) {
+    const int64_t clamped_ms = std::max<int64_t>(0, remaining_ms);
+    guest_expiry_timer_.expires_after(std::chrono::milliseconds(clamped_ms));
+    std::weak_ptr<TlsClientSession> weak_self = shared_from_this();
+    guest_expiry_timer_.async_wait([weak_self](const asio::error_code& ec) {
+      if (ec == asio::error::operation_aborted) return;
+      if (auto locked = weak_self.lock()) {
+        locked->evict_expired_guest_on_strand();
+      }
+    });
+  }
   // Arms a deadline timer on strand_ that closes the underlying socket if I/O stalls.
   void arm_read_timeout(uint32_t seconds) {
     if (seconds == 0) {
@@ -693,6 +732,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         co_return false;
       }
       principal_ = auth::AuthenticatedPrincipal{lease_res.value->guest_id, {}, true};
+      guest_expires_at_ms_ = lease_res.value->expires_at_ms;
       const auto pol = store_.get_policy();
       teleneko::proto::control::GuestLeaseResponse resp;
       resp.set_guest_id(lease_res.value->guest_id);
@@ -719,6 +759,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         registry_->add(principal_.principal_id, principal_.device_id, shared_from_this());
         registered_in_online_registry_ = true;
       }
+      arm_guest_expiry_timer(guest_expires_at_ms_ - now);
       co_return true;
     }
 
@@ -891,6 +932,14 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
           break;
         }
         const int64_t dispatch_now_ms = now_utc_ms();
+        // Enforce hard zero-grace-period eviction for expired guest leases.
+        if (is_guest_expired_on_strand(dispatch_now_ms)) {
+          const auto err = TrackIsolationRouter::make_error(
+              ProtocolErrorCode::GuestLeaseExpired, "guest lease expired", true, hdr.request_id);
+          queue_write_on_strand(
+              pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
+          break;
+        }
         // Enforce per-principal burst rate limit on Track A message sends and emoji reactions.
         if (msg_rate_limiter_ &&
             (hdr.msg_type == FrameMsgType::TrackASendMessage ||
@@ -1010,6 +1059,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       }
     }
     cancel_read_timeout();
+    guest_expiry_timer_.cancel();
 
     // Flush any queued terminal ControlError / ControlAck frame before closing the TLS stream.
     co_await flush_writes_before_close();
@@ -1031,6 +1081,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
   asio::ssl::stream<asio::ip::tcp::socket> stream_;
   asio::steady_timer io_timer_;
   asio::steady_timer flush_wait_timer_;
+  asio::steady_timer guest_expiry_timer_;
   storage::ITrackAStore& store_;
   auth::AuthenticationService& auth_svc_;
   track_a::TrackAChatService& track_a_;
@@ -1048,6 +1099,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
   std::string remote_ip_;
 
   auth::AuthenticatedPrincipal principal_;
+  int64_t guest_expires_at_ms_ = 0;
   std::optional<track_b::DeviceEndpointKey> registered_track_b_endpoint_;
   bool registered_in_online_registry_ = false;
   std::deque<std::vector<uint8_t>> write_queue_;
