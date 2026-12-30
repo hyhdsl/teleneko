@@ -447,7 +447,7 @@ TEST(CoreDeepConcurrencyTest, CasMediaConcurrentDedupRecallRetentionAndGcRace) {
     for (size_t i = 0; i < 6; ++i) {
       workers.emplace_back([&, i]() {
         const auto res =
-            cas.store_encrypted_blob(shared_blob, "image/png", t0 + static_cast<int64_t>(i));
+            cas.store_encrypted_blob(shared_blob, "image/png", t0 + static_cast<int64_t>(i), owner_id);
         if (!res.ok()) {
           ++upload_errs;
           return;
@@ -466,7 +466,8 @@ TEST(CoreDeepConcurrencyTest, CasMediaConcurrentDedupRecallRetentionAndGcRace) {
 
   // Upload a second, unrelated blob that will ONLY be referenced by an expired non-recalled message.
   const std::vector<uint8_t> orphan_blob(2048, 0xA5);
-  const auto orphan_res = cas.store_encrypted_blob(orphan_blob, "application/octet-stream", t0);
+  const auto orphan_res =
+      cas.store_encrypted_blob(orphan_blob, "application/octet-stream", t0, owner_id);
   ASSERT_TRUE(orphan_res.ok());
 
   const auto shared_disk_path = media_dir / rel_paths[0];

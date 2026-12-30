@@ -180,6 +180,22 @@ if(TELENEKO_BUILD_SERVER AND TARGET teleneko_server_core)
       )
       add_dependencies(teleneko_core_resilience_tests teleneko-server)
       gtest_discover_tests(teleneko_core_resilience_tests)
+
+      add_executable(teleneko_batch2_storage_cas_tests
+        server/batch2_storage_cas_archive_tests.cpp
+      )
+      target_compile_definitions(teleneko_batch2_storage_cas_tests PRIVATE
+        TELENEKO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+      )
+      target_link_libraries(teleneko_batch2_storage_cas_tests
+        PRIVATE
+          teleneko_server_core
+          teleneko_client_core
+          teleneko_server_cli_lib
+          GTest::gtest_main
+          teleneko_project_options
+      )
+      gtest_discover_tests(teleneko_batch2_storage_cas_tests)
     endif()
   endif()
 endif()
