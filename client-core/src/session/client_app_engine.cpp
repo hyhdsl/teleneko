@@ -69,6 +69,12 @@ ClientAppEngine::~ClientAppEngine() {
   std::lock_guard<std::mutex> lock(state_mutex_);
   sodium_memzero(device_sign_seed_.data(), device_sign_seed_.size());
   sodium_memzero(device_dh_secret_.data(), device_dh_secret_.size());
+  for (auto& [cid, epochs] : chat_epoch_keys_) {
+    for (auto& [ep, key] : epochs) {
+      sodium_memzero(key.data(), key.size());
+    }
+  }
+  chat_epoch_keys_.clear();
   wipe_string(stored_creds_.resume_token);
 }
 

@@ -23,11 +23,23 @@ namespace {
 std::vector<uint8_t> build_epoch_wrap_aad(std::string_view chat_id,
                                           uint64_t epoch,
                                           std::string_view device_id) {
-  protocol::CanonicalSerializer ser("teleneko.v1.epoch_wrap.aad");
+  protocol::CanonicalSerializer ser("teleneko.v2.epoch_wrap.aad");
   ser.write_string(chat_id);
   ser.write_u64(epoch);
   ser.write_string(device_id);
   return ser.bytes();
+}
+
+/**
+ * @brief Builds a contributory 64-byte HKDF salt `eph_pub(32) || device_x25519_pub(32)`
+ *        binding both Diffie-Hellman public keys to defend against UKS attacks.
+ */
+std::array<uint8_t, 64> build_epoch_wrap_salt(std::span<const uint8_t> eph_pub,
+                                              std::span<const uint8_t> device_pub) {
+  std::array<uint8_t, 64> salt{};
+  std::copy(eph_pub.begin(), eph_pub.end(), salt.begin());
+  std::copy(device_pub.begin(), device_pub.end(), salt.begin() + 32);
+  return salt;
 }
 
 void append_u32_be(std::vector<uint8_t>& out, uint32_t v) {
@@ -83,9 +95,7 @@ std::optional<std::vector<uint8_t>> EpochKeyDistributor::seal_for_device(
   }
 
   const auto aad = build_epoch_wrap_aad(chat_id, epoch, device_id);
-  const std::string salt_str = "teleneko.v1.epoch_wrap";
-  const std::span<const uint8_t> salt(
-      reinterpret_cast<const uint8_t*>(salt_str.data()), salt_str.size());
+  const auto salt = build_epoch_wrap_salt(eph.public_key, device_x25519_pub);
   const auto wrap_key = hkdf_sha256(shared->span(), salt, aad, XChaCha20Poly1305Cipher::kKeyBytes);
   if (!wrap_key.has_value()) {
     return std::nullopt;
@@ -123,15 +133,17 @@ std::optional<SecureByteBuffer> EpochKeyDistributor::open_for_device(
   const auto ct = sealed_blob.subspan(
       X25519KeyPair::kKeyBytes + XChaCha20Poly1305Cipher::kNonceBytes);
 
+  const auto own_kp = X25519KeyPair::from_secret_key(device_x25519_secret.span());
+  if (!own_kp.has_value()) {
+    return std::nullopt;
+  }
   const auto shared = x25519_shared_secret(device_x25519_secret, eph_pub);
   if (!shared.has_value()) {
     return std::nullopt;
   }
 
   const auto aad = build_epoch_wrap_aad(chat_id, epoch, device_id);
-  const std::string salt_str = "teleneko.v1.epoch_wrap";
-  const std::span<const uint8_t> salt(
-      reinterpret_cast<const uint8_t*>(salt_str.data()), salt_str.size());
+  const auto salt = build_epoch_wrap_salt(eph_pub, own_kp->public_key);
   const auto wrap_key = hkdf_sha256(shared->span(), salt, aad, XChaCha20Poly1305Cipher::kKeyBytes);
   if (!wrap_key.has_value()) {
     return std::nullopt;

@@ -17,6 +17,8 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/merkle_hash_tree.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 
 namespace teleneko::server::storage {
@@ -1068,6 +1070,20 @@ StorageResult<uint64_t> SqliteTrackAStore::append_message(const TrackAMessageRec
     }
   }
 
+  // Bind the Merkle leaf hash to the exact allocated chat_seq when caller left it zero.
+  std::array<uint8_t, 32> leaf_hash = msg.merkle_leaf_hash;
+  if (std::all_of(leaf_hash.begin(), leaf_hash.end(), [](uint8_t b) { return b == 0; })) {
+    const auto canonical = shared::crypto::canonical_track_a_message_payload(
+        msg.chat_id, msg.message_id, msg.sender_id, msg.sender_device_id, msg.epoch,
+        msg.created_at_ms, msg.ciphertext, msg.content_nonce, msg.wrapped_dek_group,
+        msg.group_wrap_nonce, msg.wrapped_dek_audit, msg.audit_key_version,
+        msg.media_sha256_refs);
+    const auto digest = shared::crypto::sha256_digest(canonical);
+    leaf_hash = shared::crypto::MerkleHashTree::compute_leaf_hash(
+        msg.chat_id, next_seq, shared::crypto::MerkleLeafKind::TrackAMessage, msg.message_id,
+        digest, msg.sig_sender);
+  }
+
   {
     auto encode_mentions_json = [](const std::vector<std::string>& ids) -> std::string {
       std::string out = "[";
@@ -1109,7 +1125,7 @@ StorageResult<uint64_t> SqliteTrackAStore::append_message(const TrackAMessageRec
     bind_blob(ins.stmt, 12, msg.wrapped_dek_audit.data(), msg.wrapped_dek_audit.size());
     sqlite3_bind_int64(ins.stmt, 13, msg.audit_key_version);
     bind_blob(ins.stmt, 14, msg.sig_sender.data(), msg.sig_sender.size());
-    bind_blob(ins.stmt, 15, msg.merkle_leaf_hash.data(), msg.merkle_leaf_hash.size());
+    bind_blob(ins.stmt, 15, leaf_hash.data(), leaf_hash.size());
     if (msg.reply_to_message_id.has_value() && !msg.reply_to_message_id->empty()) {
       bind_text(ins.stmt, 16, *msg.reply_to_message_id);
     } else {

@@ -31,9 +31,17 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authentica
     const std::array<uint8_t, 32>& device_sign_pub,
     const std::array<uint8_t, 32>& device_dh_pub,
     int64_t now_ms) {
-  // 1. Lookup active registered user (avoid distinguishing missing user vs. wrong password).
+  // 1. Lookup active registered user (run a dummy Argon2id verification on missing/disabled
+  // accounts to equalize response latency and mitigate username enumeration timing side channels).
+  static const std::string kDummyArgon2idHash = []() {
+    auto h = TotpAuthenticator::hash_secret_argon2id("teleneko-dummy-timing-equalizer-v1");
+    return h.has_value() ? *h : std::string{};
+  }();
   const auto user_res = store_.find_user_by_username(username);
   if (!user_res.ok() || user_res.value->status != "active") {
+    if (!kDummyArgon2idHash.empty()) {
+      (void)TotpAuthenticator::verify_secret_argon2id(kDummyArgon2idHash, password);
+    }
     return storage::StorageResult<AuthenticatedPrincipal>::failure(
         ProtocolErrorCode::AuthenticationFailed, "invalid credentials");
   }

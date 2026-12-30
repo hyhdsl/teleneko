@@ -7,6 +7,11 @@
  * Whenever chat membership changes (e.g., kick or leave), the chat rotates to
  * `epoch + 1` with a fresh epoch chain key and immediately zeroizes the old
  * chain state in memory.
+ * @note Architectural note: `TrackAEpochState` provides an optional per-sender forward-secret
+ *       ratchet wrapper (Sender-Key style). Multi-device interactive clients (`ClientAppEngine`)
+ *       intentionally use per-epoch symmetric keys directly with `DualKeyEnvelope` so newly
+ *       synced devices can decrypt out-of-order historical messages within an epoch, while
+ *       relying on membership-triggered epoch rotation for post-removal secrecy.
  */
 
 #pragma once

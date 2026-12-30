@@ -280,27 +280,29 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
     }
   }
 
-  // Auto-populate Merkle leaf hash deterministically when caller leaves it all-zero.
+  // Leave merkle_leaf_hash zeroed when not explicitly pre-supplied so store_.append_message()
+  // binds the Merkle leaf atomically to the real allocated chat_seq inside its DB transaction.
   storage::TrackAMessageRecord persisted_msg = msg;
   if (!dedup_mentions.empty()) {
     persisted_msg.mentioned_principal_ids = std::move(dedup_mentions);
   }
-  const bool leaf_is_zero = std::all_of(
+  const bool leaf_was_zero = std::all_of(
       persisted_msg.merkle_leaf_hash.begin(), persisted_msg.merkle_leaf_hash.end(),
       [](uint8_t b) { return b == 0; });
-  if (leaf_is_zero) {
-    const auto canonical_digest = shared::crypto::sha256_digest(canonical_msg);
-    persisted_msg.merkle_leaf_hash = shared::crypto::MerkleHashTree::compute_leaf_hash(
-        persisted_msg.chat_id, 0, shared::crypto::MerkleLeafKind::TrackAMessage,
-        persisted_msg.message_id, canonical_digest, persisted_msg.sig_sender);
-  }
 
   auto seq_res = store_.append_message(persisted_msg);
   if (!seq_res.ok()) {
     return seq_res;
   }
   if (out_leaf_hash != nullptr) {
-    *out_leaf_hash = persisted_msg.merkle_leaf_hash;
+    if (leaf_was_zero) {
+      const auto canonical_digest = shared::crypto::sha256_digest(canonical_msg);
+      *out_leaf_hash = shared::crypto::MerkleHashTree::compute_leaf_hash(
+          persisted_msg.chat_id, *seq_res.value, shared::crypto::MerkleLeafKind::TrackAMessage,
+          persisted_msg.message_id, canonical_digest, persisted_msg.sig_sender);
+    } else {
+      *out_leaf_hash = persisted_msg.merkle_leaf_hash;
+    }
   }
 
   for (const auto& sha : persisted_msg.media_sha256_refs) {
