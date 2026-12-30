@@ -437,6 +437,38 @@ TEST(CoreHardeningTest, ControlPlaneBearerAuthAndAuditChainContinuityAndTotpKekA
             std::to_string(init_body.size()) + "\r\n\r\n" + init_body);
     EXPECT_EQ(r_mcp_valid.status_code, 200);
 
+    // HTTP transport hardening checks:
+    // (a) Duplicate or malformed Content-Length -> 400 Bad Request
+    const auto r_bad_cl = send_http_request(
+        m_port,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer only-mcp-secret\r\n"
+        "Content-Length: 10abc\r\n\r\n0123456789");
+    EXPECT_EQ(r_bad_cl.status_code, 400);
+
+    const auto r_dup_cl = send_http_request(
+        m_port,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer only-mcp-secret\r\n"
+        "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}");
+    EXPECT_EQ(r_dup_cl.status_code, 400);
+
+    // (b) Transfer-Encoding: chunked -> 501 Not Implemented
+    const auto r_te = send_http_request(
+        m_port,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer only-mcp-secret\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    EXPECT_EQ(r_te.status_code, 501);
+
+    // (c) Oversized HTTP headers (>16 KiB) -> 431 Request Header Fields Too Large
+    const std::string huge_hdr(18000U, 'A');
+    const auto r_huge = send_http_request(
+        m_port, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: " + huge_hdr + "\r\n\r\n");
+    EXPECT_EQ(r_huge.status_code, 431);
+
+    // (d) Unsafe X-Request-Id characters are replaced with a generated safe ID (no injection)
+    const auto r_san = send_http_request(
+        m_port, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Request-Id: bad id/..\r\n\r\n");
+    EXPECT_EQ(r_san.status_code, 200);
+
     asio::post(io_mcp_only, [&m_srv]() { m_srv.stop(); });
     io_mcp_only.stop();
     m_thr.join();

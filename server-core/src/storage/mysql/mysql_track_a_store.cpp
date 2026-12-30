@@ -156,6 +156,14 @@ bool MysqlTrackAStore::connect_unlocked() {
   if (cfg_.require_tls || !cfg_.ssl_ca_pem.empty() || !cfg_.ssl_cert_pem.empty()) {
     my_bool enforce = 1;
     mysql_optionsv(conn_, MYSQL_OPT_SSL_ENFORCE, &enforce);
+    // Enforce modern TLS floor (TLS 1.2 / 1.3) to block legacy TLS 1.0/1.1 downgrades.
+#if defined(MARIADB_VERSION_ID)
+    const char* tls_versions = "TLSv1.2,TLSv1.3";
+    mysql_optionsv(conn_, MARIADB_OPT_TLS_VERSION, tls_versions);
+#else
+    const char* tls_versions = "TLSv1.2,TLSv1.3";
+    mysql_options(conn_, MYSQL_OPT_TLS_VERSION, tls_versions);
+#endif
   }
   if (!cfg_.ssl_ca_pem.empty()) {
     mysql_optionsv(conn_, MYSQL_OPT_SSL_CA, cfg_.ssl_ca_pem.c_str());
