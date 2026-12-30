@@ -804,6 +804,7 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
                       default_permission_mask(ChatRole::Owner), 1, "active", {}, now + 800})
                   .ok());
 
+  const auto conc_audit_policy = reloaded_pol.value->effective_audit_policy();
   std::mutex mysql_seq_mu;
   std::vector<uint64_t> mysql_seqs;
   std::atomic<int> mysql_send_errs{0};
@@ -820,12 +821,22 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
           cm.sender_id = admin_id;
           cm.epoch = 1;
           cm.created_at_ms = now + 1000 + t * 100 + j;
-          cm.ciphertext = {0x01, 0x02};
-          cm.content_nonce.assign(24, 0x11);
-          cm.wrapped_dek_group.assign(48, 0x22);
-          cm.group_wrap_nonce.assign(24, 0x33);
-          cm.wrapped_dek_audit.assign(92, 0x44);
-          cm.audit_key_version = 1;
+          const std::string cm_pt = "mysql-conc-" + std::to_string(t) + "-" + std::to_string(j);
+          const auto cm_env = seal_dual_key_envelope(
+              DualKeyEnvelopeContext{conc_chat_id, cm.message_id, 1, 2},
+              std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cm_pt.data()), cm_pt.size()),
+              group_key.span(), conc_audit_policy);
+          if (!cm_env.has_value()) {
+            ++mysql_send_errs;
+            continue;
+          }
+          cm.ciphertext = cm_env->ciphertext;
+          cm.content_nonce.assign(cm_env->content_nonce.begin(), cm_env->content_nonce.end());
+          cm.wrapped_dek_group = cm_env->wrapped_dek_group;
+          cm.group_wrap_nonce.assign(cm_env->group_wrap_nonce.begin(),
+                                     cm_env->group_wrap_nonce.end());
+          cm.wrapped_dek_audit = cm_env->wrapped_dek_audit;
+          cm.audit_key_version = 2;
           const auto pre = teleneko::shared::crypto::canonical_track_a_message_payload(
               cm.chat_id, cm.message_id, cm.sender_id, cm.sender_device_id, cm.epoch,
               cm.created_at_ms, cm.ciphertext, cm.content_nonce, cm.wrapped_dek_group,
