@@ -56,7 +56,6 @@ else()
     target_link_options(teleneko_project_options INTERFACE
       -fsanitize=address,undefined -fno-omit-frame-pointer)
   elseif(TELENEKO_ENABLE_TSAN)
-    target_compile_definitions(teleneko_project_options INTERFACE ASIO_DISABLE_FENCED_BLOCK)
     target_compile_options(teleneko_project_options INTERFACE
       -fsanitize=thread -fno-omit-frame-pointer -Wno-tsan -Wno-mismatched-new-delete)
     target_link_options(teleneko_project_options INTERFACE
