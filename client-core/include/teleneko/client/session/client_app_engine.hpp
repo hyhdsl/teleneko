@@ -462,6 +462,15 @@ class ClientAppEngine {
                                     std::chrono::milliseconds timeout = kDefaultRpcTimeout);
 
   /**
+   * @brief Re-seals the locally held Track A current epoch key to all of caller's active devices
+   *        and uploads the opaque bundle via `TrackADistributeEpochKeys` so newly enrolled devices
+   *        can decrypt/send in existing chats without server-side plaintext key exposure.
+   */
+  EngineResult<uint32_t> sync_epoch_keys_to_own_devices(
+      const std::string& chat_id,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
    * @brief Leaves a Track A chat voluntarily.
    */
   EngineResult<EmptyOk> leave_chat(const std::string& chat_id,
@@ -894,6 +903,12 @@ class ClientAppEngine {
   storage::CachedTrackAMessage decode_sync_item_locked(const void* proto_sync_item) const;
   void prefetch_sender_device_keys(const std::vector<std::pair<std::string, std::string>>& pairs,
                                    std::chrono::milliseconds timeout);
+  std::optional<std::unordered_map<std::string, std::vector<uint8_t>>> seal_epoch_key_for_users(
+      const std::string& chat_id,
+      uint64_t epoch,
+      std::span<const uint8_t> epoch_key,
+      const std::vector<std::string>& user_ids,
+      std::chrono::milliseconds timeout);
   EngineResult<EvtResponseFrame> send_rpc_frame(
       shared::protocol::FrameTrack track,
       shared::protocol::FrameMsgType msg_type,

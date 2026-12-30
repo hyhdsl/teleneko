@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "teleneko/server/storage/repository_interfaces.hpp"
@@ -122,11 +123,15 @@ class TrackAChatService {
    * @param now_ms               Action timestamp (UTC epoch ms).
    * @return New incremented chat epoch on success.
    */
+  /// @brief Opaque client-sealed epoch key bundles keyed by `principal_id` (`u_*` or `g_*`).
+  using ClientWrappedEpochKeyMap = std::unordered_map<std::string, std::vector<uint8_t>>;
+
   storage::StorageResult<uint64_t> kick_member_and_rotate_epoch(
       std::string_view chat_id,
       std::string_view actor_user_id,
       std::string_view target_principal_id,
-      int64_t now_ms);
+      int64_t now_ms,
+      const ClientWrappedEpochKeyMap* client_wrapped_keys = nullptr);
 
   /**
    * @brief Verifies an Ed25519 signature against an active (non-revoked) registered device's signing key.
@@ -221,7 +226,9 @@ class TrackAChatService {
       std::string_view title,
       const std::vector<std::string>& initial_member_ids,
       int64_t now_ms,
-      bool* out_already_existed = nullptr);
+      bool* out_already_existed = nullptr,
+      std::string_view client_chat_id = {},
+      const ClientWrappedEpochKeyMap* client_wrapped_keys = nullptr);
 
   /// @brief Allows an active member to leave @p chat_id voluntarily and rotates `current_epoch`.
   ///
@@ -248,6 +255,16 @@ class TrackAChatService {
       std::string_view actor_user_id,
       std::string_view target_principal_id,
       shared::identity::ChatRole role,
+      int64_t now_ms,
+      const ClientWrappedEpochKeyMap* client_wrapped_keys = nullptr);
+
+  /// @brief Persists client-sealed opaque epoch key bundles for an existing chat epoch
+  ///        (e.g., syncing newly enrolled own devices without server plaintext exposure).
+  storage::StorageResult<uint32_t> distribute_epoch_keys(
+      std::string_view chat_id,
+      std::string_view actor_user_id,
+      uint64_t epoch,
+      const ClientWrappedEpochKeyMap& member_keys,
       int64_t now_ms);
 
   /// @brief Updates the signed chat announcement banner (requires `UpdateAnnouncement` permission).
@@ -474,11 +491,19 @@ class TrackAChatService {
   }
 
  private:
-  /// @brief Generates a fresh 256-bit epoch key and seals it to every active registered member's devices.
+  /// @brief Generates a fresh 256-bit epoch key and seals it to every active member's devices/guest DH key.
   size_t seal_fresh_epoch_key_for_active_members(
       std::string_view chat_id,
       uint64_t epoch,
       int64_t now_ms,
+      std::string_view capture_principal_id = {},
+      std::vector<uint8_t>* captured_bundle = nullptr);
+
+  /// @brief Persists client-sealed opaque epoch key bundles verbatim (server never sees plaintext epoch key).
+  size_t apply_client_wrapped_epoch_keys(
+      std::string_view chat_id,
+      int64_t now_ms,
+      const ClientWrappedEpochKeyMap& client_wrapped_keys,
       std::string_view capture_principal_id = {},
       std::vector<uint8_t>* captured_bundle = nullptr);
 

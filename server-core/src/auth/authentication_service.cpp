@@ -155,7 +155,8 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authentica
 storage::StorageResult<storage::GuestLeaseRecord> AuthenticationService::issue_guest_lease(
     std::string_view display_name,
     const std::array<uint8_t, 32>& ephemeral_ed25519_pub,
-    int64_t now_ms) {
+    int64_t now_ms,
+    std::optional<std::array<uint8_t, 32>> ephemeral_x25519_pub) {
   // Enforce tenant policy gate before issuing any Track A guest lease.
   const auto pol = store_.get_policy();
   if (!pol.ok() || !pol.value->guest_enabled) {
@@ -167,6 +168,7 @@ storage::StorageResult<storage::GuestLeaseRecord> AuthenticationService::issue_g
   lease.guest_id = PrefixedUuidV7::generate(EntityPrefix::Guest).str();
   lease.display_name = display_name.empty() ? "guest" : std::string(display_name);
   lease.ephemeral_ed25519_pub = ephemeral_ed25519_pub;
+  lease.ephemeral_x25519_pub = ephemeral_x25519_pub;
   lease.issued_at_ms = now_ms;
   lease.expires_at_ms = now_ms + static_cast<int64_t>(pol.value->guest_ttl_sec) * 1000LL;
 

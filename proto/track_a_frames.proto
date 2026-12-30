@@ -157,10 +157,18 @@ message ListMembersResponse {
   repeated ChatMemberItem members = 2;
 }
 
+// Client-sealed opaque per-member epoch key bundle (server never sees plaintext epoch key).
+message MemberWrappedEpochKey {
+  string principal_id = 1;                  // u_<uuidv7> or g_<uuidv7>
+  bytes wrapped_epoch_key_for_devices = 2;  // EpochKeyDistributor binary bundle
+}
+
 message CreateChatRequest {
   string chat_type = 1;          // direct | group | public_channel | private_room
   string title = 2;
   repeated string initial_member_ids = 3;
+  repeated MemberWrappedEpochKey client_wrapped_epoch_keys = 4; // Optional client-sealed epoch 1 keys
+  string client_chat_id = 5;     // Optional client-generated c_<uuidv7> paired with client_wrapped_epoch_keys
 }
 
 message CreateChatResponse {
@@ -174,6 +182,7 @@ message InviteMemberRequest {
   string chat_id = 1;            // c_<uuidv7>
   string target_principal_id = 2;// u_<uuidv7> or g_<uuidv7>
   string role = 3;               // member | moderator | admin | guest
+  repeated MemberWrappedEpochKey client_wrapped_epoch_keys = 4; // Optional client-sealed next-epoch keys
 }
 
 message InviteMemberResponse {
@@ -185,6 +194,7 @@ message InviteMemberResponse {
 message KickMemberRequest {
   string chat_id = 1;            // c_<uuidv7>
   string target_principal_id = 2;// u_<uuidv7> or g_<uuidv7>
+  repeated MemberWrappedEpochKey client_wrapped_epoch_keys = 3; // Optional client-sealed next-epoch keys
 }
 
 message EpochRotateEvent {
@@ -373,4 +383,18 @@ message JoinPublicChatResponse {
   string chat_id = 1;                                    // c_<uuidv7>
   uint64 current_epoch = 2;
   string assigned_role = 3;
+}
+
+// Distribute client-sealed opaque epoch key bundles for an existing chat epoch
+// (e.g., an already-authorized device sharing current epoch keys with a newly enrolled own device).
+message DistributeEpochKeysRequest {
+  string chat_id = 1;                                    // c_<uuidv7>
+  uint64 epoch = 2;                                      // Must match chat.current_epoch
+  repeated MemberWrappedEpochKey member_keys = 3;        // Opaque per-member bundles
+}
+
+message DistributeEpochKeysResponse {
+  string chat_id = 1;                                    // c_<uuidv7>
+  uint64 epoch = 2;
+  uint32 updated_members = 3;
 }

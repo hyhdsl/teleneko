@@ -302,7 +302,8 @@ EngineResult<EvtResponseFrame> ClientAppEngine::send_rpc_frame(
 bool ClientAppEngine::install_wrapped_epoch_key_locked(const std::string& chat_id,
                                                        uint64_t epoch,
                                                        std::span<const uint8_t> wrapped_bundle) {
-  if (wrapped_bundle.empty() || device_id_.empty() || !device_keys_initialized_) {
+  const std::string slot_id = is_guest_ ? user_id_ : device_id_;
+  if (wrapped_bundle.empty() || slot_id.empty() || !device_keys_initialized_) {
     return false;
   }
   const auto entries = EpochKeyDistributor::decode_device_key_bundle(wrapped_bundle);
@@ -312,9 +313,9 @@ bool ClientAppEngine::install_wrapped_epoch_key_locked(const std::string& chat_i
   std::memcpy(dh_sk.data(), device_dh_secret_.data(), device_dh_secret_.size());
 
   for (const auto& entry : *entries) {
-    if (entry.device_id != device_id_) continue;
+    if (entry.device_id != slot_id) continue;
     const auto opened = EpochKeyDistributor::open_for_device(
-        chat_id, epoch, device_id_, entry.sealed_blob, dh_sk);
+        chat_id, epoch, slot_id, entry.sealed_blob, dh_sk);
     if (!opened.has_value() || opened->size() != 32U) continue;
     std::array<uint8_t, 32> key{};
     std::memcpy(key.data(), opened->data(), 32U);
@@ -720,6 +721,46 @@ EngineResult<std::vector<ChatSummaryView>> ClientAppEngine::refresh_chats(
   return EngineResult<std::vector<ChatSummaryView>>::success(std::move(list));
 }
 
+std::optional<std::unordered_map<std::string, std::vector<uint8_t>>>
+ClientAppEngine::seal_epoch_key_for_users(const std::string& chat_id,
+                                          uint64_t epoch,
+                                          std::span<const uint8_t> epoch_key,
+                                          const std::vector<std::string>& user_ids,
+                                          std::chrono::milliseconds timeout) {
+  if (epoch_key.size() != EpochKeyDistributor::kEpochKeyBytes || user_ids.empty()) {
+    return std::nullopt;
+  }
+  std::unordered_set<std::string> unique_uids;
+  for (const auto& uid : user_ids) {
+    const auto parsed = PrefixedUuidV7::parse(uid);
+    if (!parsed.has_value() || !parsed->is_registered_user()) {
+      // Guest ephemeral X25519 keys are server-scoped; let server seal mixed guest groups.
+      return std::nullopt;
+    }
+    unique_uids.insert(uid);
+  }
+
+  std::unordered_map<std::string, std::vector<uint8_t>> bundles;
+  for (const auto& uid : unique_uids) {
+    const auto dir = lookup_user_devices(uid, "", timeout);
+    if (!dir.ok || dir.value->devices.empty()) {
+      return std::nullopt;
+    }
+    std::vector<shared::crypto::DeviceWrappedEpochKey> wrapped;
+    wrapped.reserve(dir.value->devices.size());
+    for (const auto& dev : dir.value->devices) {
+      const auto sealed = EpochKeyDistributor::seal_for_device(
+          chat_id, epoch, dev.device_id, epoch_key, dev.dh_x25519_pub);
+      if (!sealed.has_value()) {
+        return std::nullopt;
+      }
+      wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{dev.device_id, *sealed});
+    }
+    bundles.emplace(uid, EpochKeyDistributor::encode_device_key_bundle(wrapped));
+  }
+  return bundles;
+}
+
 EngineResult<std::string> ClientAppEngine::create_chat(
     const std::string& chat_type,
     const std::string& title,
@@ -731,6 +772,33 @@ EngineResult<std::string> ClientAppEngine::create_chat(
   for (const auto& mid : initial_member_ids) {
     req.add_initial_member_ids(mid);
   }
+
+  // Client-driven E2EE epoch 1 key generation: seal locally to all participating devices
+  // so the server never generates or observes the plaintext Track A epoch key.
+  std::string self_uid;
+  bool guest_mode = false;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    self_uid = user_id_;
+    guest_mode = is_guest_;
+  }
+  if (!guest_mode && !self_uid.empty()) {
+    const std::string client_chat_id = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+    const auto fresh_key = SecureByteBuffer::random(EpochKeyDistributor::kEpochKeyBytes);
+    std::vector<std::string> all_uids = initial_member_ids;
+    all_uids.push_back(self_uid);
+    if (const auto bundles = seal_epoch_key_for_users(
+            client_chat_id, 1U, fresh_key.span(), all_uids, timeout);
+        bundles.has_value()) {
+      req.set_client_chat_id(client_chat_id);
+      for (const auto& [pid, bundle] : *bundles) {
+        auto* entry = req.add_client_wrapped_epoch_keys();
+        entry->set_principal_id(pid);
+        entry->set_wrapped_epoch_key_for_devices(bundle.data(), bundle.size());
+      }
+    }
+  }
+
   const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackACreateChat,
                                   serialize_proto(req), timeout);
   if (!rpc.ok) {
@@ -825,6 +893,38 @@ EngineResult<EmptyOk> ClientAppEngine::invite_member(const std::string& chat_id,
   req.set_chat_id(chat_id);
   req.set_target_principal_id(target_principal_id);
   req.set_role(role);
+
+  // Attempt client-driven E2EE epoch key rotation so the server never sees the plaintext key.
+  uint64_t next_epoch = 0;
+  bool guest_mode = false;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    guest_mode = is_guest_;
+    if (const auto it = chats_.find(chat_id); it != chats_.end()) {
+      next_epoch = it->second.current_epoch + 1U;
+    }
+  }
+  if (!guest_mode && next_epoch > 1U) {
+    if (const auto members = list_members(chat_id, timeout); members.ok) {
+      std::vector<std::string> all_uids;
+      all_uids.reserve(members.value->size() + 1U);
+      for (const auto& m : *members.value) {
+        all_uids.push_back(m.principal_id);
+      }
+      all_uids.push_back(target_principal_id);
+      const auto fresh_key = SecureByteBuffer::random(EpochKeyDistributor::kEpochKeyBytes);
+      if (const auto bundles = seal_epoch_key_for_users(
+              chat_id, next_epoch, fresh_key.span(), all_uids, timeout);
+          bundles.has_value()) {
+        for (const auto& [pid, bundle] : *bundles) {
+          auto* entry = req.add_client_wrapped_epoch_keys();
+          entry->set_principal_id(pid);
+          entry->set_wrapped_epoch_key_for_devices(bundle.data(), bundle.size());
+        }
+      }
+    }
+  }
+
   const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAInviteMember,
                                   serialize_proto(req), timeout);
   if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
@@ -838,11 +938,98 @@ EngineResult<EmptyOk> ClientAppEngine::kick_member(const std::string& chat_id,
   teleneko::proto::track_a::KickMemberRequest req;
   req.set_chat_id(chat_id);
   req.set_target_principal_id(target_principal_id);
+
+  // Attempt client-driven E2EE epoch rotation for all remaining members (zero-plaintext server).
+  uint64_t next_epoch = 0;
+  bool guest_mode = false;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    guest_mode = is_guest_;
+    if (const auto it = chats_.find(chat_id); it != chats_.end()) {
+      next_epoch = it->second.current_epoch + 1U;
+    }
+  }
+  if (!guest_mode && next_epoch > 1U) {
+    if (const auto members = list_members(chat_id, timeout); members.ok) {
+      std::vector<std::string> remaining_uids;
+      for (const auto& m : *members.value) {
+        if (m.principal_id != target_principal_id) {
+          remaining_uids.push_back(m.principal_id);
+        }
+      }
+      const auto fresh_key = SecureByteBuffer::random(EpochKeyDistributor::kEpochKeyBytes);
+      if (const auto bundles = seal_epoch_key_for_users(
+              chat_id, next_epoch, fresh_key.span(), remaining_uids, timeout);
+          bundles.has_value()) {
+        for (const auto& [pid, bundle] : *bundles) {
+          auto* entry = req.add_client_wrapped_epoch_keys();
+          entry->set_principal_id(pid);
+          entry->set_wrapped_epoch_key_for_devices(bundle.data(), bundle.size());
+        }
+      }
+    }
+  }
+
   const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAKickMember,
                                   serialize_proto(req), timeout);
   if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
   (void)refresh_chats(timeout);
   return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<uint32_t> ClientAppEngine::sync_epoch_keys_to_own_devices(
+    const std::string& chat_id,
+    std::chrono::milliseconds timeout) {
+  std::string self_uid;
+  uint64_t current_epoch = 0;
+  std::array<uint8_t, 32> epoch_key{};
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!authenticated_ || is_guest_ || user_id_.empty()) {
+      return EngineResult<uint32_t>::failure(ProtocolErrorCode::Forbidden,
+                                             "registered user authentication required");
+    }
+    const auto cit = chats_.find(chat_id);
+    if (cit == chats_.end()) {
+      return EngineResult<uint32_t>::failure(ProtocolErrorCode::NotFound,
+                                             "chat not found in local state");
+    }
+    current_epoch = cit->second.current_epoch;
+    const auto key_opt = lookup_epoch_key_locked(chat_id, current_epoch);
+    if (!key_opt.has_value()) {
+      return EngineResult<uint32_t>::failure(ProtocolErrorCode::NotFound,
+                                             "local device does not hold current epoch key");
+    }
+    self_uid = user_id_;
+    epoch_key = *key_opt;
+  }
+
+  const auto bundles = seal_epoch_key_for_users(chat_id, current_epoch, epoch_key, {self_uid},
+                                                timeout);
+  sodium_memzero(epoch_key.data(), epoch_key.size());
+  if (!bundles.has_value() || bundles->empty()) {
+    return EngineResult<uint32_t>::failure(ProtocolErrorCode::InternalError,
+                                           "failed to seal epoch key to own active devices");
+  }
+
+  teleneko::proto::track_a::DistributeEpochKeysRequest req;
+  req.set_chat_id(chat_id);
+  req.set_epoch(current_epoch);
+  for (const auto& [pid, bundle] : *bundles) {
+    auto* entry = req.add_member_keys();
+    entry->set_principal_id(pid);
+    entry->set_wrapped_epoch_key_for_devices(bundle.data(), bundle.size());
+  }
+
+  const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackADistributeEpochKeys,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<uint32_t>::failure(rpc.code, rpc.error);
+  teleneko::proto::track_a::DistributeEpochKeysResponse resp;
+  if (!parse_proto(rpc.value->payload, resp)) {
+    return EngineResult<uint32_t>::failure(ProtocolErrorCode::BadFrameHeader,
+                                           "malformed DistributeEpochKeysResponse");
+  }
+  return EngineResult<uint32_t>::success(resp.updated_members());
 }
 
 EngineResult<EmptyOk> ClientAppEngine::leave_chat(const std::string& chat_id,

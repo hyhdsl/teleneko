@@ -146,6 +146,7 @@ struct GuestLeaseRecord {
   int64_t issued_at_ms = 0;                         ///< Lease issuance timestamp (UTC epoch ms).
   int64_t expires_at_ms = 0;                        ///< Lease expiration timestamp (UTC epoch ms).
   std::optional<int64_t> revoked_at_ms;             ///< Early revocation timestamp if explicitly revoked.
+  std::optional<std::array<uint8_t, 32>> ephemeral_x25519_pub; ///< Optional 32-byte ephemeral X25519 pubkey for Track A epoch key sealing.
 };
 
 /**

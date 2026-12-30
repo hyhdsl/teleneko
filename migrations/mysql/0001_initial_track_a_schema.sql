@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS guest_leases (
   guest_id VARCHAR(40) PRIMARY KEY CHECK (guest_id LIKE 'g_%'),
   display_name VARCHAR(128) NOT NULL,
   ephemeral_ed25519_pub VARBINARY(32) NOT NULL,
+  ephemeral_x25519_pub VARBINARY(32) NULL,
   issued_at_ms BIGINT NOT NULL,
   expires_at_ms BIGINT NOT NULL,
   revoked_at_ms BIGINT NULL,

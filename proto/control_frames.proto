@@ -43,6 +43,7 @@ message LoginResponse {
 message GuestLeaseRequest {
   string display_name = 1;
   bytes ephemeral_ed25519_pub = 2;
+  bytes ephemeral_x25519_pub = 3; // Optional 32-byte ephemeral X25519 pubkey for Track A epoch key sealing
 }
 
 message GuestLeaseResponse {

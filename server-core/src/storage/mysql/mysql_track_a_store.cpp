@@ -605,13 +605,18 @@ StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_active_devices(s
 
 StorageStatus MysqlTrackAStore::upsert_guest_lease(const GuestLeaseRecord& gl) {
   std::lock_guard<std::mutex> lock(mutex_);
+  const std::string x_pub = gl.ephemeral_x25519_pub.has_value()
+                                ? quote_blob(gl.ephemeral_x25519_pub->data(),
+                                             gl.ephemeral_x25519_pub->size())
+                                : "NULL";
   const std::string sql =
-      "INSERT INTO guest_leases (guest_id, display_name, ephemeral_ed25519_pub, issued_at_ms, "
-      "expires_at_ms, revoked_at_ms) VALUES (" +
+      "INSERT INTO guest_leases (guest_id, display_name, ephemeral_ed25519_pub, "
+      "ephemeral_x25519_pub, issued_at_ms, expires_at_ms, revoked_at_ms) VALUES (" +
       quote_str_unlocked(gl.guest_id) + "," + quote_str_unlocked(gl.display_name) + "," +
       quote_blob(gl.ephemeral_ed25519_pub.data(), gl.ephemeral_ed25519_pub.size()) + "," +
-      std::to_string(gl.issued_at_ms) + "," + std::to_string(gl.expires_at_ms) +
-      ",NULL) ON DUPLICATE KEY UPDATE expires_at_ms=VALUES(expires_at_ms)";
+      x_pub + "," + std::to_string(gl.issued_at_ms) + "," + std::to_string(gl.expires_at_ms) +
+      ",NULL) ON DUPLICATE KEY UPDATE expires_at_ms=VALUES(expires_at_ms), "
+      "ephemeral_x25519_pub=COALESCE(VALUES(ephemeral_x25519_pub), ephemeral_x25519_pub)";
   return exec_unlocked(sql);
 }
 
@@ -619,7 +624,8 @@ StorageResult<GuestLeaseRecord> MysqlTrackAStore::find_valid_guest(std::string_v
   std::lock_guard<std::mutex> lock(mutex_);
   if (conn_ == nullptr) return StorageResult<GuestLeaseRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
-      "SELECT guest_id, display_name, ephemeral_ed25519_pub, issued_at_ms, expires_at_ms "
+      "SELECT guest_id, display_name, ephemeral_ed25519_pub, ephemeral_x25519_pub, "
+      "issued_at_ms, expires_at_ms "
       "FROM guest_leases WHERE guest_id=" + quote_str_unlocked(guest_id) +
       " AND revoked_at_ms IS NULL AND expires_at_ms > " + std::to_string(now_ms);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
@@ -633,8 +639,11 @@ StorageResult<GuestLeaseRecord> MysqlTrackAStore::find_valid_guest(std::string_v
   r.guest_id = field_str(row, lens, 0);
   r.display_name = field_str(row, lens, 1);
   r.ephemeral_ed25519_pub = field_fixed<32>(row, lens, 2);
-  r.issued_at_ms = field_i64(row, 3);
-  r.expires_at_ms = field_i64(row, 4);
+  if (row[3] != nullptr && lens[3] == 32) {
+    r.ephemeral_x25519_pub = field_fixed<32>(row, lens, 3);
+  }
+  r.issued_at_ms = field_i64(row, 4);
+  r.expires_at_ms = field_i64(row, 5);
   return StorageResult<GuestLeaseRecord>::success(std::move(r));
 }
 

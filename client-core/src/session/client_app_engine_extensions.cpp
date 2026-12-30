@@ -109,6 +109,7 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login_as_guest(
     ensure_device_keys_locked();
     req.set_display_name(display_name);
     req.set_ephemeral_ed25519_pub(device_sign_pub_.data(), device_sign_pub_.size());
+    req.set_ephemeral_x25519_pub(device_dh_pub_.data(), device_dh_pub_.size());
   }
 
   const auto rpc = send_rpc_frame(FrameTrack::Control, FrameMsgType::ControlGuestLeaseRequest,

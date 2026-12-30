@@ -600,17 +600,24 @@ StorageStatus SqliteTrackAStore::upsert_guest_lease(const GuestLeaseRecord& gl) 
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
   const char* sql =
-      "INSERT INTO guest_leases (guest_id, display_name, ephemeral_ed25519_pub, issued_at_ms, "
-      "expires_at_ms, revoked_at_ms) VALUES (?, ?, ?, ?, ?, NULL) "
-      "ON CONFLICT(guest_id) DO UPDATE SET expires_at_ms=excluded.expires_at_ms";
+      "INSERT INTO guest_leases (guest_id, display_name, ephemeral_ed25519_pub, "
+      "ephemeral_x25519_pub, issued_at_ms, expires_at_ms, revoked_at_ms) "
+      "VALUES (?, ?, ?, ?, ?, ?, NULL) "
+      "ON CONFLICT(guest_id) DO UPDATE SET expires_at_ms=excluded.expires_at_ms, "
+      "ephemeral_x25519_pub=COALESCE(excluded.ephemeral_x25519_pub, guest_leases.ephemeral_x25519_pub)";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
   bind_text(g.stmt, 1, gl.guest_id);
   bind_text(g.stmt, 2, gl.display_name);
   bind_blob(g.stmt, 3, gl.ephemeral_ed25519_pub.data(), gl.ephemeral_ed25519_pub.size());
-  sqlite3_bind_int64(g.stmt, 4, gl.issued_at_ms);
-  sqlite3_bind_int64(g.stmt, 5, gl.expires_at_ms);
+  if (gl.ephemeral_x25519_pub.has_value()) {
+    bind_blob(g.stmt, 4, gl.ephemeral_x25519_pub->data(), gl.ephemeral_x25519_pub->size());
+  } else {
+    sqlite3_bind_null(g.stmt, 4);
+  }
+  sqlite3_bind_int64(g.stmt, 5, gl.issued_at_ms);
+  sqlite3_bind_int64(g.stmt, 6, gl.expires_at_ms);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -622,7 +629,8 @@ StorageResult<GuestLeaseRecord> SqliteTrackAStore::find_valid_guest(std::string_
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
   const char* sql =
-      "SELECT guest_id, display_name, ephemeral_ed25519_pub, issued_at_ms, expires_at_ms "
+      "SELECT guest_id, display_name, ephemeral_ed25519_pub, ephemeral_x25519_pub, "
+      "issued_at_ms, expires_at_ms "
       "FROM guest_leases WHERE guest_id = ? AND revoked_at_ms IS NULL AND expires_at_ms > ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<GuestLeaseRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -636,8 +644,11 @@ StorageResult<GuestLeaseRecord> SqliteTrackAStore::find_valid_guest(std::string_
   r.guest_id = col_text(g.stmt, 0);
   r.display_name = col_text(g.stmt, 1);
   r.ephemeral_ed25519_pub = col_fixed_blob<32>(g.stmt, 2);
-  r.issued_at_ms = sqlite3_column_int64(g.stmt, 3);
-  r.expires_at_ms = sqlite3_column_int64(g.stmt, 4);
+  if (sqlite3_column_type(g.stmt, 3) != SQLITE_NULL && sqlite3_column_bytes(g.stmt, 3) == 32) {
+    r.ephemeral_x25519_pub = col_fixed_blob<32>(g.stmt, 3);
+  }
+  r.issued_at_ms = sqlite3_column_int64(g.stmt, 4);
+  r.expires_at_ms = sqlite3_column_int64(g.stmt, 5);
   return StorageResult<GuestLeaseRecord>::success(std::move(r));
 }
 
