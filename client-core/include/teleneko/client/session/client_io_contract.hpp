@@ -30,6 +30,8 @@ struct ClientSessionConfig {
   uint16_t port = 0;                              ///< Target server TLS 1.3 port.
   network::TlsClientConfig tls{};                 ///< CA bundle and peer verification settings.
   uint32_t heartbeat_interval_sec = 30;           ///< Periodic `ControlHeartbeat` interval (`0` disables).
+  uint32_t heartbeat_timeout_sec = 15;            ///< Max seconds to await server response after heartbeat (`0` disables).
+  uint32_t connect_timeout_sec = 10;              ///< Max seconds for DNS + TCP connect + TLS handshake (`0` disables).
   bool auto_reconnect = false;                    ///< Automatically reconnect with exponential backoff on drop.
   uint32_t reconnect_base_delay_ms = 500;         ///< Initial reconnect backoff delay in milliseconds.
   uint32_t reconnect_max_delay_ms = 15000;        ///< Maximum reconnect backoff delay in milliseconds.

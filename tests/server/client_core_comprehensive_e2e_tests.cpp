@@ -1016,7 +1016,8 @@ TEST(ClientCoreComprehensiveE2E, ClientDrivenEpochKeySealingMultiDeviceSyncAndGu
   // 2. Multi-device sync: Alice enrolls a brand-new 2nd device AFTER epoch 3 already exists.
   ClientAppEngine alice2(srv.make_client_cfg());
   ASSERT_TRUE(alice2.connect().ok);
-  ASSERT_TRUE(alice2.login("e2ee_alice", "AlicePass#1", "", "alice-tablet").ok);
+  const auto a2_auth = alice2.login("e2ee_alice", "AlicePass#1", "", "alice-tablet");
+  ASSERT_TRUE(a2_auth.ok) << a2_auth.error;
   const auto pre_sync_chats = alice2.refresh_chats();
   ASSERT_TRUE(pre_sync_chats.ok);
   ASSERT_EQ(pre_sync_chats.value->size(), 1U);
@@ -1086,6 +1087,65 @@ TEST(ClientCoreComprehensiveE2E, ClientDrivenEpochKeySealingMultiDeviceSyncAndGu
     }
   }
   EXPECT_TRUE(alice_saw_guest);
+
+  // 4. Historical revoked-device signature verification + Vault EXT2 TOFU + TLS SPKI pin check.
+  // Alice Device 1 revokes Device 2; Bob (fresh client) syncs Device 2's earlier message and
+  // MUST still verify its Ed25519 signature via include_revoked=true historical lookup.
+  ASSERT_TRUE(alice1.revoke_device(a2_auth.value->device_id).ok);
+  const auto rev_dir = alice1.lookup_user_devices(
+      alice_id, "", ClientAppEngine::kDefaultRpcTimeout, true);
+  ASSERT_TRUE(rev_dir.ok);
+  bool saw_revoked_a2 = false;
+  for (const auto& dv : rev_dir.value->devices) {
+    if (dv.device_id == a2_auth.value->device_id) {
+      EXPECT_TRUE(dv.is_revoked);
+      EXPECT_FALSE(dv.is_online);
+      saw_revoked_a2 = true;
+    }
+  }
+  EXPECT_TRUE(saw_revoked_a2);
+
+  // Save Alice1 vault (persisting EXT2 TOFU device keys + checkpoint key) and verify reload.
+  const auto vault_path = srv.tmp.dir / "alice1_ext2.tkv1";
+  ASSERT_TRUE(alice1.save_vault(vault_path, "vault-ext2-pass").ok);
+  alice1.disconnect();
+  ClientAppEngine alice_reloaded(srv.make_client_cfg());
+  ASSERT_TRUE(alice_reloaded.load_vault(vault_path, "vault-ext2-pass").ok);
+  ASSERT_TRUE(alice_reloaded.connect().ok);
+  ASSERT_TRUE(alice_reloaded.login("e2ee_alice", "AlicePass#1", "", "alice-laptop").ok);
+
+  // Checkpoint TOFU violation check: a second server with a DIFFERENT Merkle checkpoint key
+  // MUST be rejected when authenticating with a vault carrying a pinned checkpoint key,
+  // and MUST succeed after explicitly calling reset_pinned_server_checkpoint_key().
+  LiveTestServer srv_other("teleneko_other_ckpt_tofu");
+  (void)srv_other.seed_user("e2ee_alice", "AlicePass#1");
+  const auto loaded_v =
+      teleneko::client::storage::EncryptedLocalVault::load_from_file(vault_path, "vault-ext2-pass");
+  ASSERT_TRUE(loaded_v.has_value());
+  teleneko::client::storage::LocalVaultData pinned_only_v = *loaded_v;
+  pinned_only_v.device_id.clear();  // Enroll fresh device on srv_other while keeping pinned checkpoint key.
+  const auto pinned_vault_path = srv.tmp.dir / "alice1_pinned_ckpt.tkv1";
+  ASSERT_TRUE(teleneko::client::storage::EncryptedLocalVault::save_to_file(
+      pinned_vault_path, "vault-ext2-pass", pinned_only_v));
+
+  ClientAppEngine tofu_probe(srv_other.make_client_cfg());
+  ASSERT_TRUE(tofu_probe.load_vault(pinned_vault_path, "vault-ext2-pass").ok);
+  ASSERT_TRUE(tofu_probe.connect().ok);
+  const auto tofu_fail = tofu_probe.login("e2ee_alice", "AlicePass#1", "", "alice-laptop");
+  EXPECT_FALSE(tofu_fail.ok);
+  EXPECT_EQ(tofu_fail.code, ProtocolErrorCode::InvalidSignature);
+
+  tofu_probe.reset_pinned_server_checkpoint_key();
+  tofu_probe.disconnect();
+  ASSERT_TRUE(tofu_probe.connect().ok);
+  ASSERT_TRUE(tofu_probe.login("e2ee_alice", "AlicePass#1", "", "alice-laptop").ok);
+
+  // Mismatched TLS SPKI SHA-256 pin MUST reject the connection immediately after handshake.
+  auto bad_pin_cfg = srv.make_client_cfg();
+  bad_pin_cfg.pinned_server_spki_sha256 = std::string(64U, '0');
+  bad_pin_cfg.auto_reconnect = false;
+  ClientAppEngine bad_pin_client(bad_pin_cfg);
+  EXPECT_FALSE(bad_pin_client.connect(std::chrono::milliseconds(1500)).ok);
 }
 
 }  // namespace

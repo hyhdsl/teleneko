@@ -158,10 +158,12 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login_as_guest(
 EngineResult<UserDeviceDirectoryView> ClientAppEngine::lookup_user_devices(
     const std::string& user_id,
     const std::string& username,
-    std::chrono::milliseconds timeout) {
+    std::chrono::milliseconds timeout,
+    bool include_revoked) {
   teleneko::proto::control::UserDeviceLookupRequest req;
   req.set_user_id(user_id);
   req.set_username(username);
+  req.set_include_revoked(include_revoked);
   const auto rpc = send_rpc_frame(FrameTrack::Control, FrameMsgType::ControlLookupUserDevices,
                                   serialize_proto(req), timeout);
   if (!rpc.ok) return EngineResult<UserDeviceDirectoryView>::failure(rpc.code, rpc.error);
@@ -187,6 +189,7 @@ EngineResult<UserDeviceDirectoryView> ClientAppEngine::lookup_user_devices(
       std::memcpy(dv.dh_x25519_pub.data(), d.dh_x25519_pub().data(), 32U);
     }
     dv.is_online = d.is_online();
+    dv.is_revoked = d.is_revoked();
     dv.last_seen_ms = d.last_seen_ms();
     dv.created_at_ms = d.created_at_ms();
     out.devices.push_back(std::move(dv));
@@ -639,6 +642,11 @@ EngineResult<crypto::GpgVerifyResult> ClientAppEngine::verify_message_gpg_signat
 // Track B (1:1 Online-Only, Device-Bound, RAM-Only Burn-After-Read)
 // ============================================================================
 
+void ClientAppEngine::reset_pinned_server_checkpoint_key() {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  server_checkpoint_pub_.fill(0);
+}
+
 void ClientAppEngine::register_trusted_device_sign_key(
     const std::string& user_id,
     const std::string& device_id,
@@ -687,7 +695,7 @@ EngineResult<std::string> ClientAppEngine::initiate_track_b_session(
       return EngineResult<std::string>::failure(dir.code, dir.error);
     }
     for (const auto& d : dir.value->devices) {
-      if (d.device_id == peer_device_id) {
+      if (d.device_id == peer_device_id && !d.is_revoked) {
         peer_sign_pub = d.sign_ed25519_pub;
         have_peer_key = true;
         break;
@@ -776,11 +784,23 @@ EngineResult<EmptyOk> ClientAppEngine::accept_track_b_session(
     }
   }
 
-  // Verify the offer is explicitly addressed to this exact (user_id, device_id) endpoint.
+  // Verify the offer is explicitly addressed to this exact (user_id, device_id) endpoint
+  // and falls within the +/-5 minute freshness window (anti-replay).
   if (inc.peer_user_id != local_uid || inc.peer_device_id != local_did) {
     return EngineResult<EmptyOk>::failure(
         ProtocolErrorCode::InvalidSignature,
         "Track B offer target endpoint mismatch (possible relay substitution)");
+  }
+  constexpr int64_t kTrackBHandshakeMaxSkewMs = 5LL * 60LL * 1000LL;
+  const int64_t offer_skew_ms =
+      (accepted_at_ms >= inc.created_at_ms) ? (accepted_at_ms - inc.created_at_ms)
+                                            : (inc.created_at_ms - accepted_at_ms);
+  if (inc.created_at_ms <= 0 || offer_skew_ms > kTrackBHandshakeMaxSkewMs) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    track_b_incoming_offers_.erase(session_id);
+    return EngineResult<EmptyOk>::failure(
+        ProtocolErrorCode::InvalidSignature,
+        "Track B offer timestamp outside +/-5 minute freshness window");
   }
 
   // Fetch & pin initiator's Ed25519 device signing key if not yet cached, then verify bind_sig.
@@ -790,7 +810,7 @@ EngineResult<EmptyOk> ClientAppEngine::accept_track_b_session(
       return EngineResult<EmptyOk>::failure(dir.code, dir.error);
     }
     for (const auto& d : dir.value->devices) {
-      if (d.device_id == inc.initiator_device_id) {
+      if (d.device_id == inc.initiator_device_id && !d.is_revoked) {
         initiator_sign_pub = d.sign_ed25519_pub;
         have_init_key = true;
         break;
@@ -1184,6 +1204,14 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
     teleneko::proto::track_b::SessionBindAccept accept;
     if (!parse_proto(push.payload, accept) || accept.ephemeral_x25519_pub().size() != 32U ||
         accept.initiator_ephemeral_x25519_pub().size() != 32U || accept.bind_sig().size() != 64U) {
+      return;
+    }
+    const int64_t accept_now_ms = now_utc_ms();
+    constexpr int64_t kTrackBHandshakeMaxSkewMs = 5LL * 60LL * 1000LL;
+    const int64_t accept_skew_ms =
+        (accept_now_ms >= accept.accepted_at_ms()) ? (accept_now_ms - accept.accepted_at_ms())
+                                                   : (accept.accepted_at_ms() - accept_now_ms);
+    if (accept.accepted_at_ms() <= 0 || accept_skew_ms > kTrackBHandshakeMaxSkewMs) {
       return;
     }
     std::array<uint8_t, 32> peer_eph_pub{};

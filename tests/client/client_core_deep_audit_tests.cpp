@@ -288,6 +288,35 @@ TEST(ClientCoreDeepAudit, EncryptedLocalVaultAdversarialAndExt1RoundTrip) {
     bad.user_id = "invalid_user";
     EXPECT_FALSE(EncryptedLocalVault::validate(bad, &err));
   }
+
+  // EXT2 TOFU persistence round-trip (known device signing keys + pinned server SPKI SHA-256).
+  {
+    LocalVaultData ext2 = d;
+    ext2.pinned_server_spki_sha256 = std::string(64U, 'a');
+    VaultPinnedDeviceKey pk;
+    pk.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+    pk.device_id = PrefixedUuidV7::generate(EntityPrefix::Device).str();
+    pk.sign_ed25519_pub.fill(0x5B);
+    ext2.pinned_device_keys.push_back(pk);
+
+    const auto bytes = EncryptedLocalVault::seal_bytes("strong-passphrase!", ext2, &err);
+    ASSERT_TRUE(bytes.has_value()) << err;
+    const auto reopened = EncryptedLocalVault::open_bytes("strong-passphrase!", *bytes, &err);
+    ASSERT_TRUE(reopened.has_value()) << err;
+    EXPECT_EQ(reopened->pinned_server_spki_sha256, ext2.pinned_server_spki_sha256);
+    ASSERT_EQ(reopened->pinned_device_keys.size(), 1U);
+    EXPECT_EQ(reopened->pinned_device_keys[0].user_id, pk.user_id);
+    EXPECT_EQ(reopened->pinned_device_keys[0].device_id, pk.device_id);
+    EXPECT_EQ(reopened->pinned_device_keys[0].sign_ed25519_pub, pk.sign_ed25519_pub);
+
+    LocalVaultData bad_spki = ext2;
+    bad_spki.pinned_server_spki_sha256 = "not-64-hex";
+    EXPECT_FALSE(EncryptedLocalVault::validate(bad_spki, &err));
+
+    LocalVaultData bad_pin = ext2;
+    bad_pin.pinned_device_keys[0].user_id = sid_b;
+    EXPECT_FALSE(EncryptedLocalVault::validate(bad_pin, &err));
+  }
 }
 
 TEST(ClientCoreDeepAudit, ClientRuntimeConfigBoundaryAndRoundTrip) {

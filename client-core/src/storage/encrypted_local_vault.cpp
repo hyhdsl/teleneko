@@ -161,6 +161,18 @@ std::vector<uint8_t> serialize_plaintext(const LocalVaultData& data) {
       buf.insert(buf.end(), hk.epoch_key.begin(), hk.epoch_key.end());
     }
   }
+  // Optional backward-compatible EXT2 trailer for persisted TOFU device signing keys and SPKI pin.
+  if (!data.pinned_device_keys.empty() || !data.pinned_server_spki_sha256.empty()) {
+    static constexpr std::array<uint8_t, 4> kExt2Magic = {'E', 'X', 'T', '2'};
+    buf.insert(buf.end(), kExt2Magic.begin(), kExt2Magic.end());
+    write_str(buf, data.pinned_server_spki_sha256);
+    write_u32_be(buf, static_cast<uint32_t>(data.pinned_device_keys.size()));
+    for (const auto& pk : data.pinned_device_keys) {
+      write_str(buf, pk.user_id);
+      write_str(buf, pk.device_id);
+      buf.insert(buf.end(), pk.sign_ed25519_pub.begin(), pk.sign_ed25519_pub.end());
+    }
+  }
   return buf;
 }
 
@@ -190,34 +202,60 @@ std::optional<LocalVaultData> deserialize_plaintext(std::span<const uint8_t> in)
   }
   if (pos < in.size()) {
     static constexpr std::array<uint8_t, 4> kExt1Magic = {'E', 'X', 'T', '1'};
-    if (pos + 4U > in.size() || !std::equal(kExt1Magic.begin(), kExt1Magic.end(), in.begin() + static_cast<std::ptrdiff_t>(pos))) {
-      return std::nullopt;
-    }
-    pos += 4U;
-    uint32_t draft_count = 0;
-    if (!read_u32_be(in, pos, draft_count) || draft_count > 100000U) {
-      return std::nullopt;
-    }
-    data.chat_drafts.reserve(draft_count);
-    for (uint32_t i = 0; i < draft_count; ++i) {
-      VaultChatDraft d;
-      if (!read_str(in, pos, d.chat_id) || !read_str(in, pos, d.draft_text, 65536U)) {
+    static constexpr std::array<uint8_t, 4> kExt2Magic = {'E', 'X', 'T', '2'};
+    if (pos + 4U <= in.size() &&
+        std::equal(kExt1Magic.begin(), kExt1Magic.end(),
+                   in.begin() + static_cast<std::ptrdiff_t>(pos))) {
+      pos += 4U;
+      uint32_t draft_count = 0;
+      if (!read_u32_be(in, pos, draft_count) || draft_count > 100000U) {
         return std::nullopt;
       }
-      data.chat_drafts.push_back(std::move(d));
-    }
-    uint32_t hist_count = 0;
-    if (!read_u32_be(in, pos, hist_count) || hist_count > 500000U) {
-      return std::nullopt;
-    }
-    data.historical_epoch_keys.reserve(hist_count);
-    for (uint32_t i = 0; i < hist_count; ++i) {
-      VaultHistoricalEpochKey hk;
-      if (!read_str(in, pos, hk.chat_id) || !read_u64_be(in, pos, hk.epoch) ||
-          !read_fixed32(in, pos, hk.epoch_key)) {
+      data.chat_drafts.reserve(draft_count);
+      for (uint32_t i = 0; i < draft_count; ++i) {
+        VaultChatDraft d;
+        if (!read_str(in, pos, d.chat_id) || !read_str(in, pos, d.draft_text, 65536U)) {
+          return std::nullopt;
+        }
+        data.chat_drafts.push_back(std::move(d));
+      }
+      uint32_t hist_count = 0;
+      if (!read_u32_be(in, pos, hist_count) || hist_count > 500000U) {
         return std::nullopt;
       }
-      data.historical_epoch_keys.push_back(std::move(hk));
+      data.historical_epoch_keys.reserve(hist_count);
+      for (uint32_t i = 0; i < hist_count; ++i) {
+        VaultHistoricalEpochKey hk;
+        if (!read_str(in, pos, hk.chat_id) || !read_u64_be(in, pos, hk.epoch) ||
+            !read_fixed32(in, pos, hk.epoch_key)) {
+          return std::nullopt;
+        }
+        data.historical_epoch_keys.push_back(std::move(hk));
+      }
+    }
+    if (pos < in.size()) {
+      if (pos + 4U > in.size() ||
+          !std::equal(kExt2Magic.begin(), kExt2Magic.end(),
+                      in.begin() + static_cast<std::ptrdiff_t>(pos))) {
+        return std::nullopt;
+      }
+      pos += 4U;
+      if (!read_str(in, pos, data.pinned_server_spki_sha256, 128U)) {
+        return std::nullopt;
+      }
+      uint32_t pin_count = 0;
+      if (!read_u32_be(in, pos, pin_count) || pin_count > 100000U) {
+        return std::nullopt;
+      }
+      data.pinned_device_keys.reserve(pin_count);
+      for (uint32_t i = 0; i < pin_count; ++i) {
+        VaultPinnedDeviceKey pk;
+        if (!read_str(in, pos, pk.user_id) || !read_str(in, pos, pk.device_id) ||
+            !read_fixed32(in, pos, pk.sign_ed25519_pub)) {
+          return std::nullopt;
+        }
+        data.pinned_device_keys.push_back(std::move(pk));
+      }
     }
   }
   if (pos != in.size()) {
@@ -251,6 +289,23 @@ bool EncryptedLocalVault::validate(const LocalVaultData& data, std::string* erro
   for (const auto& hk : data.historical_epoch_keys) {
     if (!PrefixedUuidV7::parse_expecting(hk.chat_id, EntityPrefix::ChatA).has_value()) {
       return set_err(error_out, "vault historical_epoch_keys must contain only valid c_<uuidv7> IDs");
+    }
+  }
+  for (const auto& pk : data.pinned_device_keys) {
+    if (!PrefixedUuidV7::parse_expecting(pk.user_id, EntityPrefix::User).has_value() ||
+        !PrefixedUuidV7::parse_expecting(pk.device_id, EntityPrefix::Device).has_value()) {
+      return set_err(error_out, "vault pinned_device_keys must carry valid u_<uuidv7> and d_<uuidv7> IDs");
+    }
+  }
+  if (!data.pinned_server_spki_sha256.empty()) {
+    if (data.pinned_server_spki_sha256.size() != 64U) {
+      return set_err(error_out, "vault pinned_server_spki_sha256 must be 64 hex chars");
+    }
+    for (char c : data.pinned_server_spki_sha256) {
+      const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+      if (!is_hex) {
+        return set_err(error_out, "vault pinned_server_spki_sha256 must be valid hex");
+      }
     }
   }
   return true;

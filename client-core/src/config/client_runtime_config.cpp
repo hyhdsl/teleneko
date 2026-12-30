@@ -64,6 +64,7 @@ session::ClientSessionConfig ClientRuntimeConfig::to_session_config() const {
   sc.host = server_host;
   sc.port = server_port;
   sc.tls.ca_bundle_pem_path = ca_bundle_pem_path;
+  sc.tls.pinned_server_spki_sha256 = pinned_server_spki_sha256;
   sc.tls.verify_peer = verify_peer;
   sc.heartbeat_interval_sec = heartbeat_interval_sec;
   sc.auto_reconnect = auto_reconnect;
@@ -102,6 +103,19 @@ bool ClientRuntimeConfigLoader::validate(const ClientRuntimeConfig& cfg,
     }
     return false;
   }
+  if (!cfg.pinned_server_spki_sha256.empty()) {
+    bool valid_hex = (cfg.pinned_server_spki_sha256.size() == 64U);
+    for (char c : cfg.pinned_server_spki_sha256) {
+      const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+      if (!is_hex) valid_hex = false;
+    }
+    if (!valid_hex) {
+      if (error_out != nullptr) {
+        *error_out = "server.pinned_server_spki_sha256 must be a 64-char hex SHA-256 digest";
+      }
+      return false;
+    }
+  }
   if (!cfg.gpg_key_fingerprint.empty() &&
       !MessageContentCodec::is_valid_gpg_fingerprint(cfg.gpg_key_fingerprint)) {
     if (error_out != nullptr) {
@@ -124,6 +138,9 @@ bool ClientRuntimeConfigLoader::load_from_string(std::string_view toml_text,
   if (const auto v = parsed.get_string("server.host")) cfg.server_host = *v;
   if (const auto v = parsed.get_u16("server.port")) cfg.server_port = *v;
   if (const auto v = parsed.get_string("server.ca_bundle_pem_path")) cfg.ca_bundle_pem_path = *v;
+  if (const auto v = parsed.get_string("server.pinned_server_spki_sha256")) {
+    cfg.pinned_server_spki_sha256 = *v;
+  }
   if (const auto v = parsed.get_bool("server.verify_peer")) cfg.verify_peer = *v;
   if (const auto v = parsed.get_u32("server.heartbeat_interval_sec")) {
     cfg.heartbeat_interval_sec = *v;
@@ -178,6 +195,7 @@ std::string ClientRuntimeConfigLoader::serialize_to_toml(const ClientRuntimeConf
       << "host = " << escape_toml_string(cfg.server_host) << "\n"
       << "port = " << cfg.server_port << "\n"
       << "ca_bundle_pem_path = " << escape_toml_string(cfg.ca_bundle_pem_path) << "\n"
+      << "pinned_server_spki_sha256 = " << escape_toml_string(cfg.pinned_server_spki_sha256) << "\n"
       << "verify_peer = " << (cfg.verify_peer ? "true" : "false") << "\n"
       << "heartbeat_interval_sec = " << cfg.heartbeat_interval_sec << "\n"
       << "auto_reconnect = " << (cfg.auto_reconnect ? "true" : "false") << "\n"

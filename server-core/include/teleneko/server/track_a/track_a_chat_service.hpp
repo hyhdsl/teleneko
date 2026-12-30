@@ -299,7 +299,8 @@ class TrackAChatService {
   };
   storage::StorageResult<UserDeviceLookupResult> lookup_user_devices(
       std::string_view user_id,
-      std::string_view username);
+      std::string_view username,
+      bool include_revoked = false);
 
   /**
    * @brief Renames a Track A group/channel/room (`chats.title`).

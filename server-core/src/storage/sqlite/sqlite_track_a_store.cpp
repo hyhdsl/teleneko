@@ -596,6 +596,37 @@ StorageResult<std::vector<DeviceRecord>> SqliteTrackAStore::list_active_devices(
   return StorageResult<std::vector<DeviceRecord>>::success(std::move(out));
 }
 
+StorageResult<std::vector<DeviceRecord>> SqliteTrackAStore::list_all_devices(
+    std::string_view user_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT device_id, user_id, device_name, sign_ed25519_pub, dh_x25519_pub, "
+      "revoked_at_ms, last_seen_ms, created_at_ms "
+      "FROM devices WHERE user_id = ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::vector<DeviceRecord>>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, user_id);
+  std::vector<DeviceRecord> out;
+  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    DeviceRecord d;
+    d.device_id = col_text(g.stmt, 0);
+    d.user_id = col_text(g.stmt, 1);
+    d.device_name = col_text(g.stmt, 2);
+    d.sign_ed25519_pub = col_fixed_blob<32>(g.stmt, 3);
+    d.dh_x25519_pub = col_fixed_blob<32>(g.stmt, 4);
+    if (sqlite3_column_type(g.stmt, 5) != SQLITE_NULL) {
+      d.revoked_at_ms = sqlite3_column_int64(g.stmt, 5);
+    }
+    d.last_seen_ms = sqlite3_column_int64(g.stmt, 6);
+    d.created_at_ms = sqlite3_column_int64(g.stmt, 7);
+    out.push_back(std::move(d));
+  }
+  return StorageResult<std::vector<DeviceRecord>>::success(std::move(out));
+}
+
 StorageStatus SqliteTrackAStore::upsert_guest_lease(const GuestLeaseRecord& gl) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;

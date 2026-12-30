@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -48,8 +49,35 @@ std::string status_reason(int code) {
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 413: return "Payload Too Large";
+    case 431: return "Request Header Fields Too Large";
+    case 501: return "Not Implemented";
     default: return "Internal Server Error";
   }
+}
+
+// Validates caller-supplied X-Request-Id against an ASCII safe alphabet to prevent header injection.
+bool is_safe_request_id(std::string_view s) noexcept {
+  if (s.empty() || s.size() > 128U) return false;
+  for (char ch : s) {
+    const unsigned char u = static_cast<unsigned char>(ch);
+    const bool ok = std::isalnum(u) != 0 || ch == '-' || ch == '_' || ch == '.';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+// Strictly parses an unsigned base-10 Content-Length header value (rejects whitespace, signs, junk, overflow).
+bool parse_strict_content_length(std::string_view s, size_t& out) noexcept {
+  if (s.empty()) return false;
+  size_t acc = 0;
+  for (char ch : s) {
+    if (ch < '0' || ch > '9') return false;
+    const size_t digit = static_cast<size_t>(ch - '0');
+    if (acc > (std::numeric_limits<size_t>::max() - digit) / 10U) return false;
+    acc = acc * 10U + digit;
+  }
+  out = acc;
+  return true;
 }
 
 // Generates a compact 16-hex-char fallback request correlation ID when `X-Request-Id` is absent.
@@ -83,6 +111,11 @@ std::unique_ptr<asio::ssl::context> maybe_create_control_tls_context(
   if (SSL_CTX_set_min_proto_version(ctx->native_handle(), TLS1_3_VERSION) != 1) {
     throw std::runtime_error("failed to enforce TLS 1.3 on control-plane HTTP server");
   }
+  // Disable TLS 1.3 session tickets & server-side session cache so every connection
+  // negotiates a fresh ephemeral ECDHE handshake (strict transport forward secrecy).
+  SSL_CTX_set_options(ctx->native_handle(), SSL_OP_NO_TICKET);
+  SSL_CTX_set_num_tickets(ctx->native_handle(), 0);
+  SSL_CTX_set_session_cache_mode(ctx->native_handle(), SSL_SESS_CACHE_OFF);
   ctx->use_certificate_chain_file(cfg.tls_cert_pem_path);
   ctx->use_private_key_file(cfg.tls_key_pem_path, asio::ssl::context::pem);
   if (!cfg.tls_client_ca_pem_path.empty()) {
@@ -122,6 +155,8 @@ ControlPlaneHttpServer::ControlPlaneHttpServer(asio::io_context& io_ctx,
       mcp_bearer_token_(cfg.mcp_bearer_token),
       ssl_ctx_(maybe_create_control_tls_context(cfg)),
       request_timeout_sec_(cfg.request_timeout_sec),
+      max_connections_(cfg.max_connections),
+      active_connections_(std::make_shared<std::atomic<size_t>>(0)),
       extra_metrics_provider_(cfg.extra_metrics_provider) {}
 
 bool ControlPlaneHttpServer::verify_bearer_token(std::string_view authorization_header,
@@ -168,6 +203,15 @@ asio::awaitable<void> ControlPlaneHttpServer::accept_loop() {
         asio::redirect_error(asio::use_awaitable, ec));
     // Exit loop cleanly when acceptor_.close() cancels the pending accept in stop().
     if (ec) break;
+    const size_t prev = active_connections_->fetch_add(1, std::memory_order_relaxed);
+    if (max_connections_ > 0 && prev >= max_connections_) {
+      active_connections_->fetch_sub(1, std::memory_order_relaxed);
+      asio::error_code close_ec;
+      sock.close(close_ec);
+      continue;
+    }
+    asio::error_code nodelay_ec;
+    sock.set_option(asio::ip::tcp::no_delay(true), nodelay_ec);
     asio::co_spawn(io_ctx_, handle_connection(std::move(sock)), asio::detached);
   }
   co_return;
@@ -272,11 +316,27 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
 
 template <typename AsyncStream>
 asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& stream) {
-  // 1. Read up through the HTTP header terminator (\r\n\r\n).
-  asio::streambuf buf;
+  static constexpr size_t kMaxHeaderBytes = 16U * 1024U;
+  static constexpr size_t kMaxBodyBytes = 1U * 1024U * 1024U;
+
+  // 1. Read up through the HTTP header terminator (\r\n\r\n) with a strict 16 KiB header cap.
+  asio::streambuf buf(kMaxHeaderBytes);
   asio::error_code ec;
   const size_t header_bytes = co_await asio::async_read_until(
       stream, buf, "\r\n\r\n", asio::redirect_error(asio::use_awaitable, ec));
+  if (ec == asio::error::not_found) {
+    const std::string req_id = generate_request_id();
+    const auto err_resp = make_http_error(
+        431, "HEADER_TOO_LARGE", "HTTP request headers exceed 16 KiB limit", req_id);
+    const std::string json_str = err_resp.body.dump();
+    const std::string http_431 =
+        "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: application/json\r\n"
+        "X-Request-Id: " + req_id + "\r\nContent-Length: " + std::to_string(json_str.size()) +
+        "\r\nConnection: close\r\n\r\n" + json_str;
+    co_await asio::async_write(stream, asio::buffer(http_431),
+                               asio::redirect_error(asio::use_awaitable, ec));
+    co_return;
+  }
   if (ec || header_bytes == 0) {
     co_return;
   }
@@ -293,6 +353,9 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& st
   std::getline(iss, line);  // consume CRLF
 
   size_t content_length = 0;
+  bool has_content_length = false;
+  bool bad_content_length = false;
+  bool has_transfer_encoding = false;
   std::string auth_header;
   std::string reviewer_header;
   std::string actor_header;
@@ -303,13 +366,18 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& st
     if (colon == std::string::npos) continue;
     const std::string key = to_lower(std::string_view(line).substr(0, colon));
     std::string val = line.substr(colon + 1);
-    while (!val.empty() && val.front() == ' ') val.erase(val.begin());
+    while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(val.begin());
+    while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
     if (key == "content-length") {
-      try {
-        content_length = static_cast<size_t>(std::stoul(val));
-      } catch (...) {
-        content_length = 0;
+      size_t parsed = 0;
+      if (has_content_length || !parse_strict_content_length(val, parsed)) {
+        bad_content_length = true;
+      } else {
+        content_length = parsed;
+        has_content_length = true;
       }
+    } else if (key == "transfer-encoding") {
+      has_transfer_encoding = true;
     } else if (key == "authorization") {
       auth_header = val;
     } else if (key == "x-teleneko-reviewer") {
@@ -317,37 +385,59 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& st
     } else if (key == "x-teleneko-actor" || key == "x-teleneko-mcp-actor") {
       actor_header = val;
     } else if (key == "x-request-id") {
-      if (val.size() <= 128) request_id_header = val;
+      if (is_safe_request_id(val)) request_id_header = val;
     }
   }
   const std::string req_id =
       request_id_header.empty() ? generate_request_id() : request_id_header;
 
-  // 3. Cap control-plane HTTP body at 1 MiB and return standard 413 Payload Too Large.
-  if (content_length > 1U * 1024U * 1024U) {
-    const auto err_resp = make_http_error(
-        413, "PAYLOAD_TOO_LARGE", "control-plane request body exceeds 1 MiB limit", req_id);
+  auto send_immediate_error = [&](int status, std::string_view code,
+                                  std::string_view msg) -> asio::awaitable<void> {
+    const auto err_resp = make_http_error(status, code, msg, req_id);
     const std::string json_str = err_resp.body.dump();
-    const std::string http_413 =
-        "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nX-Request-Id: " +
-        req_id + "\r\nContent-Length: " + std::to_string(json_str.size()) +
+    const std::string http_err =
+        "HTTP/1.1 " + std::to_string(status) + " " + status_reason(status) +
+        "\r\nContent-Type: application/json\r\nX-Request-Id: " + req_id +
+        "\r\nContent-Length: " + std::to_string(json_str.size()) +
         "\r\nConnection: close\r\n\r\n" + json_str;
-    co_await asio::async_write(stream, asio::buffer(http_413),
+    co_await asio::async_write(stream, asio::buffer(http_err),
                                asio::redirect_error(asio::use_awaitable, ec));
+  };
+
+  if (has_transfer_encoding) {
+    co_await send_immediate_error(501, "NOT_IMPLEMENTED",
+                                  "Transfer-Encoding is not supported on control-plane HTTP");
+    co_return;
+  }
+  if (bad_content_length || method.empty() || target.empty()) {
+    co_await send_immediate_error(400, "BAD_REQUEST",
+                                  "malformed HTTP request line or duplicate/invalid Content-Length");
     co_return;
   }
 
-  // 4. Read any remaining body bytes not already buffered by async_read_until().
+  // 3. Cap control-plane HTTP body at 1 MiB and return standard 413 Payload Too Large.
+  if (content_length > kMaxBodyBytes) {
+    co_await send_immediate_error(413, "PAYLOAD_TOO_LARGE",
+                                  "control-plane request body exceeds 1 MiB limit");
+    co_return;
+  }
+
+  // 4. Read any remaining body bytes directly into a dedicated buffer (supports up to 1 MiB
+  //    independently of the 16 KiB header streambuf limit).
   std::string body;
   if (content_length > 0) {
-    const size_t already = buf.size();
+    body.resize(content_length);
+    const size_t already = std::min(buf.size(), content_length);
+    if (already > 0) {
+      std::copy_n(asio::buffers_begin(buf.data()), already, body.begin());
+      buf.consume(already);
+    }
     if (already < content_length) {
-      co_await asio::async_read(stream, buf, asio::transfer_exactly(content_length - already),
-                                asio::redirect_error(asio::use_awaitable, ec));
+      co_await asio::async_read(
+          stream, asio::buffer(body.data() + already, content_length - already),
+          asio::redirect_error(asio::use_awaitable, ec));
       if (ec) co_return;
     }
-    body.assign(asio::buffers_begin(buf.data()),
-                asio::buffers_begin(buf.data()) + static_cast<std::ptrdiff_t>(content_length));
   }
 
   // 5. Handle Prometheus text exposition `GET /metrics` (authenticated; zero Track B metadata).
@@ -418,34 +508,56 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& st
 }
 
 asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::socket socket) {
+  struct ConnCountGuard {
+    std::shared_ptr<std::atomic<size_t>> counter;
+    ~ConnCountGuard() {
+      if (counter) counter->fetch_sub(1, std::memory_order_relaxed);
+    }
+  } conn_guard{active_connections_};
+
   asio::error_code ec;
   asio::steady_timer req_timer(socket.get_executor());
-  auto arm_timer = [&](auto& raw_sock) {
-    if (request_timeout_sec_ == 0) return;
-    req_timer.expires_after(std::chrono::seconds(request_timeout_sec_));
-    req_timer.async_wait([&raw_sock](const asio::error_code& tec) {
-      if (tec == asio::error::operation_aborted) return;
-      asio::error_code close_ec;
-      raw_sock.close(close_ec);
-    });
-  };
+  // Own the socket/TLS stream via shared_ptr and capture weak_ptr in the timeout handler so
+  // a racing timer completion can NEVER dereference a destroyed coroutine stack object (UAF-free).
   if (ssl_ctx_) {
-    asio::ssl::stream<asio::ip::tcp::socket> tls_stream(std::move(socket), *ssl_ctx_);
-    arm_timer(tls_stream.lowest_layer());
-    co_await tls_stream.async_handshake(asio::ssl::stream_base::server,
-                                        asio::redirect_error(asio::use_awaitable, ec));
+    auto tls_stream =
+        std::make_shared<asio::ssl::stream<asio::ip::tcp::socket>>(std::move(socket), *ssl_ctx_);
+    if (request_timeout_sec_ > 0) {
+      req_timer.expires_after(std::chrono::seconds(request_timeout_sec_));
+      std::weak_ptr<asio::ssl::stream<asio::ip::tcp::socket>> weak_tls = tls_stream;
+      req_timer.async_wait([weak_tls](const asio::error_code& tec) {
+        if (tec == asio::error::operation_aborted) return;
+        if (auto locked = weak_tls.lock()) {
+          asio::error_code close_ec;
+          locked->lowest_layer().close(close_ec);
+        }
+      });
+    }
+    co_await tls_stream->async_handshake(asio::ssl::stream_base::server,
+                                         asio::redirect_error(asio::use_awaitable, ec));
     if (!ec) {
-      co_await handle_http_stream(tls_stream);
-      co_await tls_stream.async_shutdown(asio::redirect_error(asio::use_awaitable, ec));
+      co_await handle_http_stream(*tls_stream);
+      co_await tls_stream->async_shutdown(asio::redirect_error(asio::use_awaitable, ec));
     }
     req_timer.cancel();
-    tls_stream.lowest_layer().close(ec);
+    tls_stream->lowest_layer().close(ec);
   } else {
-    arm_timer(socket);
-    co_await handle_http_stream(socket);
+    auto raw_sock = std::make_shared<asio::ip::tcp::socket>(std::move(socket));
+    if (request_timeout_sec_ > 0) {
+      req_timer.expires_after(std::chrono::seconds(request_timeout_sec_));
+      std::weak_ptr<asio::ip::tcp::socket> weak_sock = raw_sock;
+      req_timer.async_wait([weak_sock](const asio::error_code& tec) {
+        if (tec == asio::error::operation_aborted) return;
+        if (auto locked = weak_sock.lock()) {
+          asio::error_code close_ec;
+          locked->close(close_ec);
+        }
+      });
+    }
+    co_await handle_http_stream(*raw_sock);
     req_timer.cancel();
-    socket.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
-    socket.close(ec);
+    raw_sock->shutdown(asio::ip::tcp::socket::shutdown_both, ec);
+    raw_sock->close(ec);
   }
 }
 

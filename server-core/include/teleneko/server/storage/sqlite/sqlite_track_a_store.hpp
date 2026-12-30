@@ -74,6 +74,7 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageStatus register_device(const DeviceRecord& device) override;
   StorageStatus revoke_device(std::string_view device_id, int64_t revoked_at_ms) override;
   StorageResult<std::vector<DeviceRecord>> list_active_devices(std::string_view user_id) override;
+  StorageResult<std::vector<DeviceRecord>> list_all_devices(std::string_view user_id) override;
   StorageStatus upsert_guest_lease(const GuestLeaseRecord& lease) override;
   StorageResult<GuestLeaseRecord> find_valid_guest(std::string_view guest_id,
                                                    int64_t now_ms) override;

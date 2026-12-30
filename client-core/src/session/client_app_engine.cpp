@@ -187,6 +187,9 @@ EngineResult<EmptyOk> ClientAppEngine::load_vault(const std::filesystem::path& p
     for (const auto& hk : data->historical_epoch_keys) {
       chat_epoch_keys_[hk.chat_id][hk.epoch] = hk.epoch_key;
     }
+    for (const auto& pk : data->pinned_device_keys) {
+      known_device_sign_pubs_[pk.user_id + ":" + pk.device_id] = pk.sign_ed25519_pub;
+    }
   }
 
   for (const auto& d : data->chat_drafts) {
@@ -209,6 +212,17 @@ EngineResult<EmptyOk> ClientAppEngine::save_vault(const std::filesystem::path& p
     data.device_sign_ed25519_seed = device_sign_seed_;
     data.device_dh_x25519_secret = device_dh_secret_;
     data.server_checkpoint_ed25519_pub = server_checkpoint_pub_;
+    data.pinned_server_spki_sha256 = cfg_.pinned_server_spki_sha256;
+    for (const auto& [k, pub] : known_device_sign_pubs_) {
+      const size_t sep = k.find(':');
+      if (sep != std::string::npos && sep > 0 && sep + 1U < k.size()) {
+        storage::VaultPinnedDeviceKey pk;
+        pk.user_id = k.substr(0, sep);
+        pk.device_id = k.substr(sep + 1U);
+        pk.sign_ed25519_pub = pub;
+        data.pinned_device_keys.push_back(std::move(pk));
+      }
+    }
 
     for (const auto& [cid, epoch_map] : chat_epoch_keys_) {
       if (epoch_map.empty()) continue;
@@ -354,7 +368,7 @@ void ClientAppEngine::prefetch_sender_device_keys(
     }
   }
   for (const auto& uid : users_to_fetch) {
-    (void)lookup_user_devices(uid, "", timeout);
+    (void)lookup_user_devices(uid, "", timeout, /*include_revoked=*/true);
   }
 }
 
@@ -491,6 +505,20 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login(const std::string& username
   AuthSessionInfo info;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    // Enforce TOFU pinning on the server's Merkle checkpoint Ed25519 signing key BEFORE
+    // accepting the session (reject silent server key substitution unless explicitly reset).
+    if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
+      std::array<uint8_t, 32> srv_ckpt{};
+      std::memcpy(srv_ckpt.data(), resp.server_checkpoint_ed25519_pub().data(), 32U);
+      const bool had_pin = std::any_of(server_checkpoint_pub_.begin(), server_checkpoint_pub_.end(),
+                                       [](uint8_t b) { return b != 0; });
+      if (had_pin && server_checkpoint_pub_ != srv_ckpt) {
+        return EngineResult<AuthSessionInfo>::failure(
+            ProtocolErrorCode::InvalidSignature,
+            "TOFU violation: server Merkle checkpoint Ed25519 public key changed");
+      }
+      server_checkpoint_pub_ = srv_ckpt;
+    }
     authenticated_ = true;
     is_guest_ = false;
     has_authenticated_once_ = true;
@@ -501,9 +529,6 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login(const std::string& username
     known_device_sign_pubs_[user_id_ + ":" + device_id_] = device_sign_pub_;
     active_audit_key_version_ = key_ver;
     active_audit_policy_ = std::move(policy);
-    if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
-      std::memcpy(server_checkpoint_pub_.data(), resp.server_checkpoint_ed25519_pub().data(), 32U);
-    }
     stored_creds_.username = username;
     wipe_string(stored_creds_.resume_token);
     stored_creds_.resume_token = resp.session_resume_token();
@@ -560,6 +585,20 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login_with_resume_token(
   AuthSessionInfo info;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    // Enforce TOFU pinning on the server's Merkle checkpoint Ed25519 signing key BEFORE
+    // accepting the session (reject silent server key substitution unless explicitly reset).
+    if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
+      std::array<uint8_t, 32> srv_ckpt{};
+      std::memcpy(srv_ckpt.data(), resp.server_checkpoint_ed25519_pub().data(), 32U);
+      const bool had_pin = std::any_of(server_checkpoint_pub_.begin(), server_checkpoint_pub_.end(),
+                                       [](uint8_t b) { return b != 0; });
+      if (had_pin && server_checkpoint_pub_ != srv_ckpt) {
+        return EngineResult<AuthSessionInfo>::failure(
+            ProtocolErrorCode::InvalidSignature,
+            "TOFU violation: server Merkle checkpoint Ed25519 public key changed");
+      }
+      server_checkpoint_pub_ = srv_ckpt;
+    }
     authenticated_ = true;
     is_guest_ = false;
     has_authenticated_once_ = true;
@@ -570,9 +609,6 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login_with_resume_token(
     known_device_sign_pubs_[user_id_ + ":" + device_id_] = device_sign_pub_;
     active_audit_key_version_ = key_ver;
     active_audit_policy_ = std::move(policy);
-    if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
-      std::memcpy(server_checkpoint_pub_.data(), resp.server_checkpoint_ed25519_pub().data(), 32U);
-    }
     stored_creds_.username = username;
     wipe_string(stored_creds_.resume_token);
     stored_creds_.resume_token = resp.session_resume_token();
@@ -630,6 +666,20 @@ EngineResult<AuthSessionInfo> ClientAppEngine::register_with_invite(
   AuthSessionInfo info;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    // Enforce TOFU pinning on the server's Merkle checkpoint Ed25519 signing key BEFORE
+    // accepting the session (reject silent server key substitution unless explicitly reset).
+    if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
+      std::array<uint8_t, 32> srv_ckpt{};
+      std::memcpy(srv_ckpt.data(), resp.server_checkpoint_ed25519_pub().data(), 32U);
+      const bool had_pin = std::any_of(server_checkpoint_pub_.begin(), server_checkpoint_pub_.end(),
+                                       [](uint8_t b) { return b != 0; });
+      if (had_pin && server_checkpoint_pub_ != srv_ckpt) {
+        return EngineResult<AuthSessionInfo>::failure(
+            ProtocolErrorCode::InvalidSignature,
+            "TOFU violation: server Merkle checkpoint Ed25519 public key changed");
+      }
+      server_checkpoint_pub_ = srv_ckpt;
+    }
     authenticated_ = true;
     is_guest_ = false;
     has_authenticated_once_ = true;
@@ -640,9 +690,6 @@ EngineResult<AuthSessionInfo> ClientAppEngine::register_with_invite(
     known_device_sign_pubs_[user_id_ + ":" + device_id_] = device_sign_pub_;
     active_audit_key_version_ = key_ver;
     active_audit_policy_ = std::move(policy);
-    if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
-      std::memcpy(server_checkpoint_pub_.data(), resp.server_checkpoint_ed25519_pub().data(), 32U);
-    }
     stored_creds_.username = username;
     wipe_string(stored_creds_.resume_token);
     stored_creds_.resume_token = resp.session_resume_token();
@@ -749,6 +796,7 @@ ClientAppEngine::seal_epoch_key_for_users(const std::string& chat_id,
     std::vector<shared::crypto::DeviceWrappedEpochKey> wrapped;
     wrapped.reserve(dir.value->devices.size());
     for (const auto& dev : dir.value->devices) {
+      if (dev.is_revoked) continue;
       const auto sealed = EpochKeyDistributor::seal_for_device(
           chat_id, epoch, dev.device_id, epoch_key, dev.dh_x25519_pub);
       if (!sealed.has_value()) {

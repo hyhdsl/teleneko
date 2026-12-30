@@ -548,7 +548,9 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
 }
 
 storage::StorageResult<TrackAChatService::UserDeviceLookupResult>
-TrackAChatService::lookup_user_devices(std::string_view user_id, std::string_view username) {
+TrackAChatService::lookup_user_devices(std::string_view user_id,
+                                       std::string_view username,
+                                       bool include_revoked) {
   storage::StorageResult<storage::UserRecord> user_res =
       !user_id.empty() ? store_.find_user_by_id(user_id)
                        : store_.find_user_by_username(username);
@@ -556,7 +558,8 @@ TrackAChatService::lookup_user_devices(std::string_view user_id, std::string_vie
     return storage::StorageResult<UserDeviceLookupResult>::failure(
         ProtocolErrorCode::NotFound, "active user not found");
   }
-  const auto devs = store_.list_active_devices(user_res.value->user_id);
+  const auto devs = include_revoked ? store_.list_all_devices(user_res.value->user_id)
+                                    : store_.list_active_devices(user_res.value->user_id);
   if (!devs.ok()) {
     return storage::StorageResult<UserDeviceLookupResult>::failure(
         devs.status.code, devs.status.message);

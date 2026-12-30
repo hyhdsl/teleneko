@@ -55,6 +55,15 @@ struct VaultHistoricalEpochKey {
 };
 
 /**
+ * @brief Persisted TOFU Ed25519 device signing key pin so MitM protection survives client restarts.
+ */
+struct VaultPinnedDeviceKey {
+  std::string user_id;                         ///< Registered user ID (`u_<uuidv7>`).
+  std::string device_id;                       ///< Registered device ID (`d_<uuidv7>`).
+  std::array<uint8_t, 32> sign_ed25519_pub{};  ///< Pinned 32-byte Ed25519 signing public key.
+};
+
+/**
  * @brief Decrypted client-core local vault state (Track A & device identity ONLY).
  */
 struct LocalVaultData {
@@ -70,6 +79,8 @@ struct LocalVaultData {
   std::vector<VaultTrackAChatKeyState> track_a_chats;   ///< Track A chat epoch keys (never Track B).
   std::vector<VaultChatDraft> chat_drafts;              ///< Unsent Track A chat drafts (never Track B).
   std::vector<VaultHistoricalEpochKey> historical_epoch_keys; ///< Prior Track A epoch keys for history.
+  std::vector<VaultPinnedDeviceKey> pinned_device_keys; ///< Persisted TOFU Ed25519 device signing keys.
+  std::string pinned_server_spki_sha256;                ///< Optional 64-hex pinned server TLS SPKI SHA-256.
 
   LocalVaultData() = default;
   LocalVaultData(const LocalVaultData&) = default;

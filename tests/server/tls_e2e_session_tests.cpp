@@ -438,11 +438,14 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
   offer.set_peer_user_id(bob_id);
   offer.set_peer_device_id(bob_login->device_id());
   offer.set_ephemeral_x25519_pub(alice_eph_b.public_key.data(), alice_eph_b.public_key.size());
-  offer.set_created_at_ms(now);
+  const int64_t offer_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::system_clock::now().time_since_epoch())
+                                   .count();
+  offer.set_created_at_ms(offer_now_ms);
   {
     const auto pre = teleneko::shared::crypto::canonical_track_b_bind_offer_payload(
         sid, alice_id, alice_login->device_id(), bob_id, bob_login->device_id(),
-        alice_eph_b.public_key, now);
+        alice_eph_b.public_key, offer_now_ms);
     const auto sig = teleneko::shared::crypto::ed25519_sign(pre, alice_sign.secret_key);
     ASSERT_TRUE(sig.has_value());
     offer.set_bind_sig(sig->data(), sig->size());

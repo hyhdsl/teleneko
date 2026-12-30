@@ -7,10 +7,23 @@
 #include "teleneko/client/network/tls_binary_client.hpp"
 
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <sodium.h>
 
 #include <array>
+#include <cctype>
+#include <chrono>
 #include <stdexcept>
+
+#if defined(_WIN32)
+#include <winsock2.h>
+#else
+#include <sys/socket.h>
+#include <sys/time.h>
+#endif
+
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 
 namespace teleneko::client::network {
 
@@ -61,14 +74,75 @@ std::vector<uint8_t> serialize_wire_frame(FrameTrack track,
   return out;
 }
 
+bool verify_peer_spki_sha256(SSL* ssl,
+                             std::string_view expected_hex,
+                             std::string* error_out) {
+  if (expected_hex.empty()) {
+    return true;
+  }
+  if (expected_hex.size() != 64U) {
+    if (error_out != nullptr) *error_out = "pinned_server_spki_sha256 must be 64 hex chars";
+    return false;
+  }
+  if (ssl == nullptr) {
+    if (error_out != nullptr) *error_out = "TLS handle is null for SPKI verification";
+    return false;
+  }
+  X509* cert = SSL_get1_peer_certificate(ssl);
+  if (cert == nullptr) {
+    if (error_out != nullptr) *error_out = "peer presented no TLS certificate for SPKI pin check";
+    return false;
+  }
+  struct X509Guard {
+    X509* p;
+    ~X509Guard() { X509_free(p); }
+  } cert_guard{cert};
+
+  X509_PUBKEY* pubkey = X509_get_X509_PUBKEY(cert);
+  if (pubkey == nullptr) {
+    if (error_out != nullptr) *error_out = "failed to extract SPKI from peer certificate";
+    return false;
+  }
+  const int der_len = i2d_X509_PUBKEY(pubkey, nullptr);
+  if (der_len <= 0) {
+    if (error_out != nullptr) *error_out = "failed to measure peer SPKI DER length";
+    return false;
+  }
+  std::vector<uint8_t> der(static_cast<size_t>(der_len));
+  unsigned char* ptr = der.data();
+  if (i2d_X509_PUBKEY(pubkey, &ptr) != der_len) {
+    if (error_out != nullptr) *error_out = "failed to serialize peer SPKI DER";
+    return false;
+  }
+  const std::string actual_hex = shared::crypto::sha256_hex(der);
+  std::string expected_lower;
+  expected_lower.reserve(64U);
+  for (char c : expected_hex) {
+    expected_lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  if (sodium_memcmp(actual_hex.data(), expected_lower.data(), 64U) != 0) {
+    if (error_out != nullptr) {
+      *error_out = "TLS server SPKI SHA-256 pin mismatch (expected " + expected_lower +
+                   ", got " + actual_hex + ")";
+    }
+    return false;
+  }
+  return true;
+}
+
 TlsBinaryClient::TlsBinaryClient(const TlsClientConfig& cfg)
-    : ssl_ctx_(create_tls13_client_context(cfg)), verify_peer_(cfg.verify_peer) {}
+    : ssl_ctx_(create_tls13_client_context(cfg)),
+      verify_peer_(cfg.verify_peer),
+      pinned_server_spki_sha256_(cfg.pinned_server_spki_sha256),
+      connect_timeout_sec_(cfg.connect_timeout_sec),
+      io_timeout_sec_(cfg.io_timeout_sec) {}
 
 TlsBinaryClient::~TlsBinaryClient() { close(); }
 
 bool TlsBinaryClient::connect(std::string_view host, uint16_t port, std::string* error_out) {
   close();
   try {
+    io_ctx_.restart();
     stream_ = std::make_unique<asio::ssl::stream<asio::ip::tcp::socket>>(io_ctx_, ssl_ctx_);
     const std::string host_str(host);
     // Set TLS Server Name Indication (SNI) for virtual-hosted or proxied servers.
@@ -91,12 +165,87 @@ bool TlsBinaryClient::connect(std::string_view host, uint16_t port, std::string*
       }
     }
 
-    // Resolve host/port, establish TCP connection, and complete TLS 1.3 handshake.
+    // Bounded async resolve + TCP connect + TLS 1.3 handshake to prevent indefinite hangs.
     asio::ip::tcp::resolver resolver(io_ctx_);
-    const auto endpoints = resolver.resolve(host_str, std::to_string(port));
-    asio::connect(stream_->lowest_layer(), endpoints);
-    stream_->handshake(asio::ssl::stream_base::client);
-    connected_ = true;
+    asio::steady_timer deadline(io_ctx_);
+    asio::error_code final_ec;
+    bool timed_out = false;
+    bool completed = false;
+
+    if (connect_timeout_sec_ > 0) {
+      deadline.expires_after(std::chrono::seconds(connect_timeout_sec_));
+      deadline.async_wait([&](const asio::error_code& tec) {
+        if (tec == asio::error::operation_aborted) return;
+        timed_out = true;
+        resolver.cancel();
+        asio::error_code cec;
+        if (stream_) stream_->lowest_layer().close(cec);
+      });
+    }
+
+    resolver.async_resolve(
+        host_str, std::to_string(port),
+        [&](const asio::error_code& res_ec, asio::ip::tcp::resolver::results_type endpoints) {
+          if (res_ec) {
+            final_ec = res_ec;
+            completed = true;
+            deadline.cancel();
+            return;
+          }
+          asio::async_connect(
+              stream_->lowest_layer(), endpoints,
+              [&](const asio::error_code& conn_ec, const asio::ip::tcp::endpoint&) {
+                if (conn_ec) {
+                  final_ec = conn_ec;
+                  completed = true;
+                  deadline.cancel();
+                  return;
+                }
+                asio::error_code nodelay_ec;
+                stream_->lowest_layer().set_option(asio::ip::tcp::no_delay(true), nodelay_ec);
+                stream_->async_handshake(asio::ssl::stream_base::client,
+                                         [&](const asio::error_code& hs_ec) {
+                                           final_ec = hs_ec;
+                                           completed = true;
+                                           deadline.cancel();
+                                         });
+              });
+        });
+
+    io_ctx_.run();
+    if (timed_out) {
+      throw std::runtime_error("TLS connect/handshake timed out");
+    }
+    if (!completed || final_ec) {
+      throw std::runtime_error(final_ec ? final_ec.message() : "TLS connect failed");
+    }
+
+    // Optional constant-time leaf certificate SPKI SHA-256 pinning check.
+    if (!pinned_server_spki_sha256_.empty()) {
+      std::string pin_err;
+      if (!verify_peer_spki_sha256(stream_->native_handle(), pinned_server_spki_sha256_, &pin_err)) {
+        throw std::runtime_error(pin_err);
+      }
+    }
+
+    // Apply optional OS socket read/write timeouts for blocking send_frame/read_frame calls.
+    if (io_timeout_sec_ > 0) {
+      const auto native_fd = stream_->lowest_layer().native_handle();
+#if defined(_WIN32)
+      const DWORD ms = static_cast<DWORD>(io_timeout_sec_) * 1000U;
+      (void)::setsockopt(native_fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms),
+                         sizeof(ms));
+      (void)::setsockopt(native_fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms),
+                         sizeof(ms));
+#else
+      struct timeval tv{};
+      tv.tv_sec = static_cast<long>(io_timeout_sec_);
+      (void)::setsockopt(native_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      (void)::setsockopt(native_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+    }
+
+    connected_.store(true, std::memory_order_release);
     return true;
   } catch (const std::exception& ex) {
     if (error_out != nullptr) {
@@ -108,7 +257,8 @@ bool TlsBinaryClient::connect(std::string_view host, uint16_t port, std::string*
 }
 
 void TlsBinaryClient::close() noexcept {
-  connected_ = false;
+  connected_.store(false, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(write_mutex_);
   if (stream_) {
     asio::error_code ec;
     stream_->lowest_layer().close(ec);
@@ -121,33 +271,34 @@ bool TlsBinaryClient::send_frame(FrameTrack track,
                                  std::span<const uint8_t> payload,
                                  uint16_t flags,
                                  uint16_t request_id) {
-  if (!connected_ || !stream_) return false;
+  if (!connected_.load(std::memory_order_acquire)) return false;
   const auto wire = serialize_wire_frame(track, msg_type, flags, payload, request_id);
   std::lock_guard<std::mutex> lock(write_mutex_);
+  if (!connected_.load(std::memory_order_acquire) || !stream_) return false;
   asio::error_code ec;
   asio::write(*stream_, asio::buffer(wire), ec);
   if (ec) {
-    connected_ = false;
+    connected_.store(false, std::memory_order_release);
     return false;
   }
   return true;
 }
 
 std::optional<ReceivedWireFrame> TlsBinaryClient::read_frame() {
-  if (!connected_ || !stream_) return std::nullopt;
+  if (!connected_.load(std::memory_order_acquire) || !stream_) return std::nullopt;
   // Step 1: Read the fixed 16-byte binary frame header.
   std::array<uint8_t, BinaryFrameHeader::kEncodedSize> hdr_buf{};
   asio::error_code ec;
   asio::read(*stream_, asio::buffer(hdr_buf), ec);
   if (ec) {
-    connected_ = false;
+    connected_.store(false, std::memory_order_release);
     return std::nullopt;
   }
 
   // Step 2: Validate header magic, protocol version, track, and payload bounds.
   ReceivedWireFrame out;
   if (BinaryFrameHeader::decode(hdr_buf, out.header) != ProtocolErrorCode::Ok) {
-    connected_ = false;
+    connected_.store(false, std::memory_order_release);
     return std::nullopt;
   }
   // Step 3: Read the exact payload length declared in the validated header.
@@ -155,7 +306,7 @@ std::optional<ReceivedWireFrame> TlsBinaryClient::read_frame() {
   if (out.header.payload_len > 0) {
     asio::read(*stream_, asio::buffer(out.payload), ec);
     if (ec) {
-      connected_ = false;
+      connected_.store(false, std::memory_order_release);
       return std::nullopt;
     }
   }

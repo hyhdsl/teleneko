@@ -156,6 +156,14 @@ bool MysqlTrackAStore::connect_unlocked() {
   if (cfg_.require_tls || !cfg_.ssl_ca_pem.empty() || !cfg_.ssl_cert_pem.empty()) {
     my_bool enforce = 1;
     mysql_optionsv(conn_, MYSQL_OPT_SSL_ENFORCE, &enforce);
+    // Enforce modern TLS floor (TLS 1.2 / 1.3) to block legacy TLS 1.0/1.1 downgrades.
+#if defined(MARIADB_VERSION_ID)
+    const char* tls_versions = "TLSv1.2,TLSv1.3";
+    mysql_optionsv(conn_, MARIADB_OPT_TLS_VERSION, tls_versions);
+#else
+    const char* tls_versions = "TLSv1.2,TLSv1.3";
+    mysql_options(conn_, MYSQL_OPT_TLS_VERSION, tls_versions);
+#endif
   }
   if (!cfg_.ssl_ca_pem.empty()) {
     mysql_optionsv(conn_, MYSQL_OPT_SSL_CA, cfg_.ssl_ca_pem.c_str());
@@ -598,6 +606,36 @@ StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_active_devices(s
     d.dh_x25519_pub = field_fixed<32>(row, lens, 4);
     d.last_seen_ms = field_i64(row, 5);
     d.created_at_ms = field_i64(row, 6);
+    out.push_back(std::move(d));
+  }
+  return StorageResult<std::vector<DeviceRecord>>::success(std::move(out));
+}
+
+StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_all_devices(std::string_view user_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (conn_ == nullptr) return StorageResult<std::vector<DeviceRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
+  const std::string sql =
+      "SELECT device_id, user_id, device_name, sign_ed25519_pub, dh_x25519_pub, "
+      "revoked_at_ms, last_seen_ms, created_at_ms "
+      "FROM devices WHERE user_id=" + quote_str_unlocked(user_id);
+  if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+    return StorageResult<std::vector<DeviceRecord>>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  std::vector<DeviceRecord> out;
+  while (MYSQL_ROW row = mysql_fetch_row(g.res)) {
+    auto* lens = mysql_fetch_lengths(g.res);
+    DeviceRecord d;
+    d.device_id = field_str(row, lens, 0);
+    d.user_id = field_str(row, lens, 1);
+    d.device_name = field_str(row, lens, 2);
+    d.sign_ed25519_pub = field_fixed<32>(row, lens, 3);
+    d.dh_x25519_pub = field_fixed<32>(row, lens, 4);
+    if (row[5] != nullptr) {
+      d.revoked_at_ms = field_i64(row, 5);
+    }
+    d.last_seen_ms = field_i64(row, 6);
+    d.created_at_ms = field_i64(row, 7);
     out.push_back(std::move(d));
   }
   return StorageResult<std::vector<DeviceRecord>>::success(std::move(out));

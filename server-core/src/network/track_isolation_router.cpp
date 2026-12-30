@@ -120,6 +120,15 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         return make_error(ProtocolErrorCode::InvalidSignature,
                           "Track B offer requires 32-byte X25519 pubkey and 64-byte Ed25519 bind_sig");
       }
+      // Enforce +/-5 minute freshness window to reject replayed historical offers.
+      constexpr int64_t kTrackBHandshakeMaxSkewMs = 5LL * 60LL * 1000LL;
+      const int64_t offer_skew_ms =
+          (now_ms >= offer.created_at_ms()) ? (now_ms - offer.created_at_ms())
+                                            : (offer.created_at_ms() - now_ms);
+      if (offer.created_at_ms() <= 0 || offer_skew_ms > kTrackBHandshakeMaxSkewMs) {
+        return make_error(ProtocolErrorCode::InvalidSignature,
+                          "Track B SessionBindOffer timestamp outside +/-5 minute freshness window");
+      }
       // Verify initiator's Ed25519 device signature over the canonical bind-offer preimage
       // before binding the 1:1 session in RAM (prevents device/key spoofing).
       const auto offer_preimage = shared::crypto::canonical_track_b_bind_offer_payload(
@@ -173,6 +182,14 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         return make_error(
             ProtocolErrorCode::InvalidSignature,
             "Track B accept requires full v2 transcript fields (both 32-byte X25519 pubkeys, initiator IDs, and 64-byte Ed25519 bind_sig)");
+      }
+      constexpr int64_t kTrackBHandshakeMaxSkewMs = 5LL * 60LL * 1000LL;
+      const int64_t accept_skew_ms =
+          (now_ms >= accept.accepted_at_ms()) ? (now_ms - accept.accepted_at_ms())
+                                              : (accept.accepted_at_ms() - now_ms);
+      if (accept.accepted_at_ms() <= 0 || accept_skew_ms > kTrackBHandshakeMaxSkewMs) {
+        return make_error(ProtocolErrorCode::InvalidSignature,
+                          "Track B SessionBindAccept timestamp outside +/-5 minute freshness window");
       }
       // Verify peer's Ed25519 device signature over the canonical v2 transcript bind-accept preimage.
       const auto accept_preimage = shared::crypto::canonical_track_b_bind_accept_payload(
@@ -263,7 +280,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         (req.user_id().empty() && req.username().empty())) {
       return make_error(ProtocolErrorCode::BadFrameHeader, "malformed UserDeviceLookupRequest");
     }
-    const auto res = track_a_.lookup_user_devices(req.user_id(), req.username());
+    const auto res = track_a_.lookup_user_devices(
+        req.user_id(), req.username(), req.include_revoked());
     if (!res.ok()) {
       return make_error(res.status.code, res.status.message);
     }
@@ -276,9 +294,13 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       out->set_device_name(d.device_name);
       out->set_sign_ed25519_pub(d.sign_ed25519_pub.data(), d.sign_ed25519_pub.size());
       out->set_dh_x25519_pub(d.dh_x25519_pub.data(), d.dh_x25519_pub.size());
+      const bool revoked = d.revoked_at_ms.has_value();
       const bool online =
-          device_online_check_fn_ ? device_online_check_fn_(res.value->user_id, d.device_id) : false;
+          (!revoked && device_online_check_fn_)
+              ? device_online_check_fn_(res.value->user_id, d.device_id)
+              : false;
       out->set_is_online(online);
+      out->set_is_revoked(revoked);
       out->set_last_seen_ms(d.last_seen_ms);
       out->set_created_at_ms(d.created_at_ms);
     }

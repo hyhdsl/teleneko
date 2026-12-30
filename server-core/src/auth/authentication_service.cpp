@@ -12,6 +12,33 @@
 
 namespace teleneko::server::auth {
 
+namespace {
+
+std::string sha256_hex_token(std::string_view input) {
+  std::array<uint8_t, crypto_hash_sha256_BYTES> digest{};
+  crypto_hash_sha256(digest.data(),
+                     reinterpret_cast<const unsigned char*>(input.data()),
+                     input.size());
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(digest.size() * 2U);
+  for (uint8_t b : digest) {
+    out.push_back(kHex[(b >> 4U) & 0x0FU]);
+    out.push_back(kHex[b & 0x0FU]);
+  }
+  return out;
+}
+
+bool is_six_digit_totp(std::string_view code) noexcept {
+  if (code.size() != 6U) return false;
+  for (char c : code) {
+    if (c < '0' || c > '9') return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 using shared::crypto::TotpAuthenticator;
 using shared::identity::EntityPrefix;
 using shared::identity::PrefixedUuidV7;
@@ -60,25 +87,29 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authentica
           ProtocolErrorCode::TotpRequired, "TOTP code required");
     }
 
-    // Decrypt at-rest KEK-encrypted TOTP secret when configured; reject mismatched/tampered blobs.
+    // Pre-classify 6-digit numeric TOTP vs recovery code format so an incorrect 6-digit TOTP
+    // NEVER triggers an 8x Argon2id scan across all stored recovery code hashes (anti-CPU-amplification).
+    const bool looks_like_totp = is_six_digit_totp(totp_code);
     std::optional<int64_t> accepted_step;
-    if (totp_kek_.has_value()) {
-      const auto decrypted = TotpAuthenticator::decrypt_totp_secret(
-          user.totp_secret_enc, *totp_kek_, user.user_id);
-      if (decrypted.has_value()) {
+    if (looks_like_totp) {
+      if (totp_kek_.has_value()) {
+        const auto decrypted = TotpAuthenticator::decrypt_totp_secret(
+            user.totp_secret_enc, *totp_kek_, user.user_id);
+        if (decrypted.has_value()) {
+          accepted_step = TotpAuthenticator::verify_code(
+              decrypted->span(), totp_code, now_ms / 1000LL, user.totp_last_step, 1);
+        }
+      } else if (!TotpAuthenticator::is_encrypted_totp_secret(user.totp_secret_enc)) {
         accepted_step = TotpAuthenticator::verify_code(
-            decrypted->span(), totp_code, now_ms / 1000LL, user.totp_last_step, 1);
+            user.totp_secret_enc, totp_code, now_ms / 1000LL, user.totp_last_step, 1);
       }
-    } else if (!TotpAuthenticator::is_encrypted_totp_secret(user.totp_secret_enc)) {
-      accepted_step = TotpAuthenticator::verify_code(
-          user.totp_secret_enc, totp_code, now_ms / 1000LL, user.totp_last_step, 1);
     }
     if (accepted_step.has_value()) {
       // Advance last_step monotonically so the same 30s TOTP code cannot be replayed.
       if (auto st = store_.update_user_totp_step(user.user_id, *accepted_step); !st.ok()) {
         return storage::StorageResult<AuthenticatedPrincipal>::failure(st.code, st.message);
       }
-    } else {
+    } else if (!looks_like_totp && totp_code.size() >= 8U) {
       // Fallback: check single-use Argon2id-hashed TOTP recovery codes and atomically consume on hit.
       bool consumed_recovery = false;
       try {
@@ -109,6 +140,9 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authentica
         return storage::StorageResult<AuthenticatedPrincipal>::failure(
             ProtocolErrorCode::TotpInvalid, "invalid or replayed TOTP / recovery code");
       }
+    } else {
+      return storage::StorageResult<AuthenticatedPrincipal>::failure(
+          ProtocolErrorCode::TotpInvalid, "invalid or replayed TOTP / recovery code");
     }
   }
 
@@ -297,6 +331,9 @@ std::string AuthenticationService::issue_resume_token(std::string_view user_id,
     token.push_back(kHex[(b >> 4U) & 0x0FU]);
     token.push_back(kHex[b & 0x0FU]);
   }
+  // Store only SHA-256(token) in RAM so a server process memory dump does not expose
+  // raw reconnect credentials directly.
+  const std::string token_hash = sha256_hex_token(token);
   std::lock_guard<std::mutex> lock(resume_tokens_mutex_);
   if (resume_tokens_.size() >= 4096U) {
     for (auto it = resume_tokens_.begin(); it != resume_tokens_.end();) {
@@ -307,7 +344,7 @@ std::string AuthenticationService::issue_resume_token(std::string_view user_id,
       }
     }
   }
-  resume_tokens_[token] = ResumeTokenEntry{
+  resume_tokens_[token_hash] = ResumeTokenEntry{
       std::string(user_id), std::string(device_id), now_ms + std::max<int64_t>(1000LL, ttl_ms)};
   return token;
 }
@@ -322,10 +359,11 @@ AuthenticationService::authenticate_with_resume_token(std::string_view username,
         ProtocolErrorCode::AuthenticationFailed, "invalid session resume token");
   }
 
+  const std::string token_hash = sha256_hex_token(resume_token);
   ResumeTokenEntry entry;
   {
     std::lock_guard<std::mutex> lock(resume_tokens_mutex_);
-    const auto it = resume_tokens_.find(std::string(resume_token));
+    const auto it = resume_tokens_.find(token_hash);
     if (it == resume_tokens_.end()) {
       return storage::StorageResult<AuthenticatedPrincipal>::failure(
           ProtocolErrorCode::AuthenticationFailed, "unknown or already-consumed session resume token");

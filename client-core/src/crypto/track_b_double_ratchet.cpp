@@ -42,14 +42,22 @@ bool validate_track_b_ids(std::string_view session_id,
 
 /**
  * @brief Root-KDF ratchet step: mixes an X25519 DH shared secret with the
- *        current root key via HKDF-SHA256 to yield `(new_root_key, new_chain_key)`.
+ *        current root key via HKDF-SHA256, binding session_id and lexicographically
+ *        sorted DH public keys into canonical `info` for contributory key agreement.
  */
 std::optional<std::pair<SecureByteBuffer, SecureByteBuffer>> kdf_root_step(
+    std::string_view session_id,
+    const std::array<uint8_t, 32>& dh_pub_a,
+    const std::array<uint8_t, 32>& dh_pub_b,
     std::span<const uint8_t> root_key,
     std::span<const uint8_t> dh_secret) {
-  static constexpr std::array<uint8_t, 16> kInfo = {
-      't','e','l','e','n','e','k','o','.','r','a','t','c','h','e','t'};
-  auto derived = hkdf_sha256(dh_secret, root_key, kInfo, 64);
+  const bool a_less = std::lexicographical_compare(
+      dh_pub_a.begin(), dh_pub_a.end(), dh_pub_b.begin(), dh_pub_b.end());
+  shared::protocol::CanonicalSerializer info("teleneko.v2.ratchet.root");
+  info.write_string(session_id);
+  info.write_fixed_bytes(a_less ? dh_pub_a : dh_pub_b);
+  info.write_fixed_bytes(a_less ? dh_pub_b : dh_pub_a);
+  auto derived = hkdf_sha256(dh_secret, root_key, info.span(), 64);
   if (!derived.has_value() || derived->size() != 64) {
     return std::nullopt;
   }
@@ -105,7 +113,8 @@ std::optional<TrackBDoubleRatchetSession> TrackBDoubleRatchetSession::create_ini
   // initial public key so it can start encrypting right away.
   auto dh = x25519_shared_secret(s.own_dh_.secret_key, s.peer_dh_pub_);
   if (!dh.has_value()) return std::nullopt;
-  auto step = kdf_root_step(s.root_key_.span(), dh->span());
+  auto step = kdf_root_step(s.session_id_, s.own_dh_.public_key, s.peer_dh_pub_,
+                            s.root_key_.span(), dh->span());
   if (!step.has_value()) return std::nullopt;
   s.root_key_ = std::move(step->first);
   s.send_chain_key_ = std::move(step->second);
@@ -246,7 +255,8 @@ std::optional<uint64_t> TrackBDoubleRatchetSession::decrypt_into_volatile_buffer
 
     auto dh_recv = x25519_shared_secret(own_dh_.secret_key, packet.dh_pub);
     if (!dh_recv.has_value()) return std::nullopt;
-    auto recv_step = kdf_root_step(root_key_.span(), dh_recv->span());
+    auto recv_step = kdf_root_step(session_id_, own_dh_.public_key, packet.dh_pub,
+                                   root_key_.span(), dh_recv->span());
     if (!recv_step.has_value()) return std::nullopt;
     candidate_root = std::move(recv_step->first);
     candidate_recv_ck = std::move(recv_step->second);
@@ -319,7 +329,8 @@ std::optional<uint64_t> TrackBDoubleRatchetSession::decrypt_into_volatile_buffer
     send_msg_num_ = 0;
     auto dh_send = x25519_shared_secret(own_dh_.secret_key, peer_dh_pub_);
     if (!dh_send.has_value()) return std::nullopt;
-    auto send_step = kdf_root_step(root_key_.span(), dh_send->span());
+    auto send_step = kdf_root_step(session_id_, own_dh_.public_key, peer_dh_pub_,
+                                   root_key_.span(), dh_send->span());
     if (!send_step.has_value()) return std::nullopt;
     root_key_ = std::move(send_step->first);
     send_chain_key_ = std::move(send_step->second);

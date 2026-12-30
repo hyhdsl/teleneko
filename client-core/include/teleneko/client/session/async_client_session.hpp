@@ -119,7 +119,9 @@ class AsyncClientSession {
   std::optional<asio::executor_work_guard<asio::io_context::executor_type>> work_guard_;
   std::shared_ptr<asio::ssl::stream<asio::ip::tcp::socket>> stream_;
   asio::ip::tcp::resolver resolver_;
+  asio::steady_timer connect_timer_;
   asio::steady_timer heartbeat_timer_;
+  asio::steady_timer heartbeat_timeout_timer_;
   asio::steady_timer reconnect_timer_;
 
   std::thread io_thread_;
