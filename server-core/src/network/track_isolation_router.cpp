@@ -136,6 +136,12 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       if (!sig_st.ok()) {
         return make_error(sig_st.code, sig_st.message);
       }
+      // Enforce user blocks and target user's direct-message privacy policy on Track B offers.
+      const auto dm_st = track_a_.check_direct_message_allowed(offer.initiator_user_id(),
+                                                               offer.peer_user_id());
+      if (!dm_st.ok()) {
+        return make_error(dm_st.code, dm_st.message);
+      }
       const track_b::DeviceEndpointKey peer{offer.peer_user_id(), offer.peer_device_id()};
       const auto rc = track_b_.bind_session(offer.session_id(), sender, peer);
       if (rc != ProtocolErrorCode::Ok) {
@@ -391,7 +397,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     }
     const auto res = track_a_.update_user_profile(
         principal.principal_id, req.display_name(), req.avatar_sha256(), req.bio(),
-        req.gpg_key_fingerprint(), req.gpg_public_key_armored(), now_ms);
+        req.gpg_key_fingerprint(), req.gpg_public_key_armored(), now_ms, req.dm_policy());
     if (!res.ok()) {
       return make_error(res.status.code, res.status.message);
     }
@@ -403,6 +409,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     resp.set_bio(res.value->bio);
     resp.set_gpg_key_fingerprint(res.value->gpg_key_fingerprint);
     resp.set_gpg_public_key_armored(res.value->gpg_public_key_armored);
+    resp.set_dm_policy(res.value->dm_policy);
     std::string wire;
     resp.SerializeToString(&wire);
     return RoutedFrameResponse{
@@ -432,6 +439,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     resp.set_bio(res.value->bio);
     resp.set_gpg_key_fingerprint(res.value->gpg_key_fingerprint);
     resp.set_gpg_public_key_armored(res.value->gpg_public_key_armored);
+    resp.set_dm_policy(res.value->dm_policy);
     std::string wire;
     resp.SerializeToString(&wire);
     return RoutedFrameResponse{

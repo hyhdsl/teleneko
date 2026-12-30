@@ -385,11 +385,36 @@ class TrackAChatService {
                                          int64_t now_ms);
 
   /**
+   * @brief Returns `true` if @p policy is one of `"everyone"`, `"shared_chat_only"`, or `"nobody"`.
+   */
+  static bool is_valid_dm_policy(std::string_view policy) noexcept;
+
+  /**
+   * @brief Checks whether @p initiator_user_id is allowed to initiate a new 1:1 direct message
+   *        or Track B secret session with @p target_user_id.
+   *
+   * Enforces bidirectional user blocks and the target user's `dm_policy`
+   * (`"everyone"`, `"shared_chat_only"`, or `"nobody"`). Self-initiated sessions are always allowed.
+   */
+  storage::StorageStatus check_direct_message_allowed(std::string_view initiator_user_id,
+                                                      std::string_view target_user_id);
+
+  /**
+   * @brief Updates a registered user's direct-message privacy policy (`"everyone"|"shared_chat_only"|"nobody"`).
+   */
+  storage::StorageResult<storage::UserRecord> set_user_dm_policy(std::string_view user_id,
+                                                                 std::string_view dm_policy,
+                                                                 std::string_view actor_id,
+                                                                 std::string_view actor_kind,
+                                                                 int64_t now_ms);
+
+  /**
    * @brief Updates a registered user's public profile and optional hosted OpenPGP public key.
    *
    * When @p gpg_key_fingerprint or @p gpg_public_key_armored is supplied, both must be valid
    * (or both empty to clear). Any change to the hosted GPG key appends a `USER_GPG_KEY_UPDATED`
-   * entry to `audit_logs`.
+   * entry to `audit_logs`. When @p dm_policy is non-empty, it must be a valid DM privacy policy
+   * and changes append `USER_DM_POLICY_UPDATED` to `audit_logs`.
    */
   storage::StorageResult<storage::UserRecord> update_user_profile(
       std::string_view user_id,
@@ -398,7 +423,8 @@ class TrackAChatService {
       std::string_view bio,
       std::string_view gpg_key_fingerprint = {},
       std::string_view gpg_public_key_armored = {},
-      int64_t now_ms = 0);
+      int64_t now_ms = 0,
+      std::string_view dm_policy = {});
 
   /**
    * @brief Retrieves a registered user's public profile by `user_id` or `username`.

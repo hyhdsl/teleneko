@@ -174,15 +174,16 @@ CliExitCode run_cmd_user_list(const UserListOptions& opts,
           {"user_id", u.user_id},
           {"username", u.username},
           {"status", u.status},
+          {"dm_policy", u.dm_policy},
           {"totp_enabled", u.totp_enabled},
           {"created_at_ms", u.created_at_ms},
       });
     }
     out << arr.dump(2) << "\n";
   } else {
-    out << "USER_ID\tUSERNAME\tSTATUS\tTOTP\tCREATED_AT_MS\n";
+    out << "USER_ID\tUSERNAME\tSTATUS\tDM_POLICY\tTOTP\tCREATED_AT_MS\n";
     for (const auto& u : *res.value) {
-      out << u.user_id << "\t" << u.username << "\t" << u.status << "\t"
+      out << u.user_id << "\t" << u.username << "\t" << u.status << "\t" << u.dm_policy << "\t"
           << (u.totp_enabled ? "on" : "off") << "\t" << u.created_at_ms << "\n";
     }
   }
@@ -230,6 +231,7 @@ CliExitCode run_cmd_user_info(const UserInfoOptions& opts,
         {"bio", u.bio},
         {"gpg_key_fingerprint", u.gpg_key_fingerprint},
         {"has_gpg_public_key", !u.gpg_public_key_armored.empty()},
+        {"dm_policy", u.dm_policy},
         {"status", u.status},
         {"totp_enabled", u.totp_enabled},
         {"remaining_recovery_codes", remaining_codes},
@@ -245,6 +247,7 @@ CliExitCode run_cmd_user_info(const UserInfoOptions& opts,
         << "bio: " << u.bio << "\n"
         << "gpg_key_fingerprint: " << u.gpg_key_fingerprint << "\n"
         << "has_gpg_public_key: " << (!u.gpg_public_key_armored.empty() ? "true" : "false") << "\n"
+        << "dm_policy: " << u.dm_policy << "\n"
         << "status: " << u.status << "\n"
         << "totp_enabled: " << (u.totp_enabled ? "true" : "false") << "\n"
         << "remaining_recovery_codes: " << remaining_codes << "\n"
@@ -278,6 +281,44 @@ CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts,
     out << nlohmann::json{{"user_id", opts.user_id}, {"status", opts.status}}.dump(2) << "\n";
   } else {
     out << style.ok_tag() << "Updated user " << opts.user_id << " status -> " << opts.status << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_user_set_dm_policy(const UserSetDmPolicyOptions& opts,
+                                       const OutputStyle& style,
+                                       std::ostream& out,
+                                       std::ostream& err) {
+  if (!PrefixedUuidV7::parse_expecting(opts.user_id, EntityPrefix::User).has_value() ||
+      !server::track_a::TrackAChatService::is_valid_dm_policy(opts.dm_policy)) {
+    err << style.err_tag()
+        << "--user-id (u_<uuidv7>) and --policy (everyone|shared_chat_only|nobody) are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  server::track_a::TrackAChatService svc(*store, shared::crypto::Ed25519KeyPair::generate());
+  const auto res = svc.set_user_dm_policy(opts.user_id, opts.dm_policy, "cli_admin", "cli",
+                                          current_utc_ms());
+  if (!res.ok()) {
+    err << style.err_tag() << "update user dm_policy failed: " << res.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    nlohmann::json j = {
+        {"user_id", res.value->user_id},
+        {"dm_policy", res.value->dm_policy},
+    };
+    out << j.dump(2) << "\n";
+  } else {
+    out << style.ok_tag() << "Updated user " << res.value->user_id << " dm_policy -> "
+        << res.value->dm_policy << "\n";
   }
   return CliExitCode::Ok;
 }

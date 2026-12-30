@@ -299,7 +299,7 @@ StorageResult<UserRecord> SqliteTrackAStore::find_user_by_id(std::string_view us
   const char* sql =
       "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, "
       "totp_enabled, totp_last_step, recovery_codes_hash_json, status, created_at_ms, "
-      "display_name, avatar_sha256, bio, gpg_key_fingerprint, gpg_public_key_armored "
+      "display_name, avatar_sha256, bio, gpg_key_fingerprint, gpg_public_key_armored, dm_policy "
       "FROM users WHERE user_id = ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -324,6 +324,7 @@ StorageResult<UserRecord> SqliteTrackAStore::find_user_by_id(std::string_view us
   u.bio = col_text(g.stmt, 12);
   u.gpg_key_fingerprint = col_text(g.stmt, 13);
   u.gpg_public_key_armored = col_text(g.stmt, 14);
+  u.dm_policy = col_text(g.stmt, 15);
   return StorageResult<UserRecord>::success(std::move(u));
 }
 
@@ -333,7 +334,7 @@ StorageResult<UserRecord> SqliteTrackAStore::find_user_by_username(std::string_v
   const char* sql =
       "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, "
       "totp_enabled, totp_last_step, recovery_codes_hash_json, status, created_at_ms, "
-      "display_name, avatar_sha256, bio, gpg_key_fingerprint, gpg_public_key_armored "
+      "display_name, avatar_sha256, bio, gpg_key_fingerprint, gpg_public_key_armored, dm_policy "
       "FROM users WHERE username = ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -358,6 +359,7 @@ StorageResult<UserRecord> SqliteTrackAStore::find_user_by_username(std::string_v
   u.bio = col_text(g.stmt, 12);
   u.gpg_key_fingerprint = col_text(g.stmt, 13);
   u.gpg_public_key_armored = col_text(g.stmt, 14);
+  u.dm_policy = col_text(g.stmt, 15);
   return StorageResult<UserRecord>::success(std::move(u));
 }
 
@@ -366,7 +368,7 @@ StorageResult<std::vector<UserRecord>> SqliteTrackAStore::list_users(uint32_t li
   StmtGuard g;
   const char* sql =
       "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, "
-      "totp_enabled, totp_last_step, recovery_codes_hash_json, status, created_at_ms "
+      "totp_enabled, totp_last_step, recovery_codes_hash_json, status, created_at_ms, dm_policy "
       "FROM users ORDER BY created_at_ms DESC LIMIT ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<std::vector<UserRecord>>::failure(
@@ -386,6 +388,7 @@ StorageResult<std::vector<UserRecord>> SqliteTrackAStore::list_users(uint32_t li
     u.recovery_codes_hash_json = col_text(g.stmt, 7);
     u.status = col_text(g.stmt, 8);
     u.created_at_ms = sqlite3_column_int64(g.stmt, 9);
+    u.dm_policy = col_text(g.stmt, 10);
     users.push_back(std::move(u));
   }
   return StorageResult<std::vector<UserRecord>>::success(std::move(users));
@@ -1975,6 +1978,25 @@ StorageStatus SqliteTrackAStore::update_user_profile(std::string_view user_id,
   bind_text(g.stmt, 4, gpg_key_fingerprint);
   bind_text(g.stmt, 5, gpg_public_key_armored);
   bind_text(g.stmt, 6, user_id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "user not found");
+  }
+  return StorageStatus::success();
+}
+
+StorageStatus SqliteTrackAStore::set_user_dm_policy(std::string_view user_id,
+                                                    std::string_view dm_policy) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql = "UPDATE users SET dm_policy = ? WHERE user_id = ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, dm_policy);
+  bind_text(g.stmt, 2, user_id);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }

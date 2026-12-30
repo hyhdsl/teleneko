@@ -345,7 +345,7 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_id(std::string_view use
   const std::string sql =
       "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, totp_enabled, "
       "totp_last_step, recovery_codes_hash_json, status, created_at_ms, display_name, avatar_sha256, "
-      "bio, gpg_key_fingerprint, COALESCE(gpg_public_key_armored, '') "
+      "bio, gpg_key_fingerprint, COALESCE(gpg_public_key_armored, ''), dm_policy "
       "FROM users WHERE user_id=" +
       quote_str_unlocked(user_id);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
@@ -371,6 +371,7 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_id(std::string_view use
   u.bio = field_str(row, lens, 12);
   u.gpg_key_fingerprint = field_str(row, lens, 13);
   u.gpg_public_key_armored = field_str(row, lens, 14);
+  u.dm_policy = field_str(row, lens, 15);
   return StorageResult<UserRecord>::success(std::move(u));
 }
 
@@ -380,7 +381,7 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_username(std::string_vi
   const std::string sql =
       "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, totp_enabled, "
       "totp_last_step, recovery_codes_hash_json, status, created_at_ms, display_name, avatar_sha256, "
-      "bio, gpg_key_fingerprint, COALESCE(gpg_public_key_armored, '') "
+      "bio, gpg_key_fingerprint, COALESCE(gpg_public_key_armored, ''), dm_policy "
       "FROM users WHERE username=" +
       quote_str_unlocked(username);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
@@ -406,6 +407,7 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_username(std::string_vi
   u.bio = field_str(row, lens, 12);
   u.gpg_key_fingerprint = field_str(row, lens, 13);
   u.gpg_public_key_armored = field_str(row, lens, 14);
+  u.dm_policy = field_str(row, lens, 15);
   return StorageResult<UserRecord>::success(std::move(u));
 }
 
@@ -423,7 +425,7 @@ StorageResult<std::vector<UserRecord>> MysqlTrackAStore::list_users(uint32_t lim
   }
   const std::string sql =
       "SELECT user_id, username, password_hash, identity_ed25519_pub, totp_secret_enc, "
-      "totp_enabled, totp_last_step, recovery_codes_hash_json, status, created_at_ms "
+      "totp_enabled, totp_last_step, recovery_codes_hash_json, status, created_at_ms, dm_policy "
       "FROM users ORDER BY created_at_ms DESC LIMIT " + std::to_string(limit);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<std::vector<UserRecord>>::failure(
@@ -446,6 +448,7 @@ StorageResult<std::vector<UserRecord>> MysqlTrackAStore::list_users(uint32_t lim
     u.recovery_codes_hash_json = field_str(row, lens, 7);
     u.status = field_str(row, lens, 8);
     u.created_at_ms = field_i64(row, 9);
+    u.dm_policy = field_str(row, lens, 10);
     users.push_back(std::move(u));
   }
   return StorageResult<std::vector<UserRecord>>::success(std::move(users));
@@ -1616,6 +1619,13 @@ StorageStatus MysqlTrackAStore::update_user_profile(std::string_view user_id,
                        ", bio=" + quote_str_unlocked(bio) +
                        ", gpg_key_fingerprint=" + quote_str_unlocked(gpg_key_fingerprint) +
                        ", gpg_public_key_armored=" + quote_str_unlocked(gpg_public_key_armored) +
+                       " WHERE user_id=" + quote_str_unlocked(user_id));
+}
+
+StorageStatus MysqlTrackAStore::set_user_dm_policy(std::string_view user_id,
+                                                   std::string_view dm_policy) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return exec_unlocked("UPDATE users SET dm_policy=" + quote_str_unlocked(dm_policy) +
                        " WHERE user_id=" + quote_str_unlocked(user_id));
 }
 

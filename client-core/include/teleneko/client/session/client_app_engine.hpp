@@ -133,6 +133,7 @@ struct UserProfileView {
   std::string bio;
   std::string gpg_key_fingerprint;
   std::string gpg_public_key_armored;
+  std::string dm_policy = "everyone";  ///< `"everyone"|"shared_chat_only"|"nobody"`.
 };
 
 /**
@@ -733,7 +734,7 @@ class ClientAppEngine {
       std::chrono::milliseconds timeout = kDefaultRpcTimeout);
 
   /**
-   * @brief Updates the authenticated user's public profile.
+   * @brief Updates the authenticated user's public profile and optional DM privacy policy.
    */
   EngineResult<UserProfileView> update_profile(
       const std::string& display_name,
@@ -741,6 +742,15 @@ class ClientAppEngine {
       const std::string& bio = "",
       const std::string& gpg_key_fingerprint = "",
       const std::string& gpg_public_key_armored = "",
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout,
+      const std::string& dm_policy = "");
+
+  /**
+   * @brief Updates only the authenticated user's direct-message privacy policy
+   *        (`"everyone"|"shared_chat_only"|"nobody"`), preserving existing profile fields.
+   */
+  EngineResult<UserProfileView> set_dm_policy(
+      const std::string& dm_policy,
       std::chrono::milliseconds timeout = kDefaultRpcTimeout);
 
   /**

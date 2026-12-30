@@ -1169,7 +1169,8 @@ EngineResult<UserProfileView> ClientAppEngine::get_profile(const std::string& us
   }
   return EngineResult<UserProfileView>::success(UserProfileView{
       resp.user_id(), resp.username(), resp.display_name(), resp.avatar_sha256(), resp.bio(),
-      resp.gpg_key_fingerprint(), resp.gpg_public_key_armored()});
+      resp.gpg_key_fingerprint(), resp.gpg_public_key_armored(),
+      resp.dm_policy().empty() ? "everyone" : resp.dm_policy()});
 }
 
 EngineResult<UserProfileView> ClientAppEngine::update_profile(
@@ -1178,13 +1179,15 @@ EngineResult<UserProfileView> ClientAppEngine::update_profile(
     const std::string& bio,
     const std::string& gpg_key_fingerprint,
     const std::string& gpg_public_key_armored,
-    std::chrono::milliseconds timeout) {
+    std::chrono::milliseconds timeout,
+    const std::string& dm_policy) {
   teleneko::proto::control::UserProfileUpdateRequest req;
   req.set_display_name(display_name);
   req.set_avatar_sha256(avatar_sha256);
   req.set_bio(bio);
   req.set_gpg_key_fingerprint(gpg_key_fingerprint);
   req.set_gpg_public_key_armored(gpg_public_key_armored);
+  req.set_dm_policy(dm_policy);
   const auto rpc = send_rpc_frame(FrameTrack::Control, FrameMsgType::ControlUpdateProfile,
                                   serialize_proto(req), timeout);
   if (!rpc.ok) return EngineResult<UserProfileView>::failure(rpc.code, rpc.error);
@@ -1195,7 +1198,25 @@ EngineResult<UserProfileView> ClientAppEngine::update_profile(
   }
   return EngineResult<UserProfileView>::success(UserProfileView{
       resp.user_id(), resp.username(), resp.display_name(), resp.avatar_sha256(), resp.bio(),
-      resp.gpg_key_fingerprint(), resp.gpg_public_key_armored()});
+      resp.gpg_key_fingerprint(), resp.gpg_public_key_armored(),
+      resp.dm_policy().empty() ? "everyone" : resp.dm_policy()});
+}
+
+EngineResult<UserProfileView> ClientAppEngine::set_dm_policy(
+    const std::string& dm_policy,
+    std::chrono::milliseconds timeout) {
+  const std::string self_id = snapshot().user_id;
+  if (self_id.empty()) {
+    return EngineResult<UserProfileView>::failure(ProtocolErrorCode::Forbidden,
+                                                  "not authenticated");
+  }
+  const auto cur = get_profile(self_id, "", timeout);
+  if (!cur.ok) {
+    return cur;
+  }
+  return update_profile(cur.value->display_name, cur.value->avatar_sha256, cur.value->bio,
+                        cur.value->gpg_key_fingerprint, cur.value->gpg_public_key_armored,
+                        timeout, dm_policy);
 }
 
 EngineResult<EmptyOk> ClientAppEngine::update_presence(const std::string& status,

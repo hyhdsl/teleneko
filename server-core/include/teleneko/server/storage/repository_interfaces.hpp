@@ -119,6 +119,7 @@ struct UserRecord {
   std::string bio;                             ///< Optional public UTF-8 user bio (<= 256 bytes).
   std::string gpg_key_fingerprint;             ///< Optional uppercase 40-hex or 64-hex OpenPGP fingerprint.
   std::string gpg_public_key_armored;          ///< Optional ASCII-armored PGP public key block (<= 32 KiB).
+  std::string dm_policy = "everyone";          ///< Direct-message privacy policy (`"everyone"`, `"shared_chat_only"`, `"nobody"`).
 };
 
 /**
@@ -675,6 +676,9 @@ class ITrackAStore {
                                             std::string_view bio,
                                             std::string_view gpg_key_fingerprint,
                                             std::string_view gpg_public_key_armored) = 0;
+  /// @brief Updates a registered user's direct-message privacy policy (`"everyone"|"shared_chat_only"|"nobody"`).
+  virtual StorageStatus set_user_dm_policy(std::string_view user_id,
+                                           std::string_view dm_policy) = 0;
   /// @brief Renames an existing Track A chat (`chats.title`).
   virtual StorageStatus rename_chat(std::string_view chat_id, std::string_view new_title) = 0;
   /// @brief Atomically transfers Track A chat ownership from @p from_owner_id (demoted to Admin)

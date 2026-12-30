@@ -457,6 +457,14 @@ int run_cli_argv(int argc,
   cmd_user_status->add_option("--user-id", user_status_opts.user_id, "User ID (u_<uuidv7>)")->required();
   cmd_user_status->add_option("--status", user_status_opts.status, "Account status (active|disabled)")->required();
 
+  UserSetDmPolicyOptions user_dm_policy_opts;
+  auto* cmd_user_dm_policy = grp_user->add_subcommand(
+      "set-dm-policy", "Set a user or bot direct-message privacy policy");
+  cmd_user_dm_policy->fallthrough(true);
+  cmd_user_dm_policy->add_option("--user-id", user_dm_policy_opts.user_id, "User ID (u_<uuidv7>)")->required();
+  cmd_user_dm_policy->add_option("--policy", user_dm_policy_opts.dm_policy,
+                                 "DM policy (everyone|shared_chat_only|nobody)")->required();
+
   UserResetRecoveryCodesOptions user_reset_rc_opts;
   auto* cmd_user_reset_rc = grp_user->add_subcommand("reset-recovery-codes", "Regenerate single-use TOTP recovery codes");
   cmd_user_reset_rc->fallthrough(true);
@@ -838,6 +846,10 @@ int run_cli_argv(int argc,
   if (cmd_user_status->parsed()) {
     user_status_opts.conn = global_conn;
     return static_cast<int>(run_cmd_user_set_status(user_status_opts, style, out, err));
+  }
+  if (cmd_user_dm_policy->parsed()) {
+    user_dm_policy_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_user_set_dm_policy(user_dm_policy_opts, style, out, err));
   }
   if (cmd_user_reset_rc->parsed()) {
     user_reset_rc_opts.conn = global_conn;

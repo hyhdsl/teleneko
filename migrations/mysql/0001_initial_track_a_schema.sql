@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS users (
   avatar_sha256 VARCHAR(64) NOT NULL DEFAULT '',
   bio VARCHAR(512) NOT NULL DEFAULT '',
   gpg_key_fingerprint VARCHAR(64) NOT NULL DEFAULT '',
-  gpg_public_key_armored MEDIUMTEXT NULL
+  gpg_public_key_armored MEDIUMTEXT NULL,
+  dm_policy ENUM('everyone', 'shared_chat_only', 'nobody') NOT NULL DEFAULT 'everyone'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS devices (
