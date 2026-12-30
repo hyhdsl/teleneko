@@ -193,6 +193,7 @@ struct UserDeviceView {
   std::array<uint8_t, 32> sign_ed25519_pub{};
   std::array<uint8_t, 32> dh_x25519_pub{};
   bool is_online = false;
+  bool is_revoked = false;
   int64_t last_seen_ms = 0;
   int64_t created_at_ms = 0;
 };
@@ -389,12 +390,22 @@ class ClientAppEngine {
       std::chrono::milliseconds timeout = kDefaultRpcTimeout);
 
   /**
-   * @brief Queries active enrolled devices and public keys for a registered user.
+   * @brief Queries enrolled devices and public keys for a registered user.
+   *
+   * When @p include_revoked is `true`, also returns revoked devices (`is_revoked == true`)
+   * for read-only historical Ed25519 signature verification.
    */
   EngineResult<UserDeviceDirectoryView> lookup_user_devices(
       const std::string& user_id,
       const std::string& username = "",
-      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout,
+      bool include_revoked = false);
+
+  /**
+   * @brief Explicitly clears the locally pinned server Merkle checkpoint Ed25519 public key
+   *        so the client can re-pin after a deliberate operator key rotation.
+   */
+  void reset_pinned_server_checkpoint_key();
 
   /**
    * @brief Revokes one of the caller's enrolled devices (`ControlDeviceRevoke`).

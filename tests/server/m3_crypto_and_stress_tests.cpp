@@ -592,4 +592,83 @@ TEST(TrackAAuditPolicyComplianceTest, ServerRejectsMissingStaleWrongModeAndWrong
   EXPECT_TRUE(submit_with(env_ok->wrapped_dek_audit, 3).ok());
 }
 
+TEST(TrackBHandshakeFreshnessAndAuthHardeningTest, RejectsStaleOffersAndHashesResumeTokens) {
+  M3TestEnv env;
+  const int64_t now = 1'780'000'000'000LL;
+
+  const auto alice_sign = Ed25519KeyPair::generate();
+  const auto alice_dh = X25519KeyPair::generate();
+  const auto bob_sign = Ed25519KeyPair::generate();
+  const auto bob_dh = X25519KeyPair::generate();
+
+  const std::string alice_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string bob_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string alice_dev = PrefixedUuidV7::generate(EntityPrefix::Device).str();
+  const std::string bob_dev = PrefixedUuidV7::generate(EntityPrefix::Device).str();
+
+  UserRecord au;
+  au.user_id = alice_id;
+  au.username = "fresh_alice";
+  au.password_hash = *TotpAuthenticator::hash_secret_argon2id("pass-alice-123");
+  au.identity_ed25519_pub = alice_sign.public_key;
+  au.created_at_ms = now;
+  ASSERT_TRUE(env.store.create_user(au).ok());
+  ASSERT_TRUE(env.store.register_device(
+                  DeviceRecord{alice_dev, alice_id, "a-dev", alice_sign.public_key,
+                               alice_dh.public_key, std::nullopt, now, now})
+                  .ok());
+
+  UserRecord bu;
+  bu.user_id = bob_id;
+  bu.username = "fresh_bob";
+  bu.password_hash = *TotpAuthenticator::hash_secret_argon2id("pass-bob-123");
+  bu.identity_ed25519_pub = bob_sign.public_key;
+  bu.created_at_ms = now;
+  ASSERT_TRUE(env.store.create_user(bu).ok());
+  ASSERT_TRUE(env.store.register_device(
+                  DeviceRecord{bob_dev, bob_id, "b-dev", bob_sign.public_key,
+                               bob_dh.public_key, std::nullopt, now, now})
+                  .ok());
+
+  ASSERT_EQ(env.track_b.register_online_device({alice_id, alice_dev}, nullptr),
+            ProtocolErrorCode::Ok);
+  ASSERT_EQ(env.track_b.register_online_device({bob_id, bob_dev}, nullptr),
+            ProtocolErrorCode::Ok);
+
+  // 1. Stale Track B offer (10 minutes old -> outside +/-5 min window) MUST be rejected.
+  const std::string sid = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
+  const auto alice_eph = X25519KeyPair::generate();
+  const int64_t stale_ts = now - 10LL * 60LL * 1000LL;
+  teleneko::proto::track_b::SessionBindOffer stale_offer;
+  stale_offer.set_session_id(sid);
+  stale_offer.set_initiator_user_id(alice_id);
+  stale_offer.set_initiator_device_id(alice_dev);
+  stale_offer.set_peer_user_id(bob_id);
+  stale_offer.set_peer_device_id(bob_dev);
+  stale_offer.set_ephemeral_x25519_pub(alice_eph.public_key.data(), alice_eph.public_key.size());
+  stale_offer.set_created_at_ms(stale_ts);
+  const auto stale_pre = canonical_track_b_bind_offer_payload(
+      sid, alice_id, alice_dev, bob_id, bob_dev, alice_eph.public_key, stale_ts);
+  const auto stale_sig = *ed25519_sign(stale_pre, alice_sign.secret_key);
+  stale_offer.set_bind_sig(stale_sig.data(), stale_sig.size());
+
+  std::string wire;
+  stale_offer.SerializeToString(&wire);
+  BinaryFrameHeader hdr{BinaryFrameHeader::kCurrentVersion, FrameTrack::TrackB,
+                        FrameMsgType::TrackBSessionOffer, 0, 1,
+                        static_cast<uint32_t>(wire.size())};
+  const AuthenticatedPrincipal alice_p{alice_id, alice_dev, false};
+  const auto stale_resp = env.router.dispatch(
+      alice_p, hdr,
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()), now);
+  EXPECT_EQ(stale_resp.msg_type, FrameMsgType::ControlError);
+  EXPECT_EQ(env.track_b.active_session_count(), 0U);
+
+  // 2. Hashed RAM-only resume token works exactly once and rejects replay.
+  const std::string rtok = env.auth.issue_resume_token(alice_id, alice_dev, now);
+  EXPECT_EQ(rtok.size(), 64U);
+  EXPECT_TRUE(env.auth.authenticate_with_resume_token("fresh_alice", alice_dev, rtok, now + 1000).ok());
+  EXPECT_FALSE(env.auth.authenticate_with_resume_token("fresh_alice", alice_dev, rtok, now + 2000).ok());
+}
+
 }  // namespace
