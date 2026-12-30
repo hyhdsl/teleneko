@@ -244,6 +244,17 @@ class SqliteTrackAStore final : public ITrackAStore {
                                       std::string_view blocked_user_id) override;
   StorageResult<std::vector<std::string>> list_blocked_users(
       std::string_view blocker_user_id) override;
+  StorageStatus upsert_user_gpg_key(const UserGpgKeyRecord& key) override;
+  StorageResult<std::vector<UserGpgKeyRecord>> list_user_gpg_keys(
+      std::string_view user_id) override;
+  StorageResult<UserGpgKeyRecord> find_user_gpg_key(std::string_view user_id,
+                                                    std::string_view fingerprint) override;
+  StorageStatus retire_active_user_gpg_keys(std::string_view user_id,
+                                            int64_t retired_at_ms) override;
+  StorageStatus update_user_gpg_key_status(std::string_view user_id,
+                                           std::string_view fingerprint,
+                                           std::string_view status,
+                                           int64_t updated_at_ms) override;
 
  private:
   /// @brief Executes one or more SQL statements via `sqlite3_exec` (caller must hold `mutex_`).

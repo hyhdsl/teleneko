@@ -106,6 +106,30 @@ std::string MessageContentCodec::canonical_gpg_signable_text(
   return out;
 }
 
+std::string MessageContentCodec::canonical_gpg_signable_text_v2(
+    const StructuredMessageContent& content,
+    const GpgSignContext& ctx) {
+  std::string out = "teleneko.v2.gpg.content\n";
+  out += "scope=" + (ctx.content_scope.empty() ? std::string("message") : ctx.content_scope) + "\n";
+  out += "chat_id=" + ctx.chat_id + "\n";
+  out += "sender_id=" + ctx.sender_id + "\n";
+  out += "created_at_ms=" + std::to_string(ctx.created_at_ms) + "\n";
+  out += "version=" + std::to_string(content.content_version) + "\n";
+  out += "kind=" + std::to_string(static_cast<uint32_t>(content.kind)) + "\n";
+  std::vector<std::string> shas;
+  shas.reserve(content.attachments.size());
+  for (const auto& att : content.attachments) {
+    shas.push_back(att.sha256_hex);
+  }
+  std::sort(shas.begin(), shas.end());
+  for (const auto& sha : shas) {
+    out += "attachment=" + sha + "\n";
+  }
+  out += "\n";
+  out += content.body;
+  return out;
+}
+
 bool MessageContentCodec::validate(const StructuredMessageContent& content,
                                    std::string* error_out) noexcept {
   if (content.content_version != kCurrentVersion) {

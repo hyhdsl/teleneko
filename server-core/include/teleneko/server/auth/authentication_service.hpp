@@ -274,6 +274,54 @@ class AuthenticationService {
       int64_t now_ms,
       size_t count = 8);
 
+  /**
+   * @brief Step 1 result of GPG Proof-of-Possession binding/rotation challenge.
+   */
+  struct BeginGpgBindResult {
+    std::string nonce;           ///< Random 128-bit hex challenge nonce.
+    std::string challenge_text;  ///< Canonical UTF-8 challenge to detach-sign with GPG private key.
+    int64_t expires_at_ms = 0;   ///< Challenge deadline (UTC epoch ms; 5-minute TTL).
+  };
+
+  /**
+   * @brief Step 1 of GPG public key bind/rotation: verifies password + TOTP and issues a one-time
+   *        RAM-only Proof-of-Possession challenge bound to `user_id` and `nonce`.
+   */
+  storage::StorageResult<BeginGpgBindResult> begin_gpg_key_bind(
+      std::string_view user_id,
+      std::string_view current_password,
+      std::string_view totp_code,
+      int64_t now_ms,
+      int64_t ttl_ms = 300'000LL);
+
+  /**
+   * @brief Step 2 of GPG public key bind/rotation: inspects armored public key (single valid primary
+   *        key matching declared fingerprint), verifies detached PoP signature over the challenge,
+   *        retires any previous active key in `user_gpg_keys`, and activates the new key.
+   */
+  storage::StorageResult<storage::UserGpgKeyRecord> commit_gpg_key_bind(
+      std::string_view user_id,
+      std::string_view declared_fingerprint,
+      std::string_view public_key_armored,
+      std::string_view pop_armored_signature,
+      int64_t now_ms);
+
+  /**
+   * @brief Explicitly revokes a user's active or retired hosted GPG public key after verifying
+   *        password + TOTP. Clears `users.gpg_*` if the revoked key was active.
+   */
+  storage::StorageStatus revoke_gpg_key(std::string_view user_id,
+                                        std::string_view fingerprint,
+                                        std::string_view current_password,
+                                        std::string_view totp_code,
+                                        int64_t now_ms);
+
+  /**
+   * @brief Lists all hosted GPG keys (`active`, `retired`, `revoked`) for @p user_id or @p username.
+   */
+  storage::StorageResult<std::pair<std::string, std::vector<storage::UserGpgKeyRecord>>>
+  list_user_gpg_keys(std::string_view user_id, std::string_view username = {});
+
  private:
   struct ResumeTokenEntry {
     std::string user_id;
@@ -285,6 +333,12 @@ class AuthenticationService {
     std::vector<uint8_t> raw_secret;
     int64_t expires_at_ms = 0;
     bool was_rotation = false;
+  };
+
+  struct PendingGpgBindEntry {
+    std::string nonce;
+    std::string challenge_text;
+    int64_t expires_at_ms = 0;
   };
 
   /// @brief Shared atomic verifier for 6-digit TOTP or single-use recovery codes (replay-safe).
@@ -300,6 +354,8 @@ class AuthenticationService {
   std::unordered_map<std::string, ResumeTokenEntry> resume_tokens_;
   std::mutex pending_totp_mutex_;                    ///< Protects RAM-only pending 2-step TOTP enrollments.
   std::unordered_map<std::string, PendingTotpSetupEntry> pending_totp_setups_;
+  std::mutex pending_gpg_mutex_;                     ///< Protects RAM-only one-time GPG PoP challenges.
+  std::unordered_map<std::string, PendingGpgBindEntry> pending_gpg_challenges_;
 };
 
 }  // namespace teleneko::server::auth

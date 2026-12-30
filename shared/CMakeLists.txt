@@ -14,6 +14,7 @@ add_library(teleneko_shared STATIC
   src/crypto/dual_key_envelope.cpp
   src/crypto/merkle_hash_tree.cpp
   src/crypto/totp_authenticator.cpp
+  src/crypto/gpg_detached_signer.cpp
 )
 
 target_include_directories(teleneko_shared PUBLIC

@@ -727,16 +727,9 @@ TEST(LiveTlsPresenceTypingReactionsAndBlocksE2E, FullDuplexPushAndInvisibleMaski
 
   // 3. Live Profile Update (including hosted GPG public key) + Peer Fetch over TLS 1.3.
   {
-    const std::string test_fpr = "0123456789abcdef0123456789abcdef01234567";
-    const std::string test_pub =
-        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n"
-        "mQENBFexampleTestKeyBlockDataOnly0000000000000000000000000000000\n"
-        "-----END PGP PUBLIC KEY BLOCK-----\n";
     teleneko::proto::control::UserProfileUpdateRequest up;
     up.set_display_name("Alice TLS");
     up.set_bio("Encrypted everywhere");
-    up.set_gpg_key_fingerprint(test_fpr);
-    up.set_gpg_public_key_armored(test_pub);
     std::string w;
     up.SerializeToString(&w);
     const uint16_t rid = alice->submit(CmdSendWireFrame{
@@ -748,10 +741,35 @@ TEST(LiveTlsPresenceTypingReactionsAndBlocksE2E, FullDuplexPushAndInvisibleMaski
     ASSERT_TRUE(prof.ParseFromArray(r->payload.data(), static_cast<int>(r->payload.size())));
     EXPECT_EQ(prof.display_name(), "Alice TLS");
     EXPECT_EQ(prof.bio(), "Encrypted everywhere");
-    EXPECT_EQ(prof.gpg_key_fingerprint(), "0123456789ABCDEF0123456789ABCDEF01234567");
-    EXPECT_EQ(prof.gpg_public_key_armored(), test_pub);
 
-    // Bob fetches Alice's hosted GPG public key via ControlGetProfile.
+    // GPG-2: Attempting to inject an unverified GPG key via ControlUpdateProfile must be rejected.
+    const std::string test_fpr = "0123456789abcdef0123456789abcdef01234567";
+    const std::string test_pub =
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n"
+        "mQENBFexampleTestKeyBlockDataOnly0000000000000000000000000000000\n"
+        "-----END PGP PUBLIC KEY BLOCK-----\n";
+    up.set_gpg_key_fingerprint(test_fpr);
+    up.set_gpg_public_key_armored(test_pub);
+    w.clear();
+    up.SerializeToString(&w);
+    const uint16_t bad_gpg_rid = alice->submit(CmdSendWireFrame{
+        FrameTrack::Control, FrameMsgType::ControlUpdateProfile,
+        std::vector<uint8_t>(w.begin(), w.end())});
+    bool saw_forbidden = false;
+    const auto err_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < err_deadline) {
+      auto ev = alice->wait_for_event(std::chrono::milliseconds(100));
+      if (!ev.has_value()) continue;
+      if (const auto* perr = std::get_if<EvtProtocolError>(&*ev);
+          perr != nullptr && perr->request_id == bad_gpg_rid) {
+        EXPECT_EQ(perr->code, ProtocolErrorCode::Forbidden);
+        saw_forbidden = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(saw_forbidden);
+
+    // Bob fetches Alice's public profile via ControlGetProfile.
     teleneko::proto::control::UserProfileGetRequest gp;
     gp.set_user_id(alice_id);
     std::string gw;
@@ -763,8 +781,9 @@ TEST(LiveTlsPresenceTypingReactionsAndBlocksE2E, FullDuplexPushAndInvisibleMaski
     ASSERT_TRUE(gr.has_value());
     teleneko::proto::control::UserProfilePayload fetched;
     ASSERT_TRUE(fetched.ParseFromArray(gr->payload.data(), static_cast<int>(gr->payload.size())));
-    EXPECT_EQ(fetched.gpg_key_fingerprint(), "0123456789ABCDEF0123456789ABCDEF01234567");
-    EXPECT_EQ(fetched.gpg_public_key_armored(), test_pub);
+    EXPECT_EQ(fetched.display_name(), "Alice TLS");
+    EXPECT_EQ(fetched.bio(), "Encrypted everywhere");
+    EXPECT_TRUE(fetched.gpg_key_fingerprint().empty());
   }
 
   bob->stop();
@@ -835,28 +854,19 @@ TEST(GpgMessageSigningAndHostingTest, ValidatesCodecHostingAuditAndStatusParser)
   u.created_at_ms = t0;
   ASSERT_TRUE(store.create_user(u).ok());
 
-  // Half-specified GPG key must be rejected.
-  EXPECT_FALSE(track_a.update_user_profile(u.user_id, "Alice", "", "", fpr_lower, "", t0).ok());
-  EXPECT_FALSE(track_a.update_user_profile(u.user_id, "Alice", "", "", "", armored_pub, t0).ok());
-  EXPECT_FALSE(track_a.update_user_profile(u.user_id, "Alice", "", "", "badfpr", armored_pub, t0).ok());
-
-  // Valid binding persists uppercase fingerprint and writes USER_GPG_KEY_UPDATED audit log.
-  const auto bound = track_a.update_user_profile(u.user_id, "Alice", "", "PGP user",
-                                                 fpr_lower, armored_pub, t0 + 10);
-  ASSERT_TRUE(bound.ok());
-  EXPECT_EQ(bound.value->gpg_key_fingerprint, fpr_upper);
-  EXPECT_EQ(bound.value->gpg_public_key_armored, armored_pub);
-
-  const auto logs = store.list_audit_logs(10);
-  ASSERT_TRUE(logs.ok());
-  bool found_gpg_audit = false;
-  for (const auto& entry : *logs.value) {
-    if (entry.action_type == "USER_GPG_KEY_UPDATED") {
-      found_gpg_audit = true;
-      break;
-    }
-  }
-  EXPECT_TRUE(found_gpg_audit);
+  // GPG-2: Plain profile updates must NOT allow unverified GPG key binding (PoP required).
+  EXPECT_EQ(track_a.update_user_profile(u.user_id, "Alice", "", "", fpr_lower, "", t0).status.code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.update_user_profile(u.user_id, "Alice", "", "", "", armored_pub, t0).status.code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.update_user_profile(u.user_id, "Alice", "", "", "badfpr", armored_pub, t0).status.code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.update_user_profile(u.user_id, "Alice", "", "PGP user", fpr_lower, armored_pub, t0 + 10).status.code,
+            ProtocolErrorCode::Forbidden);
+  // Updating display_name/bio without GPG fields succeeds and preserves existing GPG binding.
+  const auto prof_ok = track_a.update_user_profile(u.user_id, "Alice", "", "PGP user", "", "", t0 + 20);
+  ASSERT_TRUE(prof_ok.ok());
+  EXPECT_EQ(prof_ok.value->display_name, "Alice");
 
   // 3. Pure GnuPG --status-fd VALIDSIG parser (primary key & hardware subkey matching).
   const std::string subkey_fpr = "1111222233334444555566667777888899990000";

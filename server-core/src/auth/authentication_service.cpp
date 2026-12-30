@@ -7,8 +7,10 @@
 #include <nlohmann/json.hpp>
 #include <sodium.h>
 
+#include "teleneko/shared/crypto/gpg_detached_signer.hpp"
 #include "teleneko/shared/crypto/totp_authenticator.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "teleneko/shared/protocol/message_content_codec.hpp"
 
 namespace teleneko::server::auth {
 
@@ -639,6 +641,217 @@ AuthenticationService::regenerate_recovery_codes(std::string_view user_id,
     revoke_resume_tokens_for_user(user.user_id);
   }
   return res;
+}
+
+storage::StorageResult<AuthenticationService::BeginGpgBindResult>
+AuthenticationService::begin_gpg_key_bind(std::string_view user_id,
+                                          std::string_view current_password,
+                                          std::string_view totp_code,
+                                          int64_t now_ms,
+                                          int64_t ttl_ms) {
+  const auto user_res = store_.find_user_by_id(user_id);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageResult<BeginGpgBindResult>::failure(
+        ProtocolErrorCode::NotFound, "active user not found");
+  }
+  const auto& user = *user_res.value;
+  if (!TotpAuthenticator::verify_secret_argon2id(user.password_hash, current_password)) {
+    return storage::StorageResult<BeginGpgBindResult>::failure(
+        ProtocolErrorCode::AuthenticationFailed, "current password verification failed");
+  }
+  if (user.totp_enabled) {
+    if (auto st = verify_totp_or_recovery_atomic(user, totp_code, now_ms, true); !st.ok()) {
+      return storage::StorageResult<BeginGpgBindResult>::failure(st.code, st.message);
+    }
+  }
+
+  auto raw = shared::crypto::SecureByteBuffer::random(16);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string nonce;
+  nonce.reserve(32U);
+  for (uint8_t b : raw.span()) {
+    nonce.push_back(kHex[(b >> 4U) & 0x0FU]);
+    nonce.push_back(kHex[b & 0x0FU]);
+  }
+  const int64_t expires_at = now_ms + std::max<int64_t>(1000LL, ttl_ms);
+  const std::string challenge = "teleneko.v1.gpg.pop\nuser_id=" + user.user_id +
+                                "\nnonce=" + nonce +
+                                "\nexpires_at_ms=" + std::to_string(expires_at) + "\n";
+  {
+    std::lock_guard<std::mutex> lock(pending_gpg_mutex_);
+    for (auto it = pending_gpg_challenges_.begin(); it != pending_gpg_challenges_.end();) {
+      if (it->second.expires_at_ms <= now_ms) {
+        it = pending_gpg_challenges_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    pending_gpg_challenges_[user.user_id] = PendingGpgBindEntry{nonce, challenge, expires_at};
+  }
+  return storage::StorageResult<BeginGpgBindResult>::success(
+      BeginGpgBindResult{std::move(nonce), std::move(challenge), expires_at});
+}
+
+storage::StorageResult<storage::UserGpgKeyRecord>
+AuthenticationService::commit_gpg_key_bind(std::string_view user_id,
+                                           std::string_view declared_fingerprint,
+                                           std::string_view public_key_armored,
+                                           std::string_view pop_armored_signature,
+                                           int64_t now_ms) {
+  const auto user_res = store_.find_user_by_id(user_id);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::NotFound, "active user not found");
+  }
+  if (!shared::protocol::MessageContentCodec::is_valid_gpg_fingerprint(declared_fingerprint)) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "declared GPG fingerprint must be 40 or 64 hex chars");
+  }
+  if (!shared::protocol::MessageContentCodec::is_valid_gpg_public_key_armored(public_key_armored)) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "invalid ASCII-armored PGP public key block");
+  }
+  if (!shared::protocol::MessageContentCodec::is_valid_gpg_signature_armored(pop_armored_signature)) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InvalidSignature, "missing or invalid detached GPG PoP signature");
+  }
+
+  PendingGpgBindEntry challenge;
+  {
+    std::lock_guard<std::mutex> lock(pending_gpg_mutex_);
+    const auto it = pending_gpg_challenges_.find(std::string(user_id));
+    if (it == pending_gpg_challenges_.end()) {
+      return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+          ProtocolErrorCode::Forbidden, "no active GPG bind challenge; call begin_gpg_key_bind first");
+    }
+    if (now_ms > it->second.expires_at_ms) {
+      pending_gpg_challenges_.erase(it);
+      return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+          ProtocolErrorCode::Forbidden, "GPG bind challenge expired");
+    }
+    challenge = it->second;
+  }
+
+  const std::string norm_fpr =
+      shared::protocol::MessageContentCodec::normalize_gpg_fingerprint(declared_fingerprint);
+
+  // Inspect public key block in an isolated keyring: enforce strictly 1 valid primary key
+  // and exact fingerprint match with the declared fingerprint.
+  const auto insp = shared::crypto::GpgDetachedSigner::inspect_public_key_armored(public_key_armored);
+  if (!insp.gpg_available) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InternalError, "server gpg binary unavailable for key verification");
+  }
+  if (!insp.ok) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier, insp.diagnostic);
+  }
+  if (insp.primary_fingerprint != norm_fpr) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier,
+        "declared GPG fingerprint does not match parsed primary key fingerprint");
+  }
+
+  // Verify Proof-of-Possession detached signature over the one-time server challenge.
+  const auto ver = shared::crypto::GpgDetachedSigner::verify_detached(
+      challenge.challenge_text, pop_armored_signature, public_key_armored, norm_fpr,
+      shared::crypto::GpgVerifyMode::Live);
+  if (!ver.valid) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InvalidSignature, "GPG Proof-of-Possession signature verification failed");
+  }
+
+  // Prevent re-activating a previously revoked key fingerprint for this user.
+  const auto existing_key = store_.find_user_gpg_key(user_id, norm_fpr);
+  if (existing_key.ok() && existing_key.value->status == "revoked") {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::Forbidden, "cannot re-bind a previously revoked GPG key fingerprint");
+  }
+
+  // Retire any previously active key so historical messages signed by it remain verifiable.
+  if (auto st = store_.retire_active_user_gpg_keys(user_id, now_ms); !st.ok()) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(st.code, st.message);
+  }
+
+  storage::UserGpgKeyRecord rec;
+  rec.user_id = std::string(user_id);
+  rec.fingerprint = norm_fpr;
+  rec.public_key_armored = std::string(public_key_armored);
+  rec.status = "active";
+  rec.created_at_ms = now_ms;
+  if (auto st = store_.upsert_user_gpg_key(rec); !st.ok()) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(st.code, st.message);
+  }
+
+  // Mirror active key onto users profile columns for backward-compatible profile queries.
+  const auto& u = *user_res.value;
+  if (auto st = store_.update_user_profile(u.user_id, u.display_name, u.avatar_sha256, u.bio,
+                                           norm_fpr, public_key_armored);
+      !st.ok()) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(st.code, st.message);
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(pending_gpg_mutex_);
+    pending_gpg_challenges_.erase(std::string(user_id));
+  }
+  return storage::StorageResult<storage::UserGpgKeyRecord>::success(std::move(rec));
+}
+
+storage::StorageStatus AuthenticationService::revoke_gpg_key(std::string_view user_id,
+                                                             std::string_view fingerprint,
+                                                             std::string_view current_password,
+                                                             std::string_view totp_code,
+                                                             int64_t now_ms) {
+  const auto user_res = store_.find_user_by_id(user_id);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageStatus::error(ProtocolErrorCode::NotFound, "active user not found");
+  }
+  const auto& user = *user_res.value;
+  if (!TotpAuthenticator::verify_secret_argon2id(user.password_hash, current_password)) {
+    return storage::StorageStatus::error(
+        ProtocolErrorCode::AuthenticationFailed, "current password verification failed");
+  }
+  if (user.totp_enabled) {
+    if (auto st = verify_totp_or_recovery_atomic(user, totp_code, now_ms, true); !st.ok()) {
+      return st;
+    }
+  }
+  if (!shared::protocol::MessageContentCodec::is_valid_gpg_fingerprint(fingerprint)) {
+    return storage::StorageStatus::error(
+        ProtocolErrorCode::InvalidIdentifier, "invalid GPG fingerprint");
+  }
+  const std::string norm_fpr =
+      shared::protocol::MessageContentCodec::normalize_gpg_fingerprint(fingerprint);
+  if (auto st = store_.update_user_gpg_key_status(user.user_id, norm_fpr, "revoked", now_ms);
+      !st.ok()) {
+    return st;
+  }
+  if (user.gpg_key_fingerprint == norm_fpr) {
+    (void)store_.update_user_profile(user.user_id, user.display_name, user.avatar_sha256,
+                                     user.bio, "", "");
+  }
+  return storage::StorageStatus::success();
+}
+
+storage::StorageResult<std::pair<std::string, std::vector<storage::UserGpgKeyRecord>>>
+AuthenticationService::list_user_gpg_keys(std::string_view user_id, std::string_view username) {
+  auto ures = !user_id.empty() ? store_.find_user_by_id(user_id)
+                               : store_.find_user_by_username(username);
+  if (!ures.ok() || ures.value->status != "active") {
+    return storage::StorageResult<
+        std::pair<std::string, std::vector<storage::UserGpgKeyRecord>>>::failure(
+        ProtocolErrorCode::NotFound, "active user not found");
+  }
+  auto keys = store_.list_user_gpg_keys(ures.value->user_id);
+  if (!keys.ok()) {
+    return storage::StorageResult<
+        std::pair<std::string, std::vector<storage::UserGpgKeyRecord>>>::failure(
+        keys.status.code, keys.status.message);
+  }
+  return storage::StorageResult<
+      std::pair<std::string, std::vector<storage::UserGpgKeyRecord>>>::success(
+      std::make_pair(ures.value->user_id, std::move(*keys.value)));
 }
 
 namespace {

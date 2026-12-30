@@ -703,6 +703,133 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     };
   }
 
+  // Control: Step 1 of GPG key PoP bind/rotation.
+  if (header.msg_type == FrameMsgType::ControlBeginGpgBind) {
+    if (principal.is_guest || auth_svc_ == nullptr) {
+      return make_error(ProtocolErrorCode::Forbidden, "GPG key binding requires a registered user");
+    }
+    teleneko::proto::control::BeginGpgBindRequest req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+      return make_error(ProtocolErrorCode::BadFrameHeader, "malformed BeginGpgBindRequest");
+    }
+    const auto res = auth_svc_->begin_gpg_key_bind(
+        principal.principal_id, req.current_password_proof(), req.totp_code(), now_ms);
+    if (!res.ok()) {
+      return make_error(res.status.code, res.status.message);
+    }
+    teleneko::proto::control::BeginGpgBindResponse resp;
+    resp.set_nonce(res.value->nonce);
+    resp.set_challenge_text(res.value->challenge_text);
+    resp.set_expires_at_ms(res.value->expires_at_ms);
+    std::string wire;
+    resp.SerializeToString(&wire);
+    return RoutedFrameResponse{
+        FrameTrack::Control,
+        FrameMsgType::ControlBeginGpgBind,
+        std::vector<uint8_t>(wire.begin(), wire.end()),
+        false,
+        true,
+    };
+  }
+
+  // Control: Step 2 of GPG key PoP bind/rotation.
+  if (header.msg_type == FrameMsgType::ControlCommitGpgBind) {
+    if (principal.is_guest || auth_svc_ == nullptr) {
+      return make_error(ProtocolErrorCode::Forbidden, "GPG key binding requires a registered user");
+    }
+    teleneko::proto::control::CommitGpgBindRequest req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+      return make_error(ProtocolErrorCode::BadFrameHeader, "malformed CommitGpgBindRequest");
+    }
+    const auto res = auth_svc_->commit_gpg_key_bind(
+        principal.principal_id, req.gpg_key_fingerprint(), req.gpg_public_key_armored(),
+        req.pop_armored_signature(), now_ms);
+    if (!res.ok()) {
+      return make_error(res.status.code, res.status.message);
+    }
+    (void)track_a_.record_audit_event(
+        principal.principal_id, "user", "USER_GPG_KEY_BOUND",
+        std::nullopt, principal.principal_id,
+        "{\"fingerprint\":\"" + res.value->fingerprint + "\"}", now_ms);
+    teleneko::proto::control::UserGpgKeyItem resp;
+    resp.set_fingerprint(res.value->fingerprint);
+    resp.set_public_key_armored(res.value->public_key_armored);
+    resp.set_status(res.value->status);
+    resp.set_created_at_ms(res.value->created_at_ms);
+    std::string wire;
+    resp.SerializeToString(&wire);
+    return RoutedFrameResponse{
+        FrameTrack::Control,
+        FrameMsgType::ControlCommitGpgBind,
+        std::vector<uint8_t>(wire.begin(), wire.end()),
+        false,
+        true,
+    };
+  }
+
+  // Control: explicitly revoke a hosted GPG key (active or retired).
+  if (header.msg_type == FrameMsgType::ControlRevokeGpgKey) {
+    if (principal.is_guest || auth_svc_ == nullptr) {
+      return make_error(ProtocolErrorCode::Forbidden, "GPG key revocation requires a registered user");
+    }
+    teleneko::proto::control::RevokeGpgKeyRequest req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+      return make_error(ProtocolErrorCode::BadFrameHeader, "malformed RevokeGpgKeyRequest");
+    }
+    const auto st = auth_svc_->revoke_gpg_key(
+        principal.principal_id, req.gpg_key_fingerprint(), req.current_password_proof(),
+        req.totp_code(), now_ms);
+    if (!st.ok()) {
+      return make_error(st.code, st.message);
+    }
+    (void)track_a_.record_audit_event(
+        principal.principal_id, "user", "USER_GPG_KEY_REVOKED",
+        std::nullopt, principal.principal_id,
+        "{\"fingerprint\":\"" + req.gpg_key_fingerprint() + "\"}", now_ms);
+    return RoutedFrameResponse{
+        FrameTrack::Control,
+        FrameMsgType::ControlAck,
+        {},
+        false,
+        true,
+    };
+  }
+
+  // Control: list hosted GPG key history for a registered user.
+  if (header.msg_type == FrameMsgType::ControlListUserGpgKeys) {
+    if (auth_svc_ == nullptr) {
+      return make_error(ProtocolErrorCode::InternalError, "auth service unavailable");
+    }
+    teleneko::proto::control::ListUserGpgKeysRequest req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+      return make_error(ProtocolErrorCode::BadFrameHeader, "malformed ListUserGpgKeysRequest");
+    }
+    const auto res = auth_svc_->list_user_gpg_keys(req.user_id(), req.username());
+    if (!res.ok()) {
+      return make_error(res.status.code, res.status.message);
+    }
+    teleneko::proto::control::ListUserGpgKeysResponse resp;
+    resp.set_user_id(res.value->first);
+    for (const auto& k : res.value->second) {
+      auto* item = resp.add_keys();
+      item->set_fingerprint(k.fingerprint);
+      item->set_public_key_armored(k.public_key_armored);
+      item->set_status(k.status);
+      item->set_created_at_ms(k.created_at_ms);
+      if (k.retired_at_ms.has_value()) item->set_retired_at_ms(*k.retired_at_ms);
+      if (k.revoked_at_ms.has_value()) item->set_revoked_at_ms(*k.revoked_at_ms);
+    }
+    std::string wire;
+    resp.SerializeToString(&wire);
+    return RoutedFrameResponse{
+        FrameTrack::Control,
+        FrameMsgType::ControlListUserGpgKeys,
+        std::vector<uint8_t>(wire.begin(), wire.end()),
+        false,
+        true,
+    };
+  }
+
   // Control heartbeat echo
   if (header.msg_type == FrameMsgType::ControlHeartbeat) {
     return RoutedFrameResponse{

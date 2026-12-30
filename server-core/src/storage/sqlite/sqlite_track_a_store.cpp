@@ -3475,4 +3475,159 @@ StorageResult<std::vector<PublicChatSummaryRecord>> SqliteTrackAStore::list_publ
   return StorageResult<std::vector<PublicChatSummaryRecord>>::success(std::move(out));
 }
 
+StorageStatus SqliteTrackAStore::upsert_user_gpg_key(const UserGpgKeyRecord& key) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "INSERT INTO user_gpg_keys (user_id, fingerprint, public_key_armored, status, "
+      "created_at_ms, retired_at_ms, revoked_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?) "
+      "ON CONFLICT(user_id, fingerprint) DO UPDATE SET "
+      "public_key_armored = excluded.public_key_armored, status = excluded.status, "
+      "retired_at_ms = excluded.retired_at_ms, revoked_at_ms = excluded.revoked_at_ms";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, key.user_id);
+  bind_text(g.stmt, 2, key.fingerprint);
+  bind_text(g.stmt, 3, key.public_key_armored);
+  bind_text(g.stmt, 4, key.status);
+  sqlite3_bind_int64(g.stmt, 5, key.created_at_ms);
+  if (key.retired_at_ms.has_value()) {
+    sqlite3_bind_int64(g.stmt, 6, *key.retired_at_ms);
+  } else {
+    sqlite3_bind_null(g.stmt, 6);
+  }
+  if (key.revoked_at_ms.has_value()) {
+    sqlite3_bind_int64(g.stmt, 7, *key.revoked_at_ms);
+  } else {
+    sqlite3_bind_null(g.stmt, 7);
+  }
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  return StorageStatus::success();
+}
+
+StorageResult<std::vector<UserGpgKeyRecord>> SqliteTrackAStore::list_user_gpg_keys(
+    std::string_view user_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT user_id, fingerprint, public_key_armored, status, created_at_ms, "
+      "retired_at_ms, revoked_at_ms FROM user_gpg_keys "
+      "WHERE user_id = ? ORDER BY created_at_ms DESC, fingerprint ASC";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::vector<UserGpgKeyRecord>>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, user_id);
+  std::vector<UserGpgKeyRecord> out;
+  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    UserGpgKeyRecord rec;
+    rec.user_id = col_text(g.stmt, 0);
+    rec.fingerprint = col_text(g.stmt, 1);
+    rec.public_key_armored = col_text(g.stmt, 2);
+    rec.status = col_text(g.stmt, 3);
+    rec.created_at_ms = sqlite3_column_int64(g.stmt, 4);
+    if (sqlite3_column_type(g.stmt, 5) != SQLITE_NULL) {
+      rec.retired_at_ms = sqlite3_column_int64(g.stmt, 5);
+    }
+    if (sqlite3_column_type(g.stmt, 6) != SQLITE_NULL) {
+      rec.revoked_at_ms = sqlite3_column_int64(g.stmt, 6);
+    }
+    out.push_back(std::move(rec));
+  }
+  return StorageResult<std::vector<UserGpgKeyRecord>>::success(std::move(out));
+}
+
+StorageResult<UserGpgKeyRecord> SqliteTrackAStore::find_user_gpg_key(
+    std::string_view user_id,
+    std::string_view fingerprint) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT user_id, fingerprint, public_key_armored, status, created_at_ms, "
+      "retired_at_ms, revoked_at_ms FROM user_gpg_keys "
+      "WHERE user_id = ? AND fingerprint = ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, user_id);
+  bind_text(g.stmt, 2, fingerprint);
+  if (sqlite3_step(g.stmt) != SQLITE_ROW) {
+    return StorageResult<UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::NotFound, "hosted GPG key not found");
+  }
+  UserGpgKeyRecord rec;
+  rec.user_id = col_text(g.stmt, 0);
+  rec.fingerprint = col_text(g.stmt, 1);
+  rec.public_key_armored = col_text(g.stmt, 2);
+  rec.status = col_text(g.stmt, 3);
+  rec.created_at_ms = sqlite3_column_int64(g.stmt, 4);
+  if (sqlite3_column_type(g.stmt, 5) != SQLITE_NULL) {
+    rec.retired_at_ms = sqlite3_column_int64(g.stmt, 5);
+  }
+  if (sqlite3_column_type(g.stmt, 6) != SQLITE_NULL) {
+    rec.revoked_at_ms = sqlite3_column_int64(g.stmt, 6);
+  }
+  return StorageResult<UserGpgKeyRecord>::success(std::move(rec));
+}
+
+StorageStatus SqliteTrackAStore::retire_active_user_gpg_keys(std::string_view user_id,
+                                                             int64_t retired_at_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "UPDATE user_gpg_keys SET status = 'retired', retired_at_ms = ? "
+      "WHERE user_id = ? AND status = 'active'";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  sqlite3_bind_int64(g.stmt, 1, retired_at_ms);
+  bind_text(g.stmt, 2, user_id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  return StorageStatus::success();
+}
+
+StorageStatus SqliteTrackAStore::update_user_gpg_key_status(std::string_view user_id,
+                                                            std::string_view fingerprint,
+                                                            std::string_view status,
+                                                            int64_t updated_at_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql = nullptr;
+  if (status == "revoked") {
+    sql = "UPDATE user_gpg_keys SET status = 'revoked', revoked_at_ms = ? "
+          "WHERE user_id = ? AND fingerprint = ?";
+  } else if (status == "retired") {
+    sql = "UPDATE user_gpg_keys SET status = 'retired', retired_at_ms = ? "
+          "WHERE user_id = ? AND fingerprint = ?";
+  } else {
+    sql = "UPDATE user_gpg_keys SET status = ?, retired_at_ms = NULL, revoked_at_ms = NULL "
+          "WHERE user_id = ? AND fingerprint = ?";
+  }
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (status == "revoked" || status == "retired") {
+    sqlite3_bind_int64(g.stmt, 1, updated_at_ms);
+    bind_text(g.stmt, 2, user_id);
+    bind_text(g.stmt, 3, fingerprint);
+  } else {
+    bind_text(g.stmt, 1, status);
+    bind_text(g.stmt, 2, user_id);
+    bind_text(g.stmt, 3, fingerprint);
+  }
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "hosted GPG key not found");
+  }
+  return StorageStatus::success();
+}
+
 }  // namespace teleneko::server::storage

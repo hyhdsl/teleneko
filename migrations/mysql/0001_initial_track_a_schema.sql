@@ -291,3 +291,16 @@ CREATE TABLE IF NOT EXISTS user_blocks (
   CONSTRAINT fk_blocks_blocker FOREIGN KEY (blocker_user_id) REFERENCES users(user_id) ON DELETE CASCADE,
   CONSTRAINT fk_blocks_blocked FOREIGN KEY (blocked_user_id) REFERENCES users(user_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS user_gpg_keys (
+  user_id VARCHAR(40) NOT NULL,
+  fingerprint VARCHAR(64) NOT NULL,
+  public_key_armored MEDIUMTEXT NOT NULL,
+  status ENUM('active', 'retired', 'revoked') NOT NULL DEFAULT 'active',
+  created_at_ms BIGINT NOT NULL,
+  retired_at_ms BIGINT NULL,
+  revoked_at_ms BIGINT NULL,
+  PRIMARY KEY (user_id, fingerprint),
+  INDEX idx_user_gpg_keys_user_status (user_id, status),
+  CONSTRAINT fk_user_gpg_keys_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

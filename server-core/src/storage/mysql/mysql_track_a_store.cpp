@@ -2796,4 +2796,114 @@ StorageResult<std::vector<PublicChatSummaryRecord>> MysqlTrackAStore::list_publi
   return StorageResult<std::vector<PublicChatSummaryRecord>>::success(std::move(out));
 }
 
+StorageStatus MysqlTrackAStore::upsert_user_gpg_key(const UserGpgKeyRecord& key) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const std::string ret_sql =
+      key.retired_at_ms.has_value() ? std::to_string(*key.retired_at_ms) : "NULL";
+  const std::string rev_sql =
+      key.revoked_at_ms.has_value() ? std::to_string(*key.revoked_at_ms) : "NULL";
+  const std::string sql =
+      "INSERT INTO user_gpg_keys (user_id, fingerprint, public_key_armored, status, "
+      "created_at_ms, retired_at_ms, revoked_at_ms) VALUES (" +
+      quote_str_unlocked(key.user_id) + "," + quote_str_unlocked(key.fingerprint) + "," +
+      quote_str_unlocked(key.public_key_armored) + "," + quote_str_unlocked(key.status) + "," +
+      std::to_string(key.created_at_ms) + "," + ret_sql + "," + rev_sql +
+      ") ON DUPLICATE KEY UPDATE public_key_armored=VALUES(public_key_armored), "
+      "status=VALUES(status), retired_at_ms=VALUES(retired_at_ms), "
+      "revoked_at_ms=VALUES(revoked_at_ms)";
+  return exec_unlocked(sql);
+}
+
+StorageResult<std::vector<UserGpgKeyRecord>> MysqlTrackAStore::list_user_gpg_keys(
+    std::string_view user_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<std::vector<UserGpgKeyRecord>>::failure(
+        ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "SELECT user_id, fingerprint, public_key_armored, status, created_at_ms, "
+      "retired_at_ms, revoked_at_ms FROM user_gpg_keys WHERE user_id=" +
+      quote_str_unlocked(user_id) + " ORDER BY created_at_ms DESC, fingerprint ASC";
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<UserGpgKeyRecord>>::failure(qst.code, qst.message);
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  std::vector<UserGpgKeyRecord> out;
+  while (MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr) {
+    auto* lens = mysql_fetch_lengths(g.res);
+    UserGpgKeyRecord rec;
+    rec.user_id = field_str(row, lens, 0);
+    rec.fingerprint = field_str(row, lens, 1);
+    rec.public_key_armored = field_str(row, lens, 2);
+    rec.status = field_str(row, lens, 3);
+    rec.created_at_ms = field_i64(row, 4);
+    if (row[5] != nullptr) rec.retired_at_ms = field_i64(row, 5);
+    if (row[6] != nullptr) rec.revoked_at_ms = field_i64(row, 6);
+    out.push_back(std::move(rec));
+  }
+  return StorageResult<std::vector<UserGpgKeyRecord>>::success(std::move(out));
+}
+
+StorageResult<UserGpgKeyRecord> MysqlTrackAStore::find_user_gpg_key(
+    std::string_view user_id,
+    std::string_view fingerprint) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InternalError, "not connected");
+  }
+  const std::string sql =
+      "SELECT user_id, fingerprint, public_key_armored, status, created_at_ms, "
+      "retired_at_ms, revoked_at_ms FROM user_gpg_keys WHERE user_id=" +
+      quote_str_unlocked(user_id) + " AND fingerprint=" + quote_str_unlocked(fingerprint);
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<UserGpgKeyRecord>::failure(qst.code, qst.message);
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr;
+  if (row == nullptr) {
+    return StorageResult<UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::NotFound, "hosted GPG key not found");
+  }
+  auto* lens = mysql_fetch_lengths(g.res);
+  UserGpgKeyRecord rec;
+  rec.user_id = field_str(row, lens, 0);
+  rec.fingerprint = field_str(row, lens, 1);
+  rec.public_key_armored = field_str(row, lens, 2);
+  rec.status = field_str(row, lens, 3);
+  rec.created_at_ms = field_i64(row, 4);
+  if (row[5] != nullptr) rec.retired_at_ms = field_i64(row, 5);
+  if (row[6] != nullptr) rec.revoked_at_ms = field_i64(row, 6);
+  return StorageResult<UserGpgKeyRecord>::success(std::move(rec));
+}
+
+StorageStatus MysqlTrackAStore::retire_active_user_gpg_keys(std::string_view user_id,
+                                                            int64_t retired_at_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return exec_unlocked(
+      "UPDATE user_gpg_keys SET status='retired', retired_at_ms=" + std::to_string(retired_at_ms) +
+      " WHERE user_id=" + quote_str_unlocked(user_id) + " AND status='active'");
+}
+
+StorageStatus MysqlTrackAStore::update_user_gpg_key_status(std::string_view user_id,
+                                                           std::string_view fingerprint,
+                                                           std::string_view status,
+                                                           int64_t updated_at_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::string set_clause;
+  if (status == "revoked") {
+    set_clause = "status='revoked', revoked_at_ms=" + std::to_string(updated_at_ms);
+  } else if (status == "retired") {
+    set_clause = "status='retired', retired_at_ms=" + std::to_string(updated_at_ms);
+  } else {
+    set_clause = "status=" + quote_str_unlocked(status) +
+                 ", retired_at_ms=NULL, revoked_at_ms=NULL";
+  }
+  return exec_update_expect_found_unlocked(
+      "UPDATE user_gpg_keys SET " + set_clause + " WHERE user_id=" + quote_str_unlocked(user_id) +
+          " AND fingerprint=" + quote_str_unlocked(fingerprint),
+      "hosted GPG key not found");
+}
+
 }  // namespace teleneko::server::storage

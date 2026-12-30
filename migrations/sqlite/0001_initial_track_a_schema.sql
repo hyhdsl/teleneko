@@ -274,3 +274,15 @@ CREATE TABLE IF NOT EXISTS user_blocks (
   PRIMARY KEY (blocker_user_id, blocked_user_id),
   CHECK (blocker_user_id <> blocked_user_id)
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS user_gpg_keys (
+  user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+  fingerprint TEXT NOT NULL CHECK (length(fingerprint) IN (40, 64)),
+  public_key_armored TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'retired', 'revoked')),
+  created_at_ms INTEGER NOT NULL,
+  retired_at_ms INTEGER,
+  revoked_at_ms INTEGER,
+  PRIMARY KEY (user_id, fingerprint)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_user_gpg_keys_user_status ON user_gpg_keys(user_id, status);

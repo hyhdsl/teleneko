@@ -1288,31 +1288,28 @@ storage::StorageResult<storage::UserRecord> TrackAChatService::update_user_profi
         ProtocolErrorCode::InvalidIdentifier,
         "dm_policy must be empty, everyone, shared_chat_only, or nobody");
   }
-  std::string norm_fpr;
-  if (!gpg_key_fingerprint.empty() || !gpg_public_key_armored.empty()) {
-    if (gpg_key_fingerprint.empty() || gpg_public_key_armored.empty()) {
-      return storage::StorageResult<storage::UserRecord>::failure(
-          ProtocolErrorCode::InvalidIdentifier,
-          "gpg_key_fingerprint and gpg_public_key_armored must both be set or both be empty");
-    }
-    if (!shared::protocol::MessageContentCodec::is_valid_gpg_fingerprint(gpg_key_fingerprint)) {
-      return storage::StorageResult<storage::UserRecord>::failure(
-          ProtocolErrorCode::InvalidIdentifier,
-          "gpg_key_fingerprint must be 40 or 64 hex characters");
-    }
-    if (!shared::protocol::MessageContentCodec::is_valid_gpg_public_key_armored(
-            gpg_public_key_armored)) {
-      return storage::StorageResult<storage::UserRecord>::failure(
-          ProtocolErrorCode::InvalidIdentifier,
-          "gpg_public_key_armored must be a valid ASCII-armored PGP public key block (<= 32 KiB)");
-    }
-    norm_fpr = shared::protocol::MessageContentCodec::normalize_gpg_fingerprint(gpg_key_fingerprint);
-  }
   const auto before = store_.find_user_by_id(user_id);
   const std::string prev_fpr = before.ok() ? before.value->gpg_key_fingerprint : std::string{};
+  const std::string prev_pub = before.ok() ? before.value->gpg_public_key_armored : std::string{};
   const std::string prev_dm_policy = before.ok() ? before.value->dm_policy : std::string{"everyone"};
+
+  // GPG-2: GPG public key binding, rotation, and revocation MUST go through the authenticated
+  // Proof-of-Possession challenge flow (begin_gpg_key_bind / commit_gpg_key_bind / revoke_gpg_key).
+  // Reject any attempt to mutate GPG key fields via plain profile updates, and preserve existing
+  // PoP-bound GPG keys when updating display_name, avatar_sha256, bio, or dm_policy.
+  if (!gpg_key_fingerprint.empty() || !gpg_public_key_armored.empty()) {
+    const std::string req_fpr =
+        shared::protocol::MessageContentCodec::is_valid_gpg_fingerprint(gpg_key_fingerprint)
+            ? shared::protocol::MessageContentCodec::normalize_gpg_fingerprint(gpg_key_fingerprint)
+            : std::string{};
+    if (req_fpr.empty() || req_fpr != prev_fpr || gpg_public_key_armored != prev_pub) {
+      return storage::StorageResult<storage::UserRecord>::failure(
+          ProtocolErrorCode::Forbidden,
+          "GPG key bind/rotate requires Proof-of-Possession via ControlBeginGpgBind/ControlCommitGpgBind");
+    }
+  }
   if (auto st = store_.update_user_profile(user_id, display_name, avatar_sha256, bio,
-                                           norm_fpr, gpg_public_key_armored);
+                                           prev_fpr, prev_pub);
       !st.ok()) {
     return storage::StorageResult<storage::UserRecord>::failure(st.code, st.message);
   }
@@ -1325,11 +1322,6 @@ storage::StorageResult<storage::UserRecord> TrackAChatService::update_user_profi
                                std::string(user_id),
                                "{\"dm_policy\":\"" + std::string(dm_policy) + "\"}", now_ms);
     }
-  }
-  if (prev_fpr != norm_fpr) {
-    (void)record_audit_event(user_id, "user", "USER_GPG_KEY_UPDATED", std::nullopt,
-                             std::string(user_id),
-                             "{\"gpg_key_fingerprint\":\"" + norm_fpr + "\"}", now_ms);
   }
   return store_.find_user_by_id(user_id);
 }

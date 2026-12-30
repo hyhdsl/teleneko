@@ -137,6 +137,19 @@ struct UserRecord {
 };
 
 /**
+ * @brief Historical OpenPGP/GPG hosted public key record (`user_gpg_keys` table).
+ */
+struct UserGpgKeyRecord {
+  std::string user_id;                          ///< Owning user ID (`u_<uuidv7>`).
+  std::string fingerprint;                      ///< Uppercase 40-hex (v4) or 64-hex (v5/v6) primary fingerprint.
+  std::string public_key_armored;               ///< ASCII-armored PGP public key block.
+  std::string status = "active";                ///< Lifecycle state: `"active"`, `"retired"`, or `"revoked"`.
+  int64_t created_at_ms = 0;                    ///< UTC epoch ms when bound.
+  std::optional<int64_t> retired_at_ms = std::nullopt; ///< UTC epoch ms when rotated/retired.
+  std::optional<int64_t> revoked_at_ms = std::nullopt; ///< UTC epoch ms when explicitly revoked.
+};
+
+/**
  * @brief Enrolled client device key bundle (`devices` table).
  */
 struct DeviceRecord {
@@ -812,6 +825,27 @@ class ITrackAStore {
   /// @brief Lists all user IDs (`u_<uuidv7>`) currently blocked by @p blocker_user_id.
   virtual StorageResult<std::vector<std::string>> list_blocked_users(
       std::string_view blocker_user_id) = 0;
+
+  // ---------------------------------------------------------------------------
+  // Hosted GPG public key history (`user_gpg_keys` table)
+  // ---------------------------------------------------------------------------
+
+  /// @brief Inserts or updates a user's hosted OpenPGP public key history entry.
+  virtual StorageStatus upsert_user_gpg_key(const UserGpgKeyRecord& key) = 0;
+  /// @brief Lists all hosted OpenPGP keys (active, retired, revoked) for @p user_id, newest first.
+  virtual StorageResult<std::vector<UserGpgKeyRecord>> list_user_gpg_keys(
+      std::string_view user_id) = 0;
+  /// @brief Looks up a specific hosted OpenPGP key by `(user_id, fingerprint)`.
+  virtual StorageResult<UserGpgKeyRecord> find_user_gpg_key(std::string_view user_id,
+                                                            std::string_view fingerprint) = 0;
+  /// @brief Transitions all currently `"active"` hosted GPG keys for @p user_id to `"retired"`.
+  virtual StorageStatus retire_active_user_gpg_keys(std::string_view user_id,
+                                                    int64_t retired_at_ms) = 0;
+  /// @brief Updates a specific hosted GPG key's status (`"active"|"retired"|"revoked"`) and timestamp.
+  virtual StorageStatus update_user_gpg_key_status(std::string_view user_id,
+                                                   std::string_view fingerprint,
+                                                   std::string_view status,
+                                                   int64_t updated_at_ms) = 0;
 };
 
 }  // namespace teleneko::server::storage
