@@ -264,8 +264,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
         return make_error(ProtocolErrorCode::BadFrameHeader, "malformed MediaUploadChunkRequest");
       }
       if (!req.chat_id().empty()) {
-        // When a chat_id is supplied, enforce active membership and L2 allow_media_upload policy.
-        const auto cutoff_res = track_a_.authorize_active_member_and_cutoff(
+        // When a chat_id is supplied, enforce active membership, UploadMedia bit, and L2 allow_media_upload.
+        const auto cutoff_res = track_a_.authorize_media_upload(
             req.chat_id(), principal.principal_id, now_ms);
         if (!cutoff_res.ok()) {
           return make_error(cutoff_res.status.code, cutoff_res.status.message,
@@ -307,14 +307,15 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
         return make_error(ProtocolErrorCode::BadFrameHeader, "malformed MediaDownloadRequest");
       }
+      uint64_t min_epoch = 0;
       const auto cutoff_res = track_a_.authorize_active_member_and_cutoff(
-          req.chat_id(), principal.principal_id, now_ms);
+          req.chat_id(), principal.principal_id, now_ms, &min_epoch);
       if (!cutoff_res.ok()) {
         return make_error(cutoff_res.status.code, cutoff_res.status.message,
                           cutoff_res.status.code == ProtocolErrorCode::TrackViolation);
       }
-      const auto blob_res =
-          cas_media_->load_authorized_blob(req.chat_id(), req.sha256_hex(), *cutoff_res.value);
+      const auto blob_res = cas_media_->load_authorized_blob(
+          req.chat_id(), req.sha256_hex(), *cutoff_res.value, min_epoch);
       if (!blob_res.ok()) {
         return make_error(blob_res.status.code, blob_res.status.message);
       }

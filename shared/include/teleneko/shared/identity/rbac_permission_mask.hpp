@@ -34,22 +34,50 @@ enum class ChatRole : uint8_t {
 /**
  * @brief Fine-grained 64-bit RBAC permission flags for Track A chats.
  *
- * Stored as a bitmask in persistence and wire frames; bits 11..63 are reserved for future use.
+ * Stored as a bitmask in persistence and wire frames; bits 15..63 are reserved for future use.
  */
 enum class PermissionBit : uint64_t {
   None = 0ULL,                         ///< No permissions granted.
   SendMessage = 1ULL << 0,             ///< Post messages to the chat.
   UploadMedia = 1ULL << 1,             ///< Upload media blobs associated with the chat.
   PinMessage = 1ULL << 2,              ///< Pin or unpin chat messages.
-  RecallAnyMessage = 1ULL << 3,        ///< Recall messages authored by other participants.
+  RecallAnyMessage = 1ULL << 3,        ///< Recall messages authored by lower-privileged participants.
   UpdateAnnouncement = 1ULL << 4,      ///< Edit the chat announcement banner.
-  InviteMembers = 1ULL << 5,           ///< Create invites or add members.
-  ApproveJoinRequests = 1ULL << 6,     ///< Approve or reject pending join requests.
+  InviteMembers = 1ULL << 5,           ///< Create invites or add lower-privileged members.
+  ApproveJoinRequests = 1ULL << 6,     ///< Reserved: approve or reject join requests.
   KickMembers = 1ULL << 7,             ///< Remove lower-privileged participants.
   ManageRetentionOverride = 1ULL << 8, ///< Modify chat-level message retention overrides.
-  ManageRoles = 1ULL << 9,             ///< Promote, demote, or alter participant roles.
+  ManageRoles = 1ULL << 9,             ///< Promote, demote, or alter lower-privileged roles (up to Admin).
   TriggerAuditReview = 1ULL << 10,     ///< Initiate Track A audit log / Merkle review actions.
+  MuteMembers = 1ULL << 11,            ///< Temporarily mute or unmute lower-privileged participants.
+  ManageChatProfile = 1ULL << 12,      ///< Modify chat metadata such as chat title (`rename_chat`).
+  ManageChatPolicy = 1ULL << 13,       ///< Modify non-retention L2 chat policies (slow mode, @all, guests, media, invites).
+  ArchiveChat = 1ULL << 14,            ///< Soft-delete (archive / unarchive) a Track A chat (Owner-only).
 };
+
+/**
+ * @brief Returns the strictly ordered numeric hierarchy rank for a Track A ChatRole.
+ *
+ * Higher rank strictly dominates lower rank: `Owner (5) > Admin (4) > Moderator (3) > Member (2) > Guest (1)`.
+ *
+ * @param role Target Track A chat role.
+ * @return Numeric hierarchy rank (`1..5`), or `0` if invalid.
+ */
+constexpr uint8_t role_rank(ChatRole role) noexcept {
+  switch (role) {
+    case ChatRole::Guest:
+      return 1U;
+    case ChatRole::Member:
+      return 2U;
+    case ChatRole::Moderator:
+      return 3U;
+    case ChatRole::Admin:
+      return 4U;
+    case ChatRole::Owner:
+      return 5U;
+  }
+  return 0U;
+}
 
 /**
  * @brief Converts a single PermissionBit enumerator into its raw 64-bit mask value.
@@ -75,14 +103,17 @@ constexpr uint64_t default_permission_mask(ChatRole role) noexcept {
     case ChatRole::Moderator:
       return default_permission_mask(ChatRole::Member) | to_mask(PermissionBit::PinMessage) |
              to_mask(PermissionBit::RecallAnyMessage) | to_mask(PermissionBit::KickMembers) |
-             to_mask(PermissionBit::ApproveJoinRequests);
+             to_mask(PermissionBit::ApproveJoinRequests) | to_mask(PermissionBit::MuteMembers);
     case ChatRole::Admin:
       return default_permission_mask(ChatRole::Moderator) |
              to_mask(PermissionBit::UpdateAnnouncement) | to_mask(PermissionBit::InviteMembers) |
              to_mask(PermissionBit::ManageRetentionOverride) |
-             to_mask(PermissionBit::TriggerAuditReview);
+             to_mask(PermissionBit::TriggerAuditReview) |
+             to_mask(PermissionBit::ManageChatProfile) |
+             to_mask(PermissionBit::ManageChatPolicy);
     case ChatRole::Owner:
-      return default_permission_mask(ChatRole::Admin) | to_mask(PermissionBit::ManageRoles);
+      return default_permission_mask(ChatRole::Admin) | to_mask(PermissionBit::ManageRoles) |
+             to_mask(PermissionBit::ArchiveChat);
   }
   return 0ULL;
 }
@@ -108,9 +139,8 @@ constexpr bool is_role_allowed_for_principal(EntityPrefix principal_prefix,
 /**
  * @brief Clamps a requested permission bitmask to the maximum capabilities allowed for a principal.
  *
- * For guest principals (`EntityPrefix::Guest`), strips all moderation and administrative bits,
- * retaining at most `SendMessage | UploadMedia`. For non-guest principals, returns the mask
- * unchanged.
+ * For guest principals (`EntityPrefix::Guest`), strips all media, moderation, and administrative
+ * bits, retaining at most `SendMessage`. For non-guest principals, returns the mask unchanged.
  *
  * @param principal_prefix EntityPrefix of the principal.
  * @param requested_mask Desired 64-bit permission mask.
@@ -119,8 +149,7 @@ constexpr bool is_role_allowed_for_principal(EntityPrefix principal_prefix,
 constexpr uint64_t sanitize_permissions_for_principal(EntityPrefix principal_prefix,
                                                       uint64_t requested_mask) noexcept {
   if (principal_prefix == EntityPrefix::Guest) {
-    return requested_mask & (to_mask(PermissionBit::SendMessage) |
-                             to_mask(PermissionBit::UploadMedia));
+    return requested_mask & to_mask(PermissionBit::SendMessage);
   }
   return requested_mask;
 }

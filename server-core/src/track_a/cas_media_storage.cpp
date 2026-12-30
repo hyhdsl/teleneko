@@ -163,14 +163,17 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
 storage::StorageResult<std::vector<uint8_t>> CasMediaStorage::load_authorized_blob(
     std::string_view chat_id,
     std::string_view sha256_hex,
-    int64_t effective_cutoff_ms) {
+    int64_t effective_cutoff_ms,
+    uint64_t min_epoch) {
   if (!shared::media::is_valid_sha256_hex(sha256_hex)) {
     return storage::StorageResult<std::vector<uint8_t>>::failure(
         ProtocolErrorCode::InvalidIdentifier, "invalid sha256_hex");
   }
 
-  // Enforce active chat membership reference + retention cutoff (410 Gone) before disk read.
-  const auto auth = store_.resolve_authorized_media_download(chat_id, sha256_hex, effective_cutoff_ms);
+  // Enforce active chat membership reference, joined_epoch floor, and retention cutoff (410 Gone)
+  // before touching disk.
+  const auto auth = store_.resolve_authorized_media_download(
+      chat_id, sha256_hex, effective_cutoff_ms, min_epoch);
   if (!auth.ok()) {
     return storage::StorageResult<std::vector<uint8_t>>::failure(auth.status.code, auth.status.message);
   }

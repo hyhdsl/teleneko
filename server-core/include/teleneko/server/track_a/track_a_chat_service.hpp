@@ -171,9 +171,26 @@ class TrackAChatService {
    * @param chat_id                 Target Track A chat (`c_<uuidv7>`).
    * @param requester_principal_id  Authenticated caller (`u_*` or `g_*`).
    * @param now_ms                  Current wall-clock timestamp (UTC epoch ms).
+   * @param out_min_epoch           Optional output receiving the member's minimum visible epoch
+   *                                (`member.joined_epoch`, or `0` for public channels allowing history).
    * @return Effective retention cutoff timestamp (UTC epoch ms), or `TrackViolation`/`Forbidden`/`NotFound`.
    */
   storage::StorageResult<int64_t> authorize_active_member_and_cutoff(
+      std::string_view chat_id,
+      std::string_view requester_principal_id,
+      int64_t now_ms,
+      uint64_t* out_min_epoch = nullptr);
+
+  /**
+   * @brief Verifies active membership, `PermissionBit::UploadMedia`, and L2 `allow_media_upload`
+   *        before permitting a Track A CAS media upload for @p chat_id.
+   *
+   * @param chat_id                 Target Track A chat (`c_<uuidv7>`).
+   * @param requester_principal_id  Authenticated caller (`u_*`).
+   * @param now_ms                  Current wall-clock timestamp (UTC epoch ms).
+   * @return Effective retention cutoff timestamp (UTC epoch ms), or `TrackViolation`/`Forbidden`/`NotFound`.
+   */
+  storage::StorageResult<int64_t> authorize_media_upload(
       std::string_view chat_id,
       std::string_view requester_principal_id,
       int64_t now_ms);
@@ -305,7 +322,7 @@ class TrackAChatService {
   /**
    * @brief Renames a Track A group/channel/room (`chats.title`).
    *
-   * Requires `UpdateAnnouncement` RBAC permission (Admin/Owner) and forbids renaming `direct` chats.
+   * Requires `ManageChatProfile` RBAC permission (Admin/Owner) and forbids renaming `direct` chats.
    *
    * @param chat_id        Target Track A chat (`c_<uuidv7>`).
    * @param actor_user_id  Authenticated Admin/Owner (`u_<uuidv7>`).
@@ -331,8 +348,8 @@ class TrackAChatService {
   /**
    * @brief Temporarily mutes (`muted_until_ms > now_ms`) or unmutes (`0`) a lower-privileged member.
    *
-   * Requires `KickMembers` permission (Moderator/Admin/Owner) and strictly enforces
-   * `actor.role > target.role`.
+   * Requires `MuteMembers` permission (Moderator/Admin/Owner) and strictly enforces
+   * `role_rank(actor.role) > role_rank(target.role)`.
    */
   storage::StorageStatus mute_member(std::string_view chat_id,
                                      std::string_view actor_user_id,
@@ -351,8 +368,8 @@ class TrackAChatService {
   /**
    * @brief Configures per-chat slow mode (`max_msgs_per_min` per normal member in a 60s window; `0` disables).
    *
-   * Requires `UpdateAnnouncement` RBAC permission (Admin/Owner) and forbids `direct` chats.
-   * Moderators/Admins/Owners (`KickMembers` permission) are exempt from slow mode throttling.
+   * Requires `ManageChatPolicy` RBAC permission (Admin/Owner) and forbids `direct` chats.
+   * Moderators/Admins/Owners (`MuteMembers` or `KickMembers` permission) are exempt from slow mode throttling.
    */
   storage::StorageStatus set_chat_slow_mode(std::string_view chat_id,
                                             std::string_view actor_user_id,
@@ -364,7 +381,8 @@ class TrackAChatService {
    *
    * Enforces:
    * - Track A chat (`c_<uuidv7>`) and non-`direct` chat type.
-   * - Active `actor_user_id` with `UpdateAnnouncement` permission (Admin/Owner).
+   * - Active `actor_user_id` with `ManageRetentionOverride` (for retention changes) and
+   *   `ManageChatPolicy` (for all other L2 policy fields).
    * - Strict `L2 <= L1` ceilings against `ServerPolicyRecord`:
    *   - `retention_days_override` in `[1, L1.max_retention_days]`.
    *   - `mention_all_daily_limit_override <= L1.mention_all_daily_limit`.
@@ -463,6 +481,14 @@ class TrackAChatService {
    */
   storage::StorageResult<std::vector<std::string>> list_blocked_users(
       std::string_view blocker_user_id);
+
+  /**
+   * @brief Returns `true` if either @p user_a has blocked @p user_b or @p user_b has blocked @p user_a.
+   *
+   * Used to mask online presence and `last_seen_ms` across bidirectional block boundaries while
+   * keeping shared-group cryptographic verification intact.
+   */
+  bool is_blocked_between(std::string_view user_a, std::string_view user_b);
 
   /**
    * @brief Appends a hash-chained tamper-evident entry to `audit_logs`.

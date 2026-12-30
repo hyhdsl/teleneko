@@ -685,6 +685,36 @@ StorageResult<GuestLeaseRecord> MysqlTrackAStore::find_valid_guest(std::string_v
   return StorageResult<GuestLeaseRecord>::success(std::move(r));
 }
 
+StorageResult<uint64_t> MysqlTrackAStore::prune_expired_guest_leases(int64_t now_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
+    return StorageResult<uint64_t>::failure(st.code, st.message);
+  }
+  const std::string upd =
+      "UPDATE chat_members SET join_state='left', wrapped_epoch_key_for_devices=NULL, "
+      "updated_at_ms=" + std::to_string(now_ms) +
+      " WHERE join_state='active' AND principal_id IN ("
+      "SELECT guest_id FROM guest_leases WHERE expires_at_ms <= " + std::to_string(now_ms) +
+      " OR revoked_at_ms IS NOT NULL)";
+  if (auto st = exec_unlocked(upd); !st.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return StorageResult<uint64_t>::failure(st.code, st.message);
+  }
+  const std::string del =
+      "DELETE FROM guest_leases WHERE expires_at_ms <= " + std::to_string(now_ms) +
+      " OR revoked_at_ms IS NOT NULL";
+  if (auto st = exec_unlocked(del); !st.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return StorageResult<uint64_t>::failure(st.code, st.message);
+  }
+  const uint64_t deleted = last_affected_rows_;
+  if (auto cst = exec_unlocked("COMMIT"); !cst.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return StorageResult<uint64_t>::failure(cst.code, cst.message);
+  }
+  return StorageResult<uint64_t>::success(deleted);
+}
+
 StorageStatus MysqlTrackAStore::create_chat(const ChatRecord& c) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::string sql =
@@ -746,6 +776,11 @@ StorageResult<ChatRecord> MysqlTrackAStore::find_chat(std::string_view chat_id) 
 }
 
 StorageStatus MysqlTrackAStore::upsert_chat_member(const ChatMemberRecord& m) {
+  // Close dead `pending` state: only active, kicked, and left transitions are valid.
+  if (m.join_state != "active" && m.join_state != "kicked" && m.join_state != "left") {
+    return StorageStatus::error(ProtocolErrorCode::InvalidIdentifier,
+                                "join_state must be active, kicked, or left");
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   const std::string sql =
       "INSERT INTO chat_members (chat_id, principal_id, role, permission_mask, joined_epoch, "
@@ -1165,7 +1200,8 @@ StorageStatus MysqlTrackAStore::consume_mention_all_quota_atomic(
 StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view chat_id,
                                                                 uint64_t after_chat_seq,
                                                                 int64_t effective_cutoff_ms,
-                                                                uint32_t limit) {
+                                                                uint32_t limit,
+                                                                uint64_t min_epoch) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (conn_ == nullptr) return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, "not connected");
 
@@ -1199,7 +1235,8 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
       "LEFT JOIN messages p ON p.message_id=m.reply_to_message_id "
       "WHERE m.chat_id=" + quote_str_unlocked(chat_id) + " AND m.chat_seq > " +
       std::to_string(after_chat_seq) + " AND m.created_at_ms >= " +
-      std::to_string(effective_cutoff_ms) + " ORDER BY m.chat_seq ASC LIMIT " +
+      std::to_string(effective_cutoff_ms) + " AND m.epoch >= " + std::to_string(min_epoch) +
+      " ORDER BY m.chat_seq ASC LIMIT " +
       std::to_string(safe_limit + 1U);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
@@ -1376,6 +1413,9 @@ StorageStatus MysqlTrackAStore::recall_message_atomic(const RecallEventRecord& r
   (void)exec_unlocked("UPDATE chat_media_refs SET visibility_state='RECALLED_RETAINED' WHERE message_id=" +
                       quote_str_unlocked(r.target_message_id) + " AND chat_id=" +
                       quote_str_unlocked(r.chat_id) + " AND visibility_state='ACTIVE'");
+  // 5. Atomically remove any pinned_messages entry for the recalled message.
+  (void)exec_unlocked("DELETE FROM pinned_messages WHERE chat_id=" + quote_str_unlocked(r.chat_id) +
+                      " AND message_id=" + quote_str_unlocked(r.target_message_id));
   return exec_unlocked("COMMIT");
 }
 
@@ -1480,15 +1520,16 @@ StorageStatus MysqlTrackAStore::attach_media_ref(std::string_view chat_id,
 StorageResult<MediaBlobRecord> MysqlTrackAStore::resolve_authorized_media_download(
     std::string_view chat_id,
     std::string_view sha256_hex,
-    int64_t effective_cutoff_ms) {
+    int64_t effective_cutoff_ms,
+    uint64_t min_epoch) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (conn_ == nullptr) return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT b.sha256_hex, b.size_bytes, b.storage_rel_path, b.mime_hint, b.created_at_ms, "
-      "r.visibility_state, r.created_at_ms FROM chat_media_refs r "
+      "r.visibility_state, r.created_at_ms, r.epoch FROM chat_media_refs r "
       "JOIN media_blobs b ON b.sha256_hex=r.sha256_hex WHERE r.chat_id=" +
       quote_str_unlocked(chat_id) + " AND r.sha256_hex=" + quote_str_unlocked(sha256_hex) +
-      " ORDER BY (r.visibility_state='ACTIVE') DESC, r.created_at_ms DESC LIMIT 1";
+      " ORDER BY (r.visibility_state='ACTIVE') DESC, r.epoch DESC, r.created_at_ms DESC LIMIT 1";
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));
   }
@@ -1498,6 +1539,10 @@ StorageResult<MediaBlobRecord> MysqlTrackAStore::resolve_authorized_media_downlo
   auto* lens = mysql_fetch_lengths(g.res);
   if (field_str(row, lens, 5) != "ACTIVE") {
     return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::Forbidden, "media recalled or purgeable");
+  }
+  if (min_epoch > 0 && field_u64(row, 7) < min_epoch) {
+    return StorageResult<MediaBlobRecord>::failure(
+        ProtocolErrorCode::Forbidden, "media belongs to an epoch prior to member join");
   }
   if (field_i64(row, 6) < effective_cutoff_ms) {
     return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::RetentionExpiredGone, "410 Gone");
@@ -1981,7 +2026,8 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page_before(
     std::string_view chat_id,
     uint64_t before_chat_seq,
     int64_t effective_cutoff_ms,
-    uint32_t limit) {
+    uint32_t limit,
+    uint64_t min_epoch) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) {
     return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, "not connected");
@@ -1999,7 +2045,8 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page_before(
       "LEFT JOIN messages p ON p.message_id=m.reply_to_message_id "
       "WHERE m.chat_id=" + quote_str_unlocked(chat_id) + " AND m.chat_seq < " +
       std::to_string(before_chat_seq) + " AND m.created_at_ms >= " +
-      std::to_string(effective_cutoff_ms) + " ORDER BY m.chat_seq DESC LIMIT " +
+      std::to_string(effective_cutoff_ms) + " AND m.epoch >= " + std::to_string(min_epoch) +
+      " ORDER BY m.chat_seq DESC LIMIT " +
       std::to_string(safe_limit + 1U);
   if (mysql_real_query(conn_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
     return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, mysql_error(conn_));

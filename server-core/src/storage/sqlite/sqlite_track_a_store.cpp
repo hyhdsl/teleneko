@@ -683,6 +683,57 @@ StorageResult<GuestLeaseRecord> SqliteTrackAStore::find_valid_guest(std::string_
   return StorageResult<GuestLeaseRecord>::success(std::move(r));
 }
 
+StorageResult<uint64_t> SqliteTrackAStore::prune_expired_guest_leases(int64_t now_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
+    return StorageResult<uint64_t>::failure(st.code, st.message);
+  }
+  // Evict expired or revoked guests from active chat memberships first.
+  {
+    StmtGuard upd;
+    const char* sql =
+        "UPDATE chat_members SET join_state = 'left', wrapped_epoch_key_for_devices = NULL, "
+        "updated_at_ms = ? "
+        "WHERE join_state = 'active' AND principal_id IN ("
+        "  SELECT guest_id FROM guest_leases WHERE expires_at_ms <= ? OR revoked_at_ms IS NOT NULL"
+        ")";
+    if (sqlite3_prepare_v2(db_, sql, -1, &upd.stmt, nullptr) != SQLITE_OK) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, std::move(err));
+    }
+    sqlite3_bind_int64(upd.stmt, 1, now_ms);
+    sqlite3_bind_int64(upd.stmt, 2, now_ms);
+    if (sqlite3_step(upd.stmt) != SQLITE_DONE) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, std::move(err));
+    }
+  }
+  uint64_t deleted = 0;
+  {
+    StmtGuard del;
+    const char* sql = "DELETE FROM guest_leases WHERE expires_at_ms <= ? OR revoked_at_ms IS NOT NULL";
+    if (sqlite3_prepare_v2(db_, sql, -1, &del.stmt, nullptr) != SQLITE_OK) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, std::move(err));
+    }
+    sqlite3_bind_int64(del.stmt, 1, now_ms);
+    if (sqlite3_step(del.stmt) != SQLITE_DONE) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageResult<uint64_t>::failure(ProtocolErrorCode::InternalError, std::move(err));
+    }
+    deleted = static_cast<uint64_t>(sqlite3_changes(db_));
+  }
+  if (auto cst = exec_sql_unlocked("COMMIT;"); !cst.ok()) {
+    (void)exec_sql_unlocked("ROLLBACK;");
+    return StorageResult<uint64_t>::failure(cst.code, cst.message);
+  }
+  return StorageResult<uint64_t>::success(deleted);
+}
+
 StorageStatus SqliteTrackAStore::create_chat(const ChatRecord& c) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -768,6 +819,11 @@ StorageResult<ChatRecord> SqliteTrackAStore::find_chat(std::string_view chat_id)
 }
 
 StorageStatus SqliteTrackAStore::upsert_chat_member(const ChatMemberRecord& m) {
+  // Close dead `pending` state: only active, kicked, and left transitions are valid.
+  if (m.join_state != "active" && m.join_state != "kicked" && m.join_state != "left") {
+    return StorageStatus::error(ProtocolErrorCode::InvalidIdentifier,
+                                "join_state must be active, kicked, or left");
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
   const char* sql =
@@ -1262,7 +1318,8 @@ StorageStatus SqliteTrackAStore::consume_mention_all_quota_atomic(
 StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_view chat_id,
                                                                  uint64_t after_chat_seq,
                                                                  int64_t effective_cutoff_ms,
-                                                                 uint32_t limit) {
+                                                                 uint32_t limit,
+                                                                 uint64_t min_epoch) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   // Retention window check: if caller supplied a non-zero cursor whose referenced message
@@ -1296,7 +1353,7 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_vie
       "FROM messages m "
       "LEFT JOIN recall_events r ON r.target_message_id = m.message_id "
       "LEFT JOIN messages p ON p.message_id = m.reply_to_message_id "
-      "WHERE m.chat_id = ? AND m.chat_seq > ? AND m.created_at_ms >= ? "
+      "WHERE m.chat_id = ? AND m.chat_seq > ? AND m.created_at_ms >= ? AND m.epoch >= ? "
       "ORDER BY m.chat_seq ASC LIMIT ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &q.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -1305,7 +1362,8 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_vie
   bind_text(q.stmt, 1, chat_id);
   sqlite3_bind_int64(q.stmt, 2, static_cast<int64_t>(after_chat_seq));
   sqlite3_bind_int64(q.stmt, 3, effective_cutoff_ms);
-  sqlite3_bind_int64(q.stmt, 4, static_cast<int64_t>(safe_limit + 1U));
+  sqlite3_bind_int64(q.stmt, 4, static_cast<int64_t>(min_epoch));
+  sqlite3_bind_int64(q.stmt, 5, static_cast<int64_t>(safe_limit + 1U));
 
   SyncPageResult page;
   page.effective_cutoff_ms = effective_cutoff_ms;
@@ -1545,6 +1603,20 @@ StorageStatus SqliteTrackAStore::recall_message_atomic(const RecallEventRecord& 
     (void)sqlite3_step(upd_media.stmt);
   }
 
+  // 5. Atomically unpin the recalled message so it never lingers in pinned_message_ids.
+  {
+    StmtGuard del_pin;
+    const char* sql = "DELETE FROM pinned_messages WHERE chat_id = ? AND message_id = ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &del_pin.stmt, nullptr) != SQLITE_OK) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageStatus::error(ProtocolErrorCode::InternalError, std::move(err));
+    }
+    bind_text(del_pin.stmt, 1, recall.chat_id);
+    bind_text(del_pin.stmt, 2, recall.target_message_id);
+    (void)sqlite3_step(del_pin.stmt);
+  }
+
   if (auto cst = exec_sql_unlocked("COMMIT;"); !cst.ok()) {
     (void)exec_sql_unlocked("ROLLBACK;");
     return cst;
@@ -1710,18 +1782,19 @@ StorageStatus SqliteTrackAStore::attach_media_ref(std::string_view chat_id,
 StorageResult<MediaBlobRecord> SqliteTrackAStore::resolve_authorized_media_download(
     std::string_view chat_id,
     std::string_view sha256_hex,
-    int64_t effective_cutoff_ms) {
-  // Prioritize ACTIVE refs over RECALLED_RETAINED/PURGEABLE in case the same blob was
-  // attached multiple times; reject non-ACTIVE (403) or expired (410 Gone) references.
+    int64_t effective_cutoff_ms,
+    uint64_t min_epoch) {
+  // Prioritize ACTIVE refs over RECALLED_RETAINED/PURGEABLE (and newest epoch first) in case the
+  // same blob was attached multiple times; reject pre-join epochs (403), non-ACTIVE (403), or expired (410).
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
   const char* sql =
       "SELECT b.sha256_hex, b.size_bytes, b.storage_rel_path, b.mime_hint, b.created_at_ms, "
-      "r.visibility_state, r.created_at_ms "
+      "r.visibility_state, r.created_at_ms, r.epoch "
       "FROM chat_media_refs r "
       "JOIN media_blobs b ON b.sha256_hex = r.sha256_hex "
       "WHERE r.chat_id = ? AND r.sha256_hex = ? "
-      "ORDER BY (r.visibility_state = 'ACTIVE') DESC, r.created_at_ms DESC LIMIT 1";
+      "ORDER BY (r.visibility_state = 'ACTIVE') DESC, r.epoch DESC, r.created_at_ms DESC LIMIT 1";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -1732,8 +1805,13 @@ StorageResult<MediaBlobRecord> SqliteTrackAStore::resolve_authorized_media_downl
   }
   const std::string state = col_text(g.stmt, 5);
   const int64_t ref_created = sqlite3_column_int64(g.stmt, 6);
+  const uint64_t ref_epoch = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 7));
   if (state != "ACTIVE") {
     return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::Forbidden, "media recalled or purgeable");
+  }
+  if (min_epoch > 0 && ref_epoch < min_epoch) {
+    return StorageResult<MediaBlobRecord>::failure(
+        ProtocolErrorCode::Forbidden, "media belongs to an epoch prior to member join");
   }
   if (ref_created < effective_cutoff_ms) {
     return StorageResult<MediaBlobRecord>::failure(ProtocolErrorCode::RetentionExpiredGone, "media outside retention window (410 Gone)");
@@ -2457,7 +2535,8 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page_before(
     std::string_view chat_id,
     uint64_t before_chat_seq,
     int64_t effective_cutoff_ms,
-    uint32_t limit) {
+    uint32_t limit,
+    uint64_t min_epoch) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard q;
   const char* sql =
@@ -2471,7 +2550,7 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page_before(
       "FROM messages m "
       "LEFT JOIN recall_events r ON r.target_message_id = m.message_id "
       "LEFT JOIN messages p ON p.message_id = m.reply_to_message_id "
-      "WHERE m.chat_id = ? AND m.chat_seq < ? AND m.created_at_ms >= ? "
+      "WHERE m.chat_id = ? AND m.chat_seq < ? AND m.created_at_ms >= ? AND m.epoch >= ? "
       "ORDER BY m.chat_seq DESC LIMIT ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &q.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<SyncPageResult>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -2482,7 +2561,8 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page_before(
   bind_text(q.stmt, 1, chat_id);
   sqlite3_bind_int64(q.stmt, 2, safe_before);
   sqlite3_bind_int64(q.stmt, 3, effective_cutoff_ms);
-  sqlite3_bind_int64(q.stmt, 4, static_cast<int64_t>(safe_limit + 1U));
+  sqlite3_bind_int64(q.stmt, 4, static_cast<int64_t>(min_epoch));
+  sqlite3_bind_int64(q.stmt, 5, static_cast<int64_t>(safe_limit + 1U));
 
   SyncPageResult page;
   page.effective_cutoff_ms = effective_cutoff_ms;

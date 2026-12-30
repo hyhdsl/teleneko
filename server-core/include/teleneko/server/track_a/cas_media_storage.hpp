@@ -63,17 +63,20 @@ class CasMediaStorage {
    * @brief Authorizes and reads an encrypted media blob for a Track A chat.
    *
    * Verifies via `ITrackAStore::resolve_authorized_media_download()` that @p chat_id
-   * holds an active, unexpired reference to @p sha256_hex before reading disk bytes.
+   * holds an active, unexpired reference to @p sha256_hex with `epoch >= min_epoch`
+   * before reading disk bytes.
    *
    * @param chat_id              Requesting Track A chat (`c_<uuidv7>`).
    * @param sha256_hex           64-char lowercase SHA-256 digest of the requested blob.
    * @param effective_cutoff_ms  Retention cutoff timestamp (UTC epoch ms).
+   * @param min_epoch            Minimum permitted epoch (`0` = no epoch filter).
    * @return Raw encrypted blob bytes on success, or `ExpiredGone` / `Forbidden` / `NotFound`.
    */
   storage::StorageResult<std::vector<uint8_t>> load_authorized_blob(
       std::string_view chat_id,
       std::string_view sha256_hex,
-      int64_t effective_cutoff_ms);
+      int64_t effective_cutoff_ms,
+      uint64_t min_epoch = 0);
 
   /**
    * @brief Deletes unreferenced `media_blobs` rows and unlinks their physical files from disk.

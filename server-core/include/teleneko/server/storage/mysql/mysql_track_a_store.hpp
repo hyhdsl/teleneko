@@ -98,6 +98,7 @@ class MysqlTrackAStore final : public ITrackAStore {
   StorageStatus upsert_guest_lease(const GuestLeaseRecord& lease) override;
   StorageResult<GuestLeaseRecord> find_valid_guest(std::string_view guest_id,
                                                    int64_t now_ms) override;
+  StorageResult<uint64_t> prune_expired_guest_leases(int64_t now_ms) override;
 
   StorageStatus create_chat(const ChatRecord& chat) override;
   StorageResult<ChatRecord> find_chat(std::string_view chat_id) override;
@@ -139,11 +140,13 @@ class MysqlTrackAStore final : public ITrackAStore {
   StorageResult<SyncPageResult> fetch_sync_page(std::string_view chat_id,
                                                 uint64_t after_chat_seq,
                                                 int64_t effective_cutoff_ms,
-                                                uint32_t limit) override;
+                                                uint32_t limit,
+                                                uint64_t min_epoch = 0) override;
   StorageResult<SyncPageResult> fetch_sync_page_before(std::string_view chat_id,
                                                        uint64_t before_chat_seq,
                                                        int64_t effective_cutoff_ms,
-                                                       uint32_t limit) override;
+                                                       uint32_t limit,
+                                                       uint64_t min_epoch = 0) override;
   StorageResult<std::vector<std::string>> list_pinned_message_ids(
       std::string_view chat_id) override;
   StorageResult<uint64_t> count_unread_mentions(std::string_view chat_id,
@@ -172,7 +175,8 @@ class MysqlTrackAStore final : public ITrackAStore {
   StorageResult<MediaBlobRecord> resolve_authorized_media_download(
       std::string_view chat_id,
       std::string_view sha256_hex,
-      int64_t effective_cutoff_ms) override;
+      int64_t effective_cutoff_ms,
+      uint64_t min_epoch = 0) override;
   StorageResult<std::vector<MediaBlobRecord>> collect_and_delete_unreferenced_blobs(
       uint32_t batch_limit) override;
 

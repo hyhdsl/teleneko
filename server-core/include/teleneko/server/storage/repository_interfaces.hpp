@@ -497,6 +497,8 @@ class ITrackAStore {
   virtual StorageStatus upsert_guest_lease(const GuestLeaseRecord& lease) = 0;
   /// @brief Resolves a guest lease if it exists, is not revoked, and `expires_at_ms > now_ms`.
   virtual StorageResult<GuestLeaseRecord> find_valid_guest(std::string_view guest_id, int64_t now_ms) = 0;
+  /// @brief Evicts expired/revoked guests from active chats and deletes expired `guest_leases` rows.
+  virtual StorageResult<uint64_t> prune_expired_guest_leases(int64_t now_ms) = 0;
 
   // ---------------------------------------------------------------------------
   // Chats & members
@@ -571,17 +573,20 @@ class ITrackAStore {
    * @param after_chat_seq       Exclusive lower sequence cursor.
    * @param effective_cutoff_ms  Minimum `created_at_ms`; older messages are excluded (410 Gone).
    * @param limit                Maximum number of items to return.
+   * @param min_epoch            Minimum message epoch visible to caller (`0` = no epoch filter).
    * @return `SyncPageResult` with items, next cursor, and `has_more` flag.
    */
   virtual StorageResult<SyncPageResult> fetch_sync_page(std::string_view chat_id,
                                                         uint64_t after_chat_seq,
                                                         int64_t effective_cutoff_ms,
-                                                        uint32_t limit) = 0;
+                                                        uint32_t limit,
+                                                        uint64_t min_epoch = 0) = 0;
   /// @brief Fetches up to @p limit unexpired messages with `chat_seq < before_chat_seq`, returned in ascending order.
   virtual StorageResult<SyncPageResult> fetch_sync_page_before(std::string_view chat_id,
                                                                uint64_t before_chat_seq,
                                                                int64_t effective_cutoff_ms,
-                                                               uint32_t limit) = 0;
+                                                               uint32_t limit,
+                                                               uint64_t min_epoch = 0) = 0;
   /// @brief Lists currently pinned message IDs (`pinned_flag = 1`) for @p chat_id, newest pin first.
   virtual StorageResult<std::vector<std::string>> list_pinned_message_ids(
       std::string_view chat_id) = 0;
@@ -637,12 +642,14 @@ class ITrackAStore {
                                          int64_t created_at_ms) = 0;
   /**
    * @brief Authorizes a media download for @p chat_id if a non-recalled, unexpired reference exists.
+   * @param min_epoch  Minimum permitted media reference epoch (`0` = no epoch filter).
    * @return `MediaBlobRecord` on success, `ExpiredGone` (410) if all refs expired, or `NotFound`/`Forbidden`.
    */
   virtual StorageResult<MediaBlobRecord> resolve_authorized_media_download(
       std::string_view chat_id,
       std::string_view sha256_hex,
-      int64_t effective_cutoff_ms) = 0;
+      int64_t effective_cutoff_ms,
+      uint64_t min_epoch = 0) = 0;
   /**
    * @brief Atomically finds and deletes up to @p batch_limit `media_blobs` rows with zero `media_refs`.
    * @return Deleted `MediaBlobRecord` entries so the caller (`CasMediaStorage`) can unlink their disk files.
