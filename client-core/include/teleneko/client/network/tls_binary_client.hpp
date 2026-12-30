@@ -11,6 +11,7 @@
 
 #include <asio.hpp>
 #include <asio/ssl.hpp>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -29,9 +30,20 @@ namespace teleneko::client::network {
  * @brief TLS verification parameters for TlsBinaryClient.
  */
 struct TlsClientConfig {
-  std::string ca_bundle_pem_path;  ///< Optional PEM CA bundle path; empty uses OS default trust store.
-  bool verify_peer = true;         ///< Whether to enforce server certificate chain verification.
+  std::string ca_bundle_pem_path;        ///< Optional PEM CA bundle path; empty uses OS default trust store.
+  bool verify_peer = true;               ///< Whether to enforce server certificate chain verification.
+  std::string pinned_server_spki_sha256; ///< Optional 64-hex SHA-256 of leaf cert SPKI DER for TLS pinning.
+  uint32_t connect_timeout_sec = 10;     ///< Max seconds for DNS resolve + TCP connect + TLS handshake (0 = none).
+  uint32_t io_timeout_sec = 0;           ///< Optional sync socket read/write timeout in seconds (0 = blocking).
 };
+
+/**
+ * @brief Verifies the negotiated TLS peer certificate's SubjectPublicKeyInfo (SPKI)
+ *        SHA-256 fingerprint in constant time when @p expected_hex is non-empty.
+ */
+bool verify_peer_spki_sha256(SSL* ssl,
+                             std::string_view expected_hex,
+                             std::string* error_out = nullptr);
 
 /**
  * @brief Decoded wire frame returned by TlsBinaryClient::read_frame().
@@ -106,7 +118,7 @@ class TlsBinaryClient {
   void close() noexcept;
 
   /** @brief Returns `true` if the TLS session is currently open. */
-  bool is_connected() const noexcept { return connected_; }
+  bool is_connected() const noexcept { return connected_.load(std::memory_order_acquire); }
 
   /**
    * @brief Sends a single validated binary frame over the active TLS 1.3 stream.
@@ -163,7 +175,10 @@ class TlsBinaryClient {
   std::unique_ptr<asio::ssl::stream<asio::ip::tcp::socket>> stream_; ///< Active TLS-over-TCP stream.
   std::mutex write_mutex_;                                           ///< Serializes concurrent send_frame() calls.
   bool verify_peer_ = true;                                          ///< Enables strict peer cert & hostname/IP verification.
-  bool connected_ = false;                                           ///< Connection liveness flag.
+  std::string pinned_server_spki_sha256_;                            ///< Optional 64-hex SHA-256 leaf cert SPKI pin.
+  uint32_t connect_timeout_sec_ = 10;                                ///< Timeout for connect + TLS handshake in seconds.
+  uint32_t io_timeout_sec_ = 0;                                      ///< Optional socket read/write timeout in seconds.
+  std::atomic<bool> connected_{false};                               ///< Thread-safe connection liveness flag.
 };
 
 }  // namespace teleneko::client::network

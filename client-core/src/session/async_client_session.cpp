@@ -34,7 +34,9 @@ AsyncClientSession::AsyncClientSession(ClientSessionConfig cfg)
     : cfg_(std::move(cfg)),
       ssl_ctx_(network::create_tls13_client_context(cfg_.tls)),
       resolver_(io_ctx_),
+      connect_timer_(io_ctx_),
       heartbeat_timer_(io_ctx_),
+      heartbeat_timeout_timer_(io_ctx_),
       reconnect_timer_(io_ctx_) {}
 
 AsyncClientSession::~AsyncClientSession() { stop(); }
@@ -63,7 +65,9 @@ void AsyncClientSession::stop() {
   }
   stop_requested_.store(true, std::memory_order_release);
   asio::post(io_ctx_, [this]() {
+    connect_timer_.cancel();
     heartbeat_timer_.cancel();
+    heartbeat_timeout_timer_.cancel();
     reconnect_timer_.cancel();
     resolver_.cancel();
     close_stream_on_io_thread();
@@ -92,7 +96,9 @@ uint16_t AsyncClientSession::submit(ClientCommand cmd) {
   if (std::holds_alternative<CmdDisconnect>(cmd)) {
     stop_requested_.store(true, std::memory_order_release);
     asio::post(io_ctx_, [this]() {
+      connect_timer_.cancel();
       heartbeat_timer_.cancel();
+      heartbeat_timeout_timer_.cancel();
       reconnect_timer_.cancel();
       close_stream_on_io_thread();
       emit_event(EvtDisconnected{"client_requested_disconnect", false});
@@ -223,6 +229,18 @@ void AsyncClientSession::begin_connect() {
     }
   }
 
+  // Arm bounded connect/handshake timeout so blackholed peers never stall indefinitely.
+  connect_timer_.cancel();
+  if (cfg_.connect_timeout_sec > 0) {
+    connect_timer_.expires_after(std::chrono::seconds(cfg_.connect_timeout_sec));
+    connect_timer_.async_wait([this, s](const asio::error_code& tec) {
+      if (tec == asio::error::operation_aborted) return;
+      if (stop_requested_.load(std::memory_order_acquire) || stream_.get() != s.get()) return;
+      resolver_.cancel();
+      handle_transport_error("TLS connect/handshake timed out");
+    });
+  }
+
   resolver_.async_resolve(
       cfg_.host, std::to_string(cfg_.port),
       [this, s](const asio::error_code& ec, asio::ip::tcp::resolver::results_type endpoints) {
@@ -241,6 +259,8 @@ void AsyncClientSession::begin_connect() {
                 handle_transport_error("TCP connect failed: " + conn_ec.message());
                 return;
               }
+              asio::error_code nodelay_ec;
+              s->lowest_layer().set_option(asio::ip::tcp::no_delay(true), nodelay_ec);
               s->async_handshake(
                   asio::ssl::stream_base::client,
                   [this, s](const asio::error_code& hs_ec) {
@@ -248,9 +268,18 @@ void AsyncClientSession::begin_connect() {
                         stream_.get() != s.get()) {
                       return;
                     }
+                    connect_timer_.cancel();
                     if (hs_ec) {
                       handle_transport_error("TLS 1.3 handshake failed: " + hs_ec.message());
                       return;
+                    }
+                    if (!cfg_.tls.pinned_server_spki_sha256.empty()) {
+                      std::string pin_err;
+                      if (!network::verify_peer_spki_sha256(
+                              s->native_handle(), cfg_.tls.pinned_server_spki_sha256, &pin_err)) {
+                        handle_transport_error(pin_err);
+                        return;
+                      }
                     }
                     reconnect_attempt_ = 0;
                     connected_.store(true, std::memory_order_release);
@@ -263,7 +292,9 @@ void AsyncClientSession::begin_connect() {
 }
 
 void AsyncClientSession::handle_transport_error(const std::string& reason) {
+  connect_timer_.cancel();
   heartbeat_timer_.cancel();
+  heartbeat_timeout_timer_.cancel();
   close_stream_on_io_thread();
   const bool will_reconnect =
       cfg_.auto_reconnect && !stop_requested_.load(std::memory_order_acquire);
@@ -301,6 +332,15 @@ void AsyncClientSession::arm_heartbeat_timer() {
           FrameTrack::Control, FrameMsgType::ControlHeartbeat, 0,
           std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()),
           0));
+      if (cfg_.heartbeat_timeout_sec > 0 && stream_) {
+        auto s = stream_;
+        heartbeat_timeout_timer_.expires_after(std::chrono::seconds(cfg_.heartbeat_timeout_sec));
+        heartbeat_timeout_timer_.async_wait([this, s](const asio::error_code& tec) {
+          if (tec == asio::error::operation_aborted) return;
+          if (stop_requested_.load(std::memory_order_acquire) || stream_.get() != s.get()) return;
+          handle_transport_error("heartbeat liveness timeout");
+        });
+      }
     }
     arm_heartbeat_timer();
   });
@@ -378,6 +418,8 @@ void AsyncClientSession::start_read_payload(BinaryFrameHeader hdr) {
   read_payload_buf_.resize(hdr.payload_len);
 
   auto finish_frame = [this, hdr]() {
+    // Any valid frame received from the server confirms transport liveness.
+    heartbeat_timeout_timer_.cancel();
     if (hdr.track == FrameTrack::Control && hdr.msg_type == FrameMsgType::ControlError) {
       teleneko::proto::control::ErrorResponse err;
       if (err.ParseFromArray(read_payload_buf_.data(),

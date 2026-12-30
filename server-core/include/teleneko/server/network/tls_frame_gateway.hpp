@@ -35,6 +35,7 @@ struct TlsGatewayConfig {
   uint32_t auth_timeout_sec = 15;          ///< Max seconds for TLS handshake + initial Control auth (anti-Slowloris).
   uint32_t idle_timeout_sec = 300;         ///< Max idle read seconds on an authenticated stream (0 disables).
   uint32_t max_connections = 4096;         ///< Max simultaneous active TCP/TLS sessions (`0` = unlimited).
+  uint32_t max_connections_per_ip = 64;    ///< Max simultaneous active sessions from one IP (`0` = unlimited).
   uint32_t max_messages_per_minute = 120;  ///< Sliding 60s per-principal cap on sends/reactions (`0` = unlimited).
   uint32_t auth_worker_threads = 2;        ///< Bounded worker threads for offloading CPU-heavy Argon2id login/registration.
   AuthRateLimitConfig auth_rate_limit{};   ///< Sliding-window login/TOTP failure rate-limit thresholds.
@@ -129,12 +130,15 @@ class TlsFrameGateway {
   TrackIsolationRouter& router_;           ///< Central dual-track isolation gate.
   std::shared_ptr<void> session_registry_; ///< Thread-safe registry of online sessions for Track A live push.
   std::shared_ptr<void> message_rate_limiter_; ///< Sliding-window per-principal message/reaction burst limiter.
+  std::shared_ptr<void> aux_frame_rate_limiter_; ///< Sliding-window limiter for Track B, media chunks, guest leases, and lookups.
+  std::shared_ptr<void> per_ip_conn_tracker_; ///< Per-IP concurrent connection tracker enforcing `max_connections_per_ip_`.
   std::shared_ptr<std::atomic<size_t>> active_connections_; ///< Live accepted connection counter for `max_connections_`.
   std::shared_ptr<AuthRateLimiter> auth_rate_limiter_; ///< Shared sliding-window auth rate limiter.
   std::shared_ptr<asio::thread_pool> auth_worker_pool_; ///< Bounded pool offloading Argon2id verification from `io_ctx_`.
   uint32_t auth_timeout_sec_ = 15;         ///< Handshake + initial authentication timeout in seconds.
   uint32_t idle_timeout_sec_ = 300;        ///< Authenticated stream idle read timeout in seconds.
   uint32_t max_connections_ = 4096;        ///< Maximum concurrent active TCP/TLS sessions (`0` = unlimited).
+  uint32_t max_connections_per_ip_ = 64;   ///< Maximum concurrent sessions per source IP (`0` = unlimited).
   bool running_ = false;                   ///< True while `accept_loop()` is active.
 };
 

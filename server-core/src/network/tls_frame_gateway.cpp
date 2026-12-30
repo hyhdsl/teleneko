@@ -187,7 +187,8 @@ struct OnlineSessionRegistry {
 
   std::vector<std::shared_ptr<TlsClientSession>> collect_for_device(
       std::string_view user_id,
-      std::string_view device_id) {
+      std::string_view device_id,
+      const TlsClientSession* exclude_raw = nullptr) {
     std::vector<std::shared_ptr<TlsClientSession>> targets;
     std::lock_guard<std::mutex> lock(mu);
     sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
@@ -196,7 +197,29 @@ struct OnlineSessionRegistry {
     for (const auto& entry : sessions) {
       if (entry.principal_id == user_id && entry.device_id == device_id) {
         if (auto sp = entry.session.lock()) {
-          targets.push_back(std::move(sp));
+          if (sp.get() != exclude_raw) {
+            targets.push_back(std::move(sp));
+          }
+        }
+      }
+    }
+    return targets;
+  }
+
+  std::vector<std::shared_ptr<TlsClientSession>> collect_for_user_excluding(
+      std::string_view user_id,
+      const TlsClientSession* exclude_raw) {
+    std::vector<std::shared_ptr<TlsClientSession>> targets;
+    std::lock_guard<std::mutex> lock(mu);
+    sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
+                                  [](const OnlineSessionEntry& e) { return e.session.expired(); }),
+                   sessions.end());
+    for (const auto& entry : sessions) {
+      if (entry.principal_id == user_id) {
+        if (auto sp = entry.session.lock()) {
+          if (sp.get() != exclude_raw) {
+            targets.push_back(std::move(sp));
+          }
         }
       }
     }
@@ -204,8 +227,41 @@ struct OnlineSessionRegistry {
   }
 };
 
-// Thread-safe sliding-window (60s) per-principal rate limiter for Track A sends & reactions.
+// Bounded per-IP active TCP/TLS connection tracker to stop single-IP Slowloris slot exhaustion.
+struct PerIpConnectionTracker {
+  explicit PerIpConnectionTracker(uint32_t max_per_ip) : max_per_ip_(max_per_ip) {}
+
+  bool try_acquire(const std::string& ip) {
+    if (max_per_ip_ == 0 || ip.empty()) return true;
+    std::lock_guard<std::mutex> lock(mu_);
+    auto& count = counts_[ip];
+    if (count >= max_per_ip_) return false;
+    ++count;
+    return true;
+  }
+
+  void release(const std::string& ip) noexcept {
+    if (max_per_ip_ == 0 || ip.empty()) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (auto it = counts_.find(ip); it != counts_.end()) {
+      if (it->second <= 1U) {
+        counts_.erase(it);
+      } else {
+        --it->second;
+      }
+    }
+  }
+
+ private:
+  uint32_t max_per_ip_ = 64;
+  std::mutex mu_;
+  std::unordered_map<std::string, size_t> counts_;
+};
+
+// Thread-safe sliding-window (60s) per-principal rate limiter with bounded memory eviction.
 struct PrincipalMessageRateLimiter {
+  static constexpr size_t kMaxTrackedKeys = 65536U;
+
   explicit PrincipalMessageRateLimiter(uint32_t max_per_minute)
       : max_per_minute_(max_per_minute) {}
 
@@ -214,8 +270,20 @@ struct PrincipalMessageRateLimiter {
       return true;
     }
     std::lock_guard<std::mutex> lock(mu_);
-    auto& q = windows_[std::string(principal_id)];
     const int64_t cutoff = now_ms - 60'000LL;
+    if (windows_.size() > 1024U) {
+      for (auto it = windows_.begin(); it != windows_.end();) {
+        if (it->second.empty() || it->second.back() <= cutoff) {
+          it = windows_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      if (windows_.size() >= kMaxTrackedKeys) {
+        windows_.erase(windows_.begin());
+      }
+    }
+    auto& q = windows_[std::string(principal_id)];
     while (!q.empty() && q.front() <= cutoff) {
       q.pop_front();
     }
@@ -250,6 +318,9 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
                    std::shared_ptr<OnlineSessionRegistry> registry,
                    std::shared_ptr<AuthRateLimiter> rate_limiter,
                    std::shared_ptr<PrincipalMessageRateLimiter> msg_rate_limiter,
+                   std::shared_ptr<PrincipalMessageRateLimiter> aux_rate_limiter,
+                   std::shared_ptr<PerIpConnectionTracker> per_ip_tracker,
+                   std::string remote_ip,
                    std::shared_ptr<std::atomic<size_t>> active_connections,
                    std::shared_ptr<asio::thread_pool> auth_worker_pool,
                    uint32_t auth_timeout_sec,
@@ -257,6 +328,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       : strand_(asio::make_strand(socket.get_executor())),
         stream_(std::move(socket), ssl_ctx),
         io_timer_(strand_),
+        flush_wait_timer_(strand_),
         store_(store),
         auth_svc_(auth_svc),
         track_a_(track_a),
@@ -265,18 +337,18 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         registry_(std::move(registry)),
         rate_limiter_(std::move(rate_limiter)),
         msg_rate_limiter_(std::move(msg_rate_limiter)),
+        aux_rate_limiter_(std::move(aux_rate_limiter)),
+        per_ip_tracker_(std::move(per_ip_tracker)),
         active_connections_(std::move(active_connections)),
         auth_worker_pool_(std::move(auth_worker_pool)),
         auth_timeout_sec_(auth_timeout_sec),
-        idle_timeout_sec_(idle_timeout_sec) {
-    asio::error_code ep_ec;
-    const auto ep = stream_.lowest_layer().remote_endpoint(ep_ec);
-    if (!ep_ec) {
-      remote_ip_ = ep.address().to_string();
-    }
-  }
+        idle_timeout_sec_(idle_timeout_sec),
+        remote_ip_(std::move(remote_ip)) {}
 
   ~TlsClientSession() {
+    if (per_ip_tracker_) {
+      per_ip_tracker_->release(remote_ip_);
+    }
     if (active_connections_) {
       active_connections_->fetch_sub(1, std::memory_order_relaxed);
     }
@@ -306,6 +378,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
     asio::post(strand_, [self]() {
       self->closed_ = true;
       self->io_timer_.cancel();
+      self->flush_wait_timer_.cancel();
       self->write_queue_.clear();
       self->queued_bytes_ = 0;
       asio::error_code ec;
@@ -374,6 +447,27 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       }
     }
     writing_ = false;
+    flush_wait_timer_.cancel();
+  }
+
+  // Awaits delivery of any queued terminal response (e.g., ControlError on auth failure or
+  // ControlAck on self-revoke) with a bounded 2s deadline so clients receive the error frame
+  // cleanly instead of an abrupt EOF.
+  asio::awaitable<void> flush_writes_before_close() {
+    if (closed_ || (!writing_ && write_queue_.empty())) {
+      co_return;
+    }
+    arm_read_timeout(2);
+    while (!closed_ && (writing_ || !write_queue_.empty())) {
+      flush_wait_timer_.expires_after(std::chrono::seconds(2));
+      asio::error_code wait_ec;
+      co_await flush_wait_timer_.async_wait(
+          asio::redirect_error(asio::use_awaitable, wait_ec));
+      if (wait_ec != asio::error::operation_aborted) {
+        break;
+      }
+    }
+    cancel_read_timeout();
   }
 
   // Reads a fixed-size BinaryFrameHeader, validates magic/version/length, and reads the payload.
@@ -546,8 +640,14 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
               locked->enqueue_push(FrameTrack::TrackB, mt, flags, std::move(data));
             }
           });
-      // Register online session for Track A live push fan-out.
+      // Register online session for Track A live push fan-out (evicting any stale duplicate
+      // session bound to the exact same (user_id, device_id) so no zombie connection persists).
       if (registry_) {
+        const auto duplicates =
+            registry_->collect_for_device(principal_.principal_id, principal_.device_id, this);
+        for (const auto& dup : duplicates) {
+          dup->force_disconnect();
+        }
         registry_->add(principal_.principal_id, principal_.device_id, weak_self);
         registered_in_online_registry_ = true;
       }
@@ -555,6 +655,15 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
     }
 
     if (hdr.msg_type == FrameMsgType::ControlGuestLeaseRequest) {
+      const std::string ip_key = remote_ip_.empty() ? "" : ("guest_ip:" + remote_ip_);
+      if ((rate_limiter_ && rate_limiter_->is_blocked(ip_key, now)) ||
+          (aux_rate_limiter_ && !ip_key.empty() && !aux_rate_limiter_->allow(ip_key, now))) {
+        const auto err = TrackIsolationRouter::make_error(
+            ProtocolErrorCode::RateLimited, "too many guest lease requests", true, hdr.request_id);
+        queue_write_on_strand(
+            pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
+        co_return false;
+      }
       teleneko::proto::control::GuestLeaseRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
         co_return false;
@@ -574,6 +683,9 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       const auto lease_res =
           auth_svc_.issue_guest_lease(req.display_name(), eph_pub, now, eph_x25519_pub);
       if (!lease_res.ok()) {
+        if (rate_limiter_) {
+          rate_limiter_->record_failure(ip_key, now);
+        }
         const auto err = TrackIsolationRouter::make_error(
             lease_res.status.code, lease_res.status.message, true, hdr.request_id);
         queue_write_on_strand(
@@ -784,16 +896,109 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
             (hdr.msg_type == FrameMsgType::TrackASendMessage ||
              hdr.msg_type == FrameMsgType::TrackAToggleReaction) &&
             !msg_rate_limiter_->allow(principal_.principal_id, dispatch_now_ms)) {
-          teleneko::proto::control::ErrorResponse err_pb;
-          err_pb.set_error_code(static_cast<uint32_t>(shared::protocol::ProtocolErrorCode::RateLimited));
-          err_pb.set_message("message rate limit exceeded");
-          err_pb.set_correlation_id(std::to_string(hdr.request_id));
-          std::vector<uint8_t> err_bytes(err_pb.ByteSizeLong());
-          err_pb.SerializeToArray(err_bytes.data(), static_cast<int>(err_bytes.size()));
-          queue_write_on_strand(pack_wire_frame(
-              FrameTrack::Control, FrameMsgType::ControlError, 0, err_bytes, hdr.request_id));
+          const auto err = TrackIsolationRouter::make_error(
+              ProtocolErrorCode::RateLimited, "message rate limit exceeded", false,
+              hdr.request_id);
+          queue_write_on_strand(
+              pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
           continue;
         }
+        // Enforce secondary burst cap on high-bandwidth/directory frames (Track B relay,
+        // CAS media chunk uploads, and directory lookups) to bound server resource usage.
+        if (aux_rate_limiter_ &&
+            (hdr.msg_type == FrameMsgType::TrackBRatchetMessage ||
+             hdr.msg_type == FrameMsgType::TrackBEphemeralMediaChunk ||
+             hdr.msg_type == FrameMsgType::TrackAMediaUploadChunk ||
+             hdr.msg_type == FrameMsgType::ControlLookupUserDevices ||
+             hdr.msg_type == FrameMsgType::ControlSearchUsers) &&
+            !aux_rate_limiter_->allow(principal_.principal_id, dispatch_now_ms)) {
+          const auto err = TrackIsolationRouter::make_error(
+              ProtocolErrorCode::RateLimited, "auxiliary frame rate limit exceeded", false,
+              hdr.request_id);
+          queue_write_on_strand(
+              pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
+          continue;
+        }
+
+        // Offload CPU-heavy ControlChangePassword (2x Argon2id) onto auth_worker_pool_ so
+        // password changes never stall the Asio I/O loop, and force-disconnect other sessions.
+        if (hdr.track == FrameTrack::Control &&
+            hdr.msg_type == FrameMsgType::ControlChangePassword) {
+          if (principal_.is_guest) {
+            const auto err = TrackIsolationRouter::make_error(
+                ProtocolErrorCode::Forbidden, "password change requires registered user", false,
+                hdr.request_id);
+            queue_write_on_strand(
+                pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
+            continue;
+          }
+          teleneko::proto::control::ChangePasswordRequest cp_req;
+          if (!cp_req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+            const auto err = TrackIsolationRouter::make_error(
+                ProtocolErrorCode::BadFrameHeader, "malformed ChangePasswordRequest", false,
+                hdr.request_id);
+            queue_write_on_strand(
+                pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
+            continue;
+          }
+          storage::StorageStatus cp_st =
+              storage::StorageStatus::error(ProtocolErrorCode::InternalError, "uninitialized");
+          if (auth_worker_pool_) {
+            struct ChangePwWork {
+              auth::AuthenticationService* svc;
+              std::string uid;
+              std::string cur_pw;
+              std::string new_pw;
+              std::string totp;
+              int64_t now;
+            };
+            auto work = std::make_shared<ChangePwWork>(ChangePwWork{
+                &auth_svc_, principal_.principal_id, cp_req.current_password_proof(),
+                cp_req.new_password_proof(), cp_req.totp_code(), dispatch_now_ms});
+            auto aw = offload_to_worker_pool(*auth_worker_pool_, [work]() {
+              return work->svc->change_user_password(
+                  work->uid, work->cur_pw, work->new_pw, work->totp, work->now);
+            });
+            cp_st = co_await std::move(aw);
+          } else {
+            cp_st = auth_svc_.change_user_password(
+                principal_.principal_id, cp_req.current_password_proof(),
+                cp_req.new_password_proof(), cp_req.totp_code(), dispatch_now_ms);
+          }
+          if (!cp_st.ok()) {
+            const auto err = TrackIsolationRouter::make_error(
+                cp_st.code, cp_st.message, false, hdr.request_id);
+            queue_write_on_strand(
+                pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
+            continue;
+          }
+          if (auto audit_st = track_a_.record_audit_event(
+                  principal_.principal_id, "user", "USER_PASSWORD_CHANGED",
+                  std::nullopt, principal_.principal_id, "{}", dispatch_now_ms);
+              !audit_st.ok()) {
+            std::fprintf(stderr,
+                         "[teleneko][warn] failed to record USER_PASSWORD_CHANGED audit event: %s\n",
+                         audit_st.message.c_str());
+          }
+          // Kick all other live sessions belonging to this account after password rotation.
+          if (registry_) {
+            const auto others =
+                registry_->collect_for_user_excluding(principal_.principal_id, this);
+            for (const auto& peer_sess : others) {
+              peer_sess->force_disconnect();
+            }
+          }
+          teleneko::proto::control::ChangePasswordResponse cp_resp;
+          cp_resp.set_user_id(principal_.principal_id);
+          cp_resp.set_updated_at_ms(dispatch_now_ms);
+          std::string cp_wire;
+          cp_resp.SerializeToString(&cp_wire);
+          queue_write_on_strand(pack_wire_frame(
+              FrameTrack::Control, FrameMsgType::ControlChangePassword, 0,
+              std::vector<uint8_t>(cp_wire.begin(), cp_wire.end()), hdr.request_id));
+          continue;
+        }
+
         const auto resp = router_.dispatch(principal_, hdr, payload, dispatch_now_ms);
         if (resp.has_response) {
           queue_write_on_strand(
@@ -805,6 +1010,9 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       }
     }
     cancel_read_timeout();
+
+    // Flush any queued terminal ControlError / ControlAck frame before closing the TLS stream.
+    co_await flush_writes_before_close();
 
     // Cleanup: immediately unregister from Track A online registry and RAM-only Track B relay.
     if (registered_in_online_registry_ && registry_) {
@@ -822,6 +1030,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
   asio::strand<asio::any_io_executor> strand_;
   asio::ssl::stream<asio::ip::tcp::socket> stream_;
   asio::steady_timer io_timer_;
+  asio::steady_timer flush_wait_timer_;
   storage::ITrackAStore& store_;
   auth::AuthenticationService& auth_svc_;
   track_a::TrackAChatService& track_a_;
@@ -830,6 +1039,8 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
   std::shared_ptr<OnlineSessionRegistry> registry_;
   std::shared_ptr<AuthRateLimiter> rate_limiter_;
   std::shared_ptr<PrincipalMessageRateLimiter> msg_rate_limiter_;
+  std::shared_ptr<PrincipalMessageRateLimiter> aux_rate_limiter_;
+  std::shared_ptr<PerIpConnectionTracker> per_ip_tracker_;
   std::shared_ptr<std::atomic<size_t>> active_connections_;
   std::shared_ptr<asio::thread_pool> auth_worker_pool_;
   uint32_t auth_timeout_sec_ = 15;
@@ -858,6 +1069,11 @@ asio::ssl::context create_tls13_server_context(const TlsGatewayConfig& cfg) {
   if (SSL_CTX_set_min_proto_version(ctx.native_handle(), TLS1_3_VERSION) != 1) {
     throw std::runtime_error("failed to enforce TLS 1.3 minimum version");
   }
+  // Disable TLS 1.3 session tickets & server-side resumption cache so every session
+  // executes a fresh ephemeral ECDHE key exchange (strict transport forward secrecy).
+  SSL_CTX_set_options(ctx.native_handle(), SSL_OP_NO_TICKET);
+  SSL_CTX_set_num_tickets(ctx.native_handle(), 0);
+  SSL_CTX_set_session_cache_mode(ctx.native_handle(), SSL_SESS_CACHE_OFF);
 
   if (!cfg.cert_chain_pem_path.empty()) {
     ctx.use_certificate_chain_file(cfg.cert_chain_pem_path);
@@ -887,13 +1103,17 @@ TlsFrameGateway::TlsFrameGateway(asio::io_context& io_ctx,
       session_registry_(std::make_shared<OnlineSessionRegistry>()),
       message_rate_limiter_(
           std::make_shared<PrincipalMessageRateLimiter>(cfg.max_messages_per_minute)),
+      aux_frame_rate_limiter_(std::make_shared<PrincipalMessageRateLimiter>(
+          cfg.max_messages_per_minute == 0 ? 0U : std::max<uint32_t>(600U, cfg.max_messages_per_minute * 10U))),
+      per_ip_conn_tracker_(std::make_shared<PerIpConnectionTracker>(cfg.max_connections_per_ip)),
       active_connections_(std::make_shared<std::atomic<size_t>>(0)),
       auth_rate_limiter_(std::make_shared<AuthRateLimiter>(cfg.auth_rate_limit)),
       auth_worker_pool_(std::make_shared<asio::thread_pool>(
           std::max<size_t>(1U, static_cast<size_t>(cfg.auth_worker_threads)))),
       auth_timeout_sec_(cfg.auth_timeout_sec),
       idle_timeout_sec_(cfg.idle_timeout_sec),
-      max_connections_(cfg.max_connections) {
+      max_connections_(cfg.max_connections),
+      max_connections_per_ip_(cfg.max_connections_per_ip) {
   auto reg = std::static_pointer_cast<OnlineSessionRegistry>(session_registry_);
   router_.set_track_a_push_fanout(
       [&store = store_, reg](std::string_view chat_id,
@@ -985,7 +1205,7 @@ asio::awaitable<void> TlsFrameGateway::accept_loop() {
     if (ec) {
       break;
     }
-    // Enforce global concurrent connection cap before TLS handshake to protect fds and RAM.
+    // Enforce global and per-IP concurrent connection caps before TLS handshake.
     const size_t prev = active_connections_->fetch_add(1, std::memory_order_relaxed);
     if (max_connections_ > 0 && prev >= max_connections_) {
       active_connections_->fetch_sub(1, std::memory_order_relaxed);
@@ -993,12 +1213,25 @@ asio::awaitable<void> TlsFrameGateway::accept_loop() {
       sock.close(close_ec);
       continue;
     }
+    asio::error_code ep_ec;
+    const auto ep = sock.remote_endpoint(ep_ec);
+    const std::string remote_ip = ep_ec ? std::string{} : ep.address().to_string();
+    auto ip_tracker = std::static_pointer_cast<PerIpConnectionTracker>(per_ip_conn_tracker_);
+    if (!ip_tracker->try_acquire(remote_ip)) {
+      active_connections_->fetch_sub(1, std::memory_order_relaxed);
+      asio::error_code close_ec;
+      sock.close(close_ec);
+      continue;
+    }
+    asio::error_code nodelay_ec;
+    sock.set_option(asio::ip::tcp::no_delay(true), nodelay_ec);
     auto reg = std::static_pointer_cast<OnlineSessionRegistry>(session_registry_);
     auto msg_rl = std::static_pointer_cast<PrincipalMessageRateLimiter>(message_rate_limiter_);
+    auto aux_rl = std::static_pointer_cast<PrincipalMessageRateLimiter>(aux_frame_rate_limiter_);
     auto session = std::make_shared<TlsClientSession>(
         std::move(sock), ssl_ctx_, store_, auth_svc_, track_a_, track_b_, router_, std::move(reg),
-        auth_rate_limiter_, std::move(msg_rl), active_connections_, auth_worker_pool_,
-        auth_timeout_sec_, idle_timeout_sec_);
+        auth_rate_limiter_, std::move(msg_rl), std::move(aux_rl), std::move(ip_tracker), remote_ip,
+        active_connections_, auth_worker_pool_, auth_timeout_sec_, idle_timeout_sec_);
     session->start();
   }
   co_return;
