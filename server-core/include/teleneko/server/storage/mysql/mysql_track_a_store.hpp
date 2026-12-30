@@ -79,6 +79,10 @@ class MysqlTrackAStore final : public ITrackAStore {
 
   StorageResult<ServerPolicyRecord> get_policy() override;
   StorageStatus upsert_policy(const ServerPolicyRecord& policy) override;
+  StorageStatus record_audit_key_history(const AuditKeyHistoryRecord& record) override;
+  StorageResult<AuditKeyHistoryRecord> find_audit_key_history(
+      uint32_t audit_key_version) override;
+  StorageResult<std::vector<AuditKeyHistoryRecord>> list_audit_key_history() override;
 
   StorageStatus create_user(const UserRecord& user) override;
   StorageResult<UserRecord> find_user_by_id(std::string_view user_id) override;
@@ -110,6 +114,12 @@ class MysqlTrackAStore final : public ITrackAStore {
   StorageResult<std::vector<ChatSummaryRecord>> list_chats_for_principal(
       std::string_view principal_id) override;
   StorageResult<std::vector<ChatRecord>> list_all_chats(uint32_t limit) override;
+  StorageResult<std::vector<ChatRecord>> list_all_chats_page(std::string_view after_chat_id,
+                                                             uint32_t limit) override;
+  StorageStatus set_chat_status(std::string_view chat_id,
+                                std::string_view status,
+                                std::optional<int64_t> archived_at_ms) override;
+  StorageStatus purge_chat_hard_atomic(std::string_view chat_id) override;
   StorageResult<std::vector<PublicChatSummaryRecord>> list_public_chats(
       std::string_view query,
       uint32_t limit) override;
@@ -161,6 +171,8 @@ class MysqlTrackAStore final : public ITrackAStore {
                                 int64_t pinned_at_ms) override;
   StorageResult<uint64_t> prune_expired_messages(std::string_view chat_id,
                                                  int64_t effective_cutoff_ms) override;
+  StorageResult<uint64_t> prune_retained_messages_older_than(
+      int64_t retained_before_ms) override;
 
   StorageResult<RetainedMessageRecord> fetch_retained_message(
       std::string_view chat_id,
@@ -177,8 +189,16 @@ class MysqlTrackAStore final : public ITrackAStore {
       std::string_view sha256_hex,
       int64_t effective_cutoff_ms,
       uint64_t min_epoch = 0) override;
+  StorageResult<MediaBlobRecord> find_media_blob(std::string_view sha256_hex) override;
+  StorageResult<MediaBlobRecord> find_avatar_media_blob(std::string_view sha256_hex) override;
+  StorageResult<bool> can_principal_reference_media(std::string_view principal_id,
+                                                    std::string_view sha256_hex) override;
+  StorageResult<uint64_t> get_media_storage_usage_bytes(
+      std::string_view uploader_user_id) override;
+  StorageResult<uint64_t> get_total_media_storage_usage_bytes() override;
   StorageResult<std::vector<MediaBlobRecord>> collect_and_delete_unreferenced_blobs(
-      uint32_t batch_limit) override;
+      uint32_t batch_limit,
+      int64_t now_ms = std::numeric_limits<int64_t>::max()) override;
 
   StorageResult<std::optional<MerkleCheckpointRecord>> latest_checkpoint(
       std::string_view chat_id) override;
@@ -247,6 +267,8 @@ class MysqlTrackAStore final : public ITrackAStore {
   static std::string quote_blob(const uint8_t* ptr, size_t len);
   /// @brief Executes a single SQL statement while `mutex_` is held and returns a `StorageStatus`.
   StorageStatus exec_unlocked(const std::string& sql);
+  /// @brief Executes a SELECT query with automatic liveness check & single reconnect retry on 2006/2013 outside transactions.
+  StorageStatus query_unlocked(const std::string& sql);
   /// @brief Executes an UPDATE statement and returns `NotFound` if zero rows matched (`CLIENT_FOUND_ROWS`).
   StorageStatus exec_update_expect_found_unlocked(const std::string& sql, const char* not_found_msg);
 

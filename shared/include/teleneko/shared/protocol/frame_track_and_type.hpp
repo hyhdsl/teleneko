@@ -86,6 +86,7 @@ enum class FrameMsgType : uint16_t {
   TrackAListPublicChats = 0x0120,      ///< Discover discoverable `public_channel` Track A chats.
   TrackAJoinPublicChat = 0x0121,       ///< Self-service join into a `public_channel` Track A chat.
   TrackADistributeEpochKeys = 0x0122,  ///< Upload client-sealed opaque epoch key bundles (e.g. multi-device sync).
+  TrackAArchiveChat = 0x0123,          ///< Soft-archive or unarchive a Track A chat (Owner-only; never hard-deletes).
 
   // Track B (0x0200..0x02FF)
   TrackBSessionOffer = 0x0200,         ///< Initiate 1:1 online Track B ephemeral session.

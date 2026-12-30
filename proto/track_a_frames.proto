@@ -133,6 +133,8 @@ message ChatSummaryItem {
   ChatPolicyPayload policy = 16;           // Full unified L2 per-chat policy snapshot
   repeated string pinned_message_ids = 17; // Active pinned m_<uuidv7> IDs (most recently pinned first)
   uint64 unread_mention_count = 18;        // Unread active messages mentioning caller or @all
+  string status = 19;                      // "active" or "archived" (soft-archived; read-only)
+  int64 archived_at_ms = 20;               // Archive timestamp (UTC ms) when status == "archived"
 }
 
 message ListChatsResponse {
@@ -397,4 +399,16 @@ message DistributeEpochKeysResponse {
   string chat_id = 1;                                    // c_<uuidv7>
   uint64 epoch = 2;
   uint32 updated_members = 3;
+}
+
+// Soft-archive or unarchive a Track A chat (Owner-only via ArchiveChat permission; never hard-deletes).
+message ArchiveChatRequest {
+  string chat_id = 1;                                    // c_<uuidv7>
+  bool archived = 2;                                     // true = archive (freeze), false = unarchive
+}
+
+message ArchiveChatResponse {
+  string chat_id = 1;                                    // c_<uuidv7>
+  string status = 2;                                     // "active" or "archived"
+  int64 archived_at_ms = 3;                              // UTC epoch ms when archived (0 if active)
 }

@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include "teleneko/server/auth/authentication_service.hpp"
+#include "teleneko/server/track_a/cas_media_storage.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
 #include "teleneko/shared/crypto/totp_authenticator.hpp"
@@ -153,6 +154,7 @@ CliExitCode run_cmd_chat_list(const ChatListOptions& opts,
           {"chat_id", c.chat_id},
           {"chat_type", c.chat_type},
           {"title", c.title},
+          {"status", c.status},
           {"current_epoch", c.current_epoch},
           {"slow_mode_max_msgs_per_min", c.slow_mode_max_msgs_per_min},
           {"created_at_ms", c.created_at_ms},
@@ -705,6 +707,102 @@ CliExitCode run_cmd_chat_policy_set(const ChatPolicySetOptions& opts,
   } else {
     out << style.ok_tag() << "Updated L2 chat policy for " << opts.chat_id << "\n";
     print_chat_policy_text(out, opts.chat_id, *res.value);
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_archive(const ChatArchiveOptions& opts,
+                                 const OutputStyle& style,
+                                 std::ostream& out,
+                                 std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  if (opts.actor_user_id.empty()) {
+    err << style.err_tag() << "--actor is required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  server::track_a::TrackAChatService svc(*store, Ed25519KeyPair::generate());
+  const int64_t now_ms = current_utc_ms();
+  const auto st = opts.archive ? svc.archive_chat(opts.chat_id, opts.actor_user_id, now_ms)
+                               : svc.unarchive_chat(opts.chat_id, opts.actor_user_id, now_ms);
+  if (!st.ok()) {
+    err << style.err_tag() << (opts.archive ? "archive" : "unarchive")
+        << " chat failed: " << st.message << "\n";
+    return st.code == shared::protocol::ProtocolErrorCode::Forbidden
+               ? CliExitCode::PolicyOrTrackViolation
+               : CliExitCode::RuntimeError;
+  }
+  if (style.json_output) {
+    out << nlohmann::json{{"chat_id", opts.chat_id},
+                          {"status", opts.archive ? "archived" : "active"},
+                          {"archived_at_ms", opts.archive ? now_ms : 0}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << (opts.archive ? "Archived" : "Unarchived") << " Track A chat "
+        << opts.chat_id << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_purge(const ChatPurgeOptions& opts,
+                               const OutputStyle& style,
+                               std::ostream& out,
+                               std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  if (opts.confirm_chat_id != opts.chat_id) {
+    err << style.err_tag()
+        << "hard purge requires --confirm-chat-id to exactly match --chat-id\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const int64_t now_ms = current_utc_ms();
+  if (auto st = store->purge_chat_hard_atomic(opts.chat_id); !st.ok()) {
+    err << style.err_tag() << "hard purge failed: " << st.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  // Loop CAS GC until zero newly unreferenced blobs remain on disk (ST-8).
+  server::track_a::CasMediaStorage cas(opts.media_root, *store);
+  uint64_t total_reclaimed = 0;
+  while (true) {
+    const auto gc = cas.prune_unreferenced_blobs(256, now_ms);
+    if (!gc.ok() || *gc.value == 0U) {
+      break;
+    }
+    total_reclaimed += *gc.value;
+  }
+
+  // Record tamper-evident CLI_CHAT_HARD_PURGED audit log entry.
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_CHAT_HARD_PURGED", opts.chat_id, opts.chat_id,
+      nlohmann::json{{"reclaimed_media_blobs", total_reclaimed}}.dump(), now_ms);
+
+  if (style.json_output) {
+    out << nlohmann::json{{"chat_id", opts.chat_id},
+                          {"purged", true},
+                          {"reclaimed_media_blobs", total_reclaimed}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Hard-purged Track A chat " << opts.chat_id
+        << " (reclaimed " << total_reclaimed << " unreferenced CAS blobs)\n";
   }
   return CliExitCode::Ok;
 }

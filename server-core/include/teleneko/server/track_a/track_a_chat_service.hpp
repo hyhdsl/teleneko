@@ -335,6 +335,24 @@ class TrackAChatService {
                                      int64_t now_ms);
 
   /**
+   * @brief Soft-archives a Track A chat (`status = "archived"`, freezes writes/uploads/pruning).
+   *
+   * Requires `PermissionBit::ArchiveChat` (Owner-only). NEVER deletes messages or CAS media.
+   */
+  storage::StorageStatus archive_chat(std::string_view chat_id,
+                                      std::string_view actor_user_id,
+                                      int64_t now_ms);
+
+  /**
+   * @brief Restores a soft-archived Track A chat back to `"active"` status.
+   *
+   * Requires `PermissionBit::ArchiveChat` (Owner-only).
+   */
+  storage::StorageStatus unarchive_chat(std::string_view chat_id,
+                                        std::string_view actor_user_id,
+                                        int64_t now_ms);
+
+  /**
    * @brief Atomically transfers Track A chat ownership to another active registered member.
    *
    * Demotes @p current_owner_id to `Admin` and promotes @p new_owner_user_id to `Owner`.

@@ -631,6 +631,32 @@ int run_cli_argv(int argc,
   cmd_chat_pol_set->add_flag("--deny-member-invite", cp_deny_mem_inv, "Restrict invites to Moderator/Admin/Owner");
   auto* opt_cp_extra = cmd_chat_pol_set->add_option("--extra-json", cp_extra_json, "Forward-compatible JSON object (<= 4 KiB)");
 
+  ChatArchiveOptions chat_archive_opts;
+  chat_archive_opts.archive = true;
+  auto* cmd_chat_archive = grp_chat->add_subcommand(
+      "archive", "Soft-archive (freeze) a Track A chat without deleting data (Owner-only)");
+  cmd_chat_archive->fallthrough(true);
+  cmd_chat_archive->add_option("--chat-id", chat_archive_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+  cmd_chat_archive->add_option("--actor", chat_archive_opts.actor_user_id, "Acting Owner user ID (u_<uuidv7>)")->required();
+
+  ChatArchiveOptions chat_unarchive_opts;
+  chat_unarchive_opts.archive = false;
+  auto* cmd_chat_unarchive = grp_chat->add_subcommand(
+      "unarchive", "Restore a soft-archived Track A chat back to active status (Owner-only)");
+  cmd_chat_unarchive->fallthrough(true);
+  cmd_chat_unarchive->add_option("--chat-id", chat_unarchive_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+  cmd_chat_unarchive->add_option("--actor", chat_unarchive_opts.actor_user_id, "Acting Owner user ID (u_<uuidv7>)")->required();
+
+  ChatPurgeOptions chat_purge_opts;
+  auto* cmd_chat_purge = grp_chat->add_subcommand(
+      "purge", "Irreversibly hard-purge a Track A chat, dependent rows, and exclusive CAS blobs (CLI-only)");
+  cmd_chat_purge->fallthrough(true);
+  cmd_chat_purge->add_option("--chat-id", chat_purge_opts.chat_id, "Track A chat ID (c_<uuidv7>) to purge")->required();
+  cmd_chat_purge->add_option("--confirm-chat-id", chat_purge_opts.confirm_chat_id,
+                             "Repeat exact chat_id to confirm irreversible physical destruction")->required();
+  cmd_chat_purge->add_option("--media-root", chat_purge_opts.media_root, "CAS media root directory");
+  cmd_chat_purge->add_option("--operator-id", chat_purge_opts.operator_id, "Operator ID recorded in audit_logs");
+
   // --- policy command tree ---
   auto* grp_policy = app.add_subcommand("policy", "Inspect and update global server policies");
   grp_policy->require_subcommand(1);
@@ -660,6 +686,10 @@ int run_cli_argv(int argc,
   auto* opt_pol_self_recall = cmd_policy_set->add_option(
       "--self-recall-window-sec", pol_self_recall_sec,
       "Max seconds for normal member self-recall (0 disables; default: 120)");
+  uint32_t pol_audit_ret_days = 0;
+  auto* opt_pol_audit_ret = cmd_policy_set->add_option(
+      "--audit-retention-days", pol_audit_ret_days,
+      "Independent retention window for messages_retained in days (0 = permanent)");
 
   // --- audit command tree ---
   auto* grp_audit = app.add_subcommand("audit", "Inspect tamper-evident audit logs and run offline audit decryption");
@@ -675,6 +705,19 @@ int run_cli_argv(int argc,
   auto* cmd_audit_verify = grp_audit->add_subcommand("verify-chain", "Verify SHA-256 hash integrity of audit_logs");
   cmd_audit_verify->fallthrough(true);
   cmd_audit_verify->add_option("--limit", audit_verify_opts.limit, "Maximum entries to verify");
+
+  AuditPruneRetainedOptions audit_prune_retained_opts;
+  uint32_t audit_prune_days_val = 0;
+  auto* cmd_audit_prune_retained = grp_audit->add_subcommand(
+      "prune-retained", "Explicitly prune expired messages_retained & released RECALLED_RETAINED media");
+  cmd_audit_prune_retained->fallthrough(true);
+  auto* opt_audit_prune_days = cmd_audit_prune_retained->add_option(
+      "--older-than-days", audit_prune_days_val,
+      "Prune retained records older than N days (>=1; defaults to policy audit_retention_days)");
+  cmd_audit_prune_retained->add_option("--media-root", audit_prune_retained_opts.media_root,
+                                       "CAS media root directory");
+  cmd_audit_prune_retained->add_option("--operator-id", audit_prune_retained_opts.operator_id,
+                                       "Operator ID recorded in audit_logs");
 
   AuditDecryptOptions audit_decrypt_opts;
   auto* cmd_audit_decrypt_sub = grp_audit->add_subcommand("decrypt", "Offline decryption of retained Track A message (supports repeatable --tak-priv for AllOfN)");
@@ -938,6 +981,18 @@ int run_cli_argv(int argc,
     if (opt_cp_extra->count() > 0) chat_pol_set_opts.patch.extra_policy_json = cp_extra_json;
     return static_cast<int>(run_cmd_chat_policy_set(chat_pol_set_opts, style, out, err));
   }
+  if (cmd_chat_archive->parsed()) {
+    chat_archive_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_chat_archive(chat_archive_opts, style, out, err));
+  }
+  if (cmd_chat_unarchive->parsed()) {
+    chat_unarchive_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_chat_archive(chat_unarchive_opts, style, out, err));
+  }
+  if (cmd_chat_purge->parsed()) {
+    chat_purge_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_chat_purge(chat_purge_opts, style, out, err));
+  }
   if (cmd_policy_show->parsed()) {
     return static_cast<int>(run_cmd_policy_show(PolicyShowOptions{global_conn}, style, out, err));
   }
@@ -958,6 +1013,9 @@ int run_cli_argv(int argc,
     if (opt_pol_self_recall->count() > 0) {
       policy_set_opts.self_recall_window_sec = pol_self_recall_sec;
     }
+    if (opt_pol_audit_ret->count() > 0) {
+      policy_set_opts.audit_retention_days = pol_audit_ret_days;
+    }
     return static_cast<int>(run_cmd_policy_set(policy_set_opts, style, out, err));
   }
   if (cmd_audit_list->parsed()) {
@@ -967,6 +1025,13 @@ int run_cli_argv(int argc,
   if (cmd_audit_verify->parsed()) {
     audit_verify_opts.conn = global_conn;
     return static_cast<int>(run_cmd_audit_verify_chain(audit_verify_opts, style, out, err));
+  }
+  if (cmd_audit_prune_retained->parsed()) {
+    audit_prune_retained_opts.conn = global_conn;
+    if (opt_audit_prune_days->count() > 0) {
+      audit_prune_retained_opts.older_than_days = audit_prune_days_val;
+    }
+    return static_cast<int>(run_cmd_audit_prune_retained(audit_prune_retained_opts, style, out, err));
   }
   if (cmd_audit_decrypt_sub->parsed()) {
     audit_decrypt_opts.conn = global_conn;

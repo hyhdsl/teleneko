@@ -871,6 +871,99 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
   EXPECT_EQ(*mysql_uniq.rbegin(), 30U);
   EXPECT_EQ(mysql_quota_ok.load(), 3);
   EXPECT_EQ(mysql_quota_denied.load(), 3);
+
+  // --- Batch 2 Live MySQL 8.0 Verification (ST-2, ST-4, ST-5, ST-7, ST-8, BD-6, KEY-5) ---
+  // KEY-5: Verify audit_key_history captured v1 (Single) -> v2 (AllOfN) transitions automatically.
+  {
+    const auto hist = store.list_audit_key_history();
+    ASSERT_TRUE(hist.ok());
+    ASSERT_GE(hist.value->size(), 2U);
+    const auto v1 = store.find_audit_key_history(1U);
+    const auto v2 = store.find_audit_key_history(2U);
+    ASSERT_TRUE(v1.ok() && v2.ok());
+    EXPECT_EQ(v1.value->mode, teleneko::shared::crypto::AuditPolicyMode::Single);
+    EXPECT_TRUE(v1.value->retired_at_ms.has_value());
+    EXPECT_EQ(v2.value->mode, teleneko::shared::crypto::AuditPolicyMode::AllOfN);
+    EXPECT_EQ(v2.value->auditors.size(), 2U);
+  }
+
+  // ST-2 + ST-4 + ST-7: Upload grace period, avatar GC protection, and media reference ownership on MySQL 8.0.
+  {
+    MediaBlobRecord grace_blob;
+    grace_blob.sha256_hex = std::string(64, 'a');
+    grace_blob.size_bytes = 256;
+    grace_blob.storage_rel_path = "aa/aa/" + grace_blob.sha256_hex;
+    grace_blob.created_at_ms = now;
+    grace_blob.gc_eligible_after_ms = now + 900'000LL;
+    grace_blob.uploader_user_id = admin_id;
+    ASSERT_TRUE(store.register_media_blob(grace_blob).ok());
+
+    // Avatar blob matches admin's avatar_sha256 (64x 'b') set above.
+    MediaBlobRecord avatar_blob;
+    avatar_blob.sha256_hex = std::string(64, 'b');
+    avatar_blob.size_bytes = 512;
+    avatar_blob.storage_rel_path = "bb/bb/" + avatar_blob.sha256_hex;
+    avatar_blob.created_at_ms = now;
+    avatar_blob.gc_eligible_after_ms = now;
+    avatar_blob.uploader_user_id = admin_id;
+    ASSERT_TRUE(store.register_media_blob(avatar_blob).ok());
+
+    // Ownership: uploader allowed, unrelated peer denied.
+    EXPECT_TRUE(store.can_principal_reference_media(admin_id, grace_blob.sha256_hex).value.value_or(false));
+    EXPECT_FALSE(store.can_principal_reference_media(peer_id, grace_blob.sha256_hex).value.value_or(true));
+    EXPECT_TRUE(store.find_avatar_media_blob(avatar_blob.sha256_hex).ok());
+    EXPECT_EQ(store.find_avatar_media_blob(grace_blob.sha256_hex).status.code, ProtocolErrorCode::NotFound);
+
+    // Before grace expiry: neither grace_blob nor avatar_blob may be reclaimed.
+    const auto gc_early = store.collect_and_delete_unreferenced_blobs(256, now + 100'000LL);
+    ASSERT_TRUE(gc_early.ok());
+    for (const auto& r : *gc_early.value) {
+      EXPECT_NE(r.sha256_hex, grace_blob.sha256_hex);
+      EXPECT_NE(r.sha256_hex, avatar_blob.sha256_hex);
+    }
+
+    // After grace expiry: grace_blob is reclaimed, avatar_blob STILL protected.
+    const auto gc_late = store.collect_and_delete_unreferenced_blobs(256, now + 1'000'000LL);
+    ASSERT_TRUE(gc_late.ok());
+    bool reclaimed_grace = false;
+    bool reclaimed_avatar = false;
+    for (const auto& r : *gc_late.value) {
+      if (r.sha256_hex == grace_blob.sha256_hex) reclaimed_grace = true;
+      if (r.sha256_hex == avatar_blob.sha256_hex) reclaimed_avatar = true;
+    }
+    EXPECT_TRUE(reclaimed_grace);
+    EXPECT_FALSE(reclaimed_avatar);
+  }
+
+  // ST-8 + BD-6: Soft archive skips prune; hard purge safely deletes chat with messages_retained;
+  // explicit retained prune removes expired retained records.
+  {
+    ASSERT_TRUE(store.set_chat_status(conc_chat_id, "archived", now + 3000).ok());
+    const auto arch_pruned = store.prune_expired_messages(conc_chat_id, now + 999'999'999LL);
+    ASSERT_TRUE(arch_pruned.ok());
+    EXPECT_EQ(*arch_pruned.value, 0U);
+
+    // Hard purge chat_id (which contains messages_retained + recall_events with ON DELETE RESTRICT!).
+    ASSERT_TRUE(store.purge_chat_hard_atomic(chat_id).ok());
+    EXPECT_EQ(store.find_chat(chat_id).status.code, ProtocolErrorCode::NotFound);
+    EXPECT_EQ(store.fetch_retained_message(chat_id, msg_id).status.code, ProtocolErrorCode::NotFound);
+
+    // Keyset pagination works cleanly on MySQL 8.0.
+    const auto page1 = store.list_all_chats_page("", 1);
+    ASSERT_TRUE(page1.ok());
+    EXPECT_EQ(page1.value->size(), 1U);
+  }
+
+  // ST-5: Forced MySQL server idle wait_timeout disconnect -> transparent auto-reconnect on SELECT.
+  {
+    ASSERT_TRUE(store.apply_migrations("SET SESSION wait_timeout = 1").ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+    const auto reconnected_user = store.find_user_by_id(admin_id);
+    ASSERT_TRUE(reconnected_user.ok()) << reconnected_user.status.message;
+    EXPECT_EQ(reconnected_user.value->user_id, admin_id);
+    const auto reconnected_ckpt = store.latest_checkpoint(conc_chat_id);
+    EXPECT_TRUE(reconnected_ckpt.ok()) << reconnected_ckpt.status.message;
+  }
 }
 
 TEST(TrackAMultiAuditorEnvelopeTest, PersistsPolicyAndSupportsAnyOfNAndAllOfNJointOfflineAudit) {

@@ -263,27 +263,38 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
         return make_error(ProtocolErrorCode::BadFrameHeader, "malformed MediaUploadChunkRequest");
       }
-      if (!req.chat_id().empty()) {
-        // When a chat_id is supplied, enforce active membership, UploadMedia bit, and L2 allow_media_upload.
+      if (req.chunk_offset() != 0) {
+        return make_error(ProtocolErrorCode::InvalidIdentifier,
+                          "multi-chunk CAS upload offset > 0 is not supported");
+      }
+      if (req.is_avatar()) {
+        // Controlled avatar upload path (ST-4): no chat_id required, capped at 1 MiB.
+        if (req.chunk_data().size() > track_a::CasMediaStorage::kMaxAvatarUploadBytes) {
+          return make_error(ProtocolErrorCode::PayloadTooLarge,
+                            "avatar media blob exceeds 1 MiB upload limit");
+        }
+      } else {
+        // Regular chat media upload (ST-1): chat_id is mandatory (c_<uuidv7>); never bypass auth.
+        if (req.chat_id().empty()) {
+          return make_error(ProtocolErrorCode::InvalidIdentifier,
+                            "chat_id is required for non-avatar CAS media upload");
+        }
         const auto cutoff_res = track_a_.authorize_media_upload(
             req.chat_id(), principal.principal_id, now_ms);
         if (!cutoff_res.ok()) {
           return make_error(cutoff_res.status.code, cutoff_res.status.message,
                             cutoff_res.status.code == ProtocolErrorCode::TrackViolation);
         }
-      }
-      if (req.chunk_offset() != 0) {
-        return make_error(ProtocolErrorCode::InvalidIdentifier,
-                          "multi-chunk CAS upload offset > 0 is not supported");
-      }
-      constexpr size_t kMaxSingleUploadBytes = 8U * 1024U * 1024U;
-      if (req.chunk_data().size() > kMaxSingleUploadBytes) {
-        return make_error(ProtocolErrorCode::PayloadTooLarge,
-                          "CAS media blob exceeds maximum single-upload limit");
+        constexpr size_t kMaxSingleUploadBytes = 8U * 1024U * 1024U;
+        if (req.chunk_data().size() > kMaxSingleUploadBytes) {
+          return make_error(ProtocolErrorCode::PayloadTooLarge,
+                            "CAS media blob exceeds maximum single-upload limit");
+        }
       }
       const std::span<const uint8_t> chunk(
           reinterpret_cast<const uint8_t*>(req.chunk_data().data()), req.chunk_data().size());
-      const auto blob_res = cas_media_->store_encrypted_blob(chunk, req.mime_hint(), now_ms);
+      const auto blob_res = cas_media_->store_encrypted_blob(
+          chunk, req.mime_hint(), now_ms, principal.principal_id);
       if (!blob_res.ok()) {
         return make_error(blob_res.status.code, blob_res.status.message);
       }
@@ -307,36 +318,42 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
         return make_error(ProtocolErrorCode::BadFrameHeader, "malformed MediaDownloadRequest");
       }
-      uint64_t min_epoch = 0;
-      const auto cutoff_res = track_a_.authorize_active_member_and_cutoff(
-          req.chat_id(), principal.principal_id, now_ms, &min_epoch);
-      if (!cutoff_res.ok()) {
-        return make_error(cutoff_res.status.code, cutoff_res.status.message,
-                          cutoff_res.status.code == ProtocolErrorCode::TrackViolation);
-      }
-      const auto blob_res = cas_media_->load_authorized_blob(
-          req.chat_id(), req.sha256_hex(), *cutoff_res.value, min_epoch);
-      if (!blob_res.ok()) {
-        return make_error(blob_res.status.code, blob_res.status.message);
-      }
-      const auto& bytes = *blob_res.value;
-      const uint64_t total_size = static_cast<uint64_t>(bytes.size());
-      const uint64_t offset = std::min<uint64_t>(req.offset(), total_size);
       constexpr uint32_t kDefaultChunkBytes = 4U * 1024U * 1024U;
       constexpr uint32_t kMaxChunkBytes = 7U * 1024U * 1024U;
       const uint32_t requested =
           (req.max_bytes() == 0) ? kDefaultChunkBytes : std::min(req.max_bytes(), kMaxChunkBytes);
-      const size_t slice_len = static_cast<size_t>(
-          std::min<uint64_t>(requested, total_size - offset));
+
+      storage::StorageResult<track_a::MediaBlobSlice> slice_res =
+          storage::StorageResult<track_a::MediaBlobSlice>::failure(
+              ProtocolErrorCode::InternalError, "uninitialized");
+      if (req.is_avatar()) {
+        // Controlled avatar download path (ST-4): serves only blobs referenced by users.avatar_sha256.
+        slice_res = cas_media_->load_authorized_avatar_slice(
+            req.sha256_hex(), req.offset(), requested);
+      } else {
+        uint64_t min_epoch = 0;
+        const auto cutoff_res = track_a_.authorize_active_member_and_cutoff(
+            req.chat_id(), principal.principal_id, now_ms, &min_epoch);
+        if (!cutoff_res.ok()) {
+          return make_error(cutoff_res.status.code, cutoff_res.status.message,
+                            cutoff_res.status.code == ProtocolErrorCode::TrackViolation);
+        }
+        // Ranged disk seekg read (ST-3): eliminates full-file memory amplification on chunked downloads.
+        slice_res = cas_media_->load_authorized_blob_slice(
+            req.chat_id(), req.sha256_hex(), req.offset(), requested, *cutoff_res.value, min_epoch);
+      }
+      if (!slice_res.ok()) {
+        return make_error(slice_res.status.code, slice_res.status.message);
+      }
 
       teleneko::proto::media::MediaDownloadChunkResponse resp;
       resp.set_sha256_hex(req.sha256_hex());
-      resp.set_offset(offset);
-      resp.set_total_size_bytes(total_size);
-      if (slice_len > 0) {
-        resp.set_chunk_data(bytes.data() + offset, slice_len);
+      resp.set_offset(slice_res.value->offset);
+      resp.set_total_size_bytes(slice_res.value->total_size_bytes);
+      if (!slice_res.value->data.empty()) {
+        resp.set_chunk_data(slice_res.value->data.data(), slice_res.value->data.size());
       }
-      resp.set_is_final_chunk((offset + slice_len) >= total_size);
+      resp.set_is_final_chunk(slice_res.value->is_final_chunk);
       std::string wire;
       resp.SerializeToString(&wire);
       return RoutedFrameResponse{
@@ -416,6 +433,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
         item->set_notifications_muted_until_ms(s.membership.notifications_muted_until_ms);
         item->set_my_muted_until_ms(s.membership.muted_until_ms);
         item->set_slow_mode_max_msgs_per_min(s.chat.slow_mode_max_msgs_per_min);
+        item->set_status(s.chat.status);
+        item->set_archived_at_ms(s.chat.archived_at_ms.value_or(0));
         // Populate the unified L2 ChatPolicy snapshot for multi-device UI synchronization.
         auto* pol_pb = item->mutable_policy();
         if (s.chat.retention_days_override.has_value()) {
@@ -1138,6 +1157,35 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       return RoutedFrameResponse{
           FrameTrack::TrackA,
           FrameMsgType::TrackAJoinPublicChat,
+          std::vector<uint8_t>(wire.begin(), wire.end()),
+          false,
+          true,
+      };
+    }
+
+    if (header.msg_type == FrameMsgType::TrackAArchiveChat) {
+      if (principal.is_guest) {
+        return make_error(ProtocolErrorCode::Forbidden, "guests cannot archive chats");
+      }
+      teleneko::proto::track_a::ArchiveChatRequest req;
+      if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        return make_error(ProtocolErrorCode::BadFrameHeader, "malformed ArchiveChatRequest");
+      }
+      const auto st = req.archived()
+                          ? track_a_.archive_chat(req.chat_id(), principal.principal_id, now_ms)
+                          : track_a_.unarchive_chat(req.chat_id(), principal.principal_id, now_ms);
+      if (!st.ok()) {
+        return make_error(st.code, st.message, st.code == ProtocolErrorCode::TrackViolation);
+      }
+      teleneko::proto::track_a::ArchiveChatResponse resp;
+      resp.set_chat_id(req.chat_id());
+      resp.set_status(req.archived() ? "archived" : "active");
+      resp.set_archived_at_ms(req.archived() ? now_ms : 0);
+      std::string wire;
+      resp.SerializeToString(&wire);
+      return RoutedFrameResponse{
+          FrameTrack::TrackA,
+          FrameMsgType::TrackAArchiveChat,
           std::vector<uint8_t>(wire.begin(), wire.end()),
           false,
           true,

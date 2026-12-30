@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -80,6 +81,8 @@ struct ServerPolicyRecord {
   shared::crypto::AuditPolicyMode audit_policy_mode = shared::crypto::AuditPolicyMode::Single;
   /// Configured offline auditor public keys (empty implies single legacy `active_tak_pub`).
   std::vector<shared::crypto::AuditorPublicKey> active_audit_auditors = {};
+  /// Independent L1 audit retention window for `messages_retained` & `RECALLED_RETAINED` media (`0` = permanent).
+  uint32_t audit_retention_days = 0;
 
   /**
    * @brief Returns the effective @ref shared::crypto::AuditPolicyConfig for Track A sealing.
@@ -98,6 +101,17 @@ struct ServerPolicyRecord {
     }
     return cfg;
   }
+};
+
+/**
+ * @brief Historical snapshot of an offline Tenant Audit Key policy version (`audit_key_history` table).
+ */
+struct AuditKeyHistoryRecord {
+  uint32_t audit_key_version = 1;  ///< Monotonic version tag matching `messages.audit_key_version`.
+  shared::crypto::AuditPolicyMode mode = shared::crypto::AuditPolicyMode::Single; ///< Policy mode active in this version.
+  std::vector<shared::crypto::AuditorPublicKey> auditors; ///< Auditor key roster active in this version.
+  int64_t activated_at_ms = 0;     ///< UTC epoch ms when this version became active.
+  std::optional<int64_t> retired_at_ms = std::nullopt; ///< UTC epoch ms when superseded by a newer version (`std::nullopt` if active).
 };
 
 /**
@@ -221,6 +235,8 @@ struct ChatRecord {
   bool allow_media_upload = true;               ///< Whether messages carrying media refs are permitted in this chat.
   bool allow_member_invite = false;             ///< Whether regular `Member`s (excluding guests) may invite peers.
   std::string extra_policy_json = "{}";         ///< Forward-compatible L2 JSON extension object (`<= 4 KiB`).
+  std::string status = "active";                ///< Chat lifecycle state: `"active"` or `"archived"` (soft-archived; never hard-deleted).
+  std::optional<int64_t> archived_at_ms = std::nullopt; ///< UTC epoch ms when soft-archived (`std::nullopt` while active).
 
   /** @brief Projects the L2 policy columns of this `ChatRecord` into a unified `ChatPolicyRecord`. */
   ChatPolicyRecord policy() const {
@@ -406,6 +422,8 @@ struct MediaBlobRecord {
   std::string storage_rel_path;                 ///< Sharded relative path under `media_root` (e.g., `ab/cd/<sha256>`).
   std::string mime_hint = "application/octet-stream"; ///< Client-supplied MIME type hint.
   int64_t created_at_ms = 0;                    ///< First upload registration timestamp (UTC epoch ms).
+  std::string uploader_user_id;                 ///< Registered uploading user (`u_<uuidv7>`, empty for legacy rows).
+  std::optional<int64_t> gc_eligible_after_ms = std::nullopt;  ///< Earliest UTC epoch ms when zero-ref CAS GC may reclaim this blob.
 };
 
 /**
@@ -459,8 +477,15 @@ class ITrackAStore {
 
   /// @brief Reads the singleton tenant `ServerPolicyRecord` (returns defaults if uninitialized).
   virtual StorageResult<ServerPolicyRecord> get_policy() = 0;
-  /// @brief Inserts or updates the singleton tenant `ServerPolicyRecord`.
+  /// @brief Inserts or updates the singleton tenant `ServerPolicyRecord` and archives `audit_key_history`.
   virtual StorageStatus upsert_policy(const ServerPolicyRecord& policy) = 0;
+  /// @brief Inserts or updates an `audit_key_history` ledger row for an offline audit key version.
+  virtual StorageStatus record_audit_key_history(const AuditKeyHistoryRecord& record) = 0;
+  /// @brief Looks up the archived audit key roster and mode for @p audit_key_version.
+  virtual StorageResult<AuditKeyHistoryRecord> find_audit_key_history(
+      uint32_t audit_key_version) = 0;
+  /// @brief Lists all archived audit key versions ordered by `audit_key_version ASC`.
+  virtual StorageResult<std::vector<AuditKeyHistoryRecord>> list_audit_key_history() = 0;
 
   // ---------------------------------------------------------------------------
   // Users, devices, guests
@@ -521,6 +546,16 @@ class ITrackAStore {
       std::string_view principal_id) = 0;
   /// @brief Lists up to @p limit Track A chats (for background retention pruning & Merkle checkpoints).
   virtual StorageResult<std::vector<ChatRecord>> list_all_chats(uint32_t limit) = 0;
+  /// @brief Keyset-paginated listing of Track A chats strictly ordered by `chat_id ASC`.
+  virtual StorageResult<std::vector<ChatRecord>> list_all_chats_page(
+      std::string_view after_chat_id,
+      uint32_t limit) = 0;
+  /// @brief Transitions a Track A chat between `"active"` and `"archived"` (soft-archive; never deletes data).
+  virtual StorageStatus set_chat_status(std::string_view chat_id,
+                                        std::string_view status,
+                                        std::optional<int64_t> archived_at_ms) = 0;
+  /// @brief Hard-purges a Track A chat and all dependent rows in FK-safe order (CLI-only physical destruction).
+  virtual StorageStatus purge_chat_hard_atomic(std::string_view chat_id) = 0;
   /// @brief Lists discoverable `public_channel` Track A chats matching optional title substring @p query.
   virtual StorageResult<std::vector<PublicChatSummaryRecord>> list_public_chats(
       std::string_view query,
@@ -615,9 +650,14 @@ class ITrackAStore {
                                         bool pinned_flag,
                                         int64_t pinned_at_ms) = 0;
 
-  /// @brief Deletes Track A messages (and dependent refs) older than @p effective_cutoff_ms; returns deleted count.
+  /// @brief Deletes Track A messages (and dependent refs) older than @p effective_cutoff_ms; skips archived chats.
   virtual StorageResult<uint64_t> prune_expired_messages(std::string_view chat_id,
                                                          int64_t effective_cutoff_ms) = 0;
+
+  /// @brief Explicitly prunes `messages_retained` rows with `retained_at_ms < retained_before_ms`
+  ///        and transitions their `RECALLED_RETAINED` media refs to `PURGEABLE` (admin CLI only).
+  virtual StorageResult<uint64_t> prune_retained_messages_older_than(
+      int64_t retained_before_ms) = 0;
 
   // ---------------------------------------------------------------------------
   // Controlled Review API / Offline Audit ONLY (never called by regular sync/search/media APIs)
@@ -650,12 +690,27 @@ class ITrackAStore {
       std::string_view sha256_hex,
       int64_t effective_cutoff_ms,
       uint64_t min_epoch = 0) = 0;
+  /// @brief Looks up a `media_blobs` metadata row by its 64-char SHA-256 hex digest.
+  virtual StorageResult<MediaBlobRecord> find_media_blob(std::string_view sha256_hex) = 0;
+  /// @brief Authorizes an avatar CAS download when @p sha256_hex is referenced by `users.avatar_sha256`.
+  virtual StorageResult<MediaBlobRecord> find_avatar_media_blob(std::string_view sha256_hex) = 0;
+  /// @brief Verifies whether @p principal_id uploaded @p sha256_hex or holds an `ACTIVE` ref in another active chat.
+  virtual StorageResult<bool> can_principal_reference_media(std::string_view principal_id,
+                                                            std::string_view sha256_hex) = 0;
+  /// @brief Returns total stored CAS bytes uploaded by @p uploader_user_id.
+  virtual StorageResult<uint64_t> get_media_storage_usage_bytes(
+      std::string_view uploader_user_id) = 0;
+  /// @brief Returns total stored CAS bytes across the entire tenant `media_blobs` pool.
+  virtual StorageResult<uint64_t> get_total_media_storage_usage_bytes() = 0;
   /**
-   * @brief Atomically finds and deletes up to @p batch_limit `media_blobs` rows with zero `media_refs`.
+   * @brief Atomically finds and deletes up to @p batch_limit unreferenced `media_blobs` rows
+   *        whose `gc_eligible_after_ms <= now_ms` and which are not referenced by `chat_media_refs`
+   *        (`ACTIVE` / `RECALLED_RETAINED`) or `users.avatar_sha256`.
    * @return Deleted `MediaBlobRecord` entries so the caller (`CasMediaStorage`) can unlink their disk files.
    */
   virtual StorageResult<std::vector<MediaBlobRecord>> collect_and_delete_unreferenced_blobs(
-      uint32_t batch_limit) = 0;
+      uint32_t batch_limit,
+      int64_t now_ms = std::numeric_limits<int64_t>::max()) = 0;
 
   // ---------------------------------------------------------------------------
   // Merkle checkpoints & tamper-evident audit logs

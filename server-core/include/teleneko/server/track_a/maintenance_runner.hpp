@@ -20,11 +20,12 @@ namespace teleneko::server::track_a {
  * @brief Summary metrics produced by a single `TrackAMaintenanceRunner::run_once()` cycle.
  */
 struct MaintenanceRunReport {
-  uint64_t chats_scanned = 0;       ///< Number of Track A chats inspected.
-  uint64_t pruned_messages = 0;     ///< Expired Track A messages deleted across all chats.
-  uint64_t pruned_media_blobs = 0;  ///< Unreferenced CAS media blobs physically unlinked.
-  uint64_t checkpoints_created = 0; ///< New signed Merkle checkpoints sealed for active chats.
-  uint64_t pruned_guest_leases = 0; ///< Expired or revoked Track A guest leases purged.
+  uint64_t chats_scanned = 0;          ///< Number of active Track A chats inspected.
+  uint64_t archived_chats_skipped = 0; ///< Number of soft-archived Track A chats explicitly skipped.
+  uint64_t pruned_messages = 0;        ///< Expired Track A messages deleted across active chats.
+  uint64_t pruned_media_blobs = 0;     ///< Unreferenced CAS media blobs physically unlinked.
+  uint64_t checkpoints_created = 0;    ///< New signed Merkle checkpoints sealed for active chats.
+  uint64_t pruned_guest_leases = 0;    ///< Expired or revoked Track A guest leases purged.
 };
 
 /**
@@ -35,6 +36,11 @@ class TrackAMaintenanceRunner {
   TrackAMaintenanceRunner(storage::ITrackAStore& store,
                           TrackAChatService& track_a,
                           CasMediaStorage& cas_media);
+
+  /// @brief Configures keyset pagination batch size for scanning Track A chats (default 500).
+  void set_chat_page_size(uint32_t page_size) noexcept {
+    chat_page_size_ = page_size == 0U ? 1U : page_size;
+  }
 
   /**
    * @brief Runs one complete retention-prune, CAS GC, and Merkle-checkpoint pass at @p now_ms.
@@ -48,6 +54,7 @@ class TrackAMaintenanceRunner {
   storage::ITrackAStore& store_;
   TrackAChatService& track_a_;
   CasMediaStorage& cas_media_;
+  uint32_t chat_page_size_ = 500;
 };
 
 }  // namespace teleneko::server::track_a
