@@ -26,10 +26,48 @@ std::string to_lower_ascii(std::string_view in) {
   return out;
 }
 
-bool contains_case_insensitive(std::string_view haystack, std::string_view needle_lower) {
-  if (needle_lower.empty()) return false;
-  const std::string hay_lower = to_lower_ascii(haystack);
-  return hay_lower.find(needle_lower) != std::string::npos;
+void append_lower_ascii(std::string& dst, std::string_view in) {
+  for (const char c : in) {
+    dst.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+}
+
+std::string build_lower_search_blob(const CachedTrackAMessage& msg) {
+  if (msg.is_recalled || !msg.decrypted_ok) {
+    return {};
+  }
+  size_t approx = msg.content.body.size() + 1U;
+  for (const auto& att : msg.content.attachments) {
+    approx += att.filename.size() + 1U;
+  }
+  if (msg.content.forward_origin.has_value()) {
+    approx += msg.content.forward_origin->origin_sender_hint.size() + 1U;
+  }
+  std::string blob;
+  blob.reserve(approx);
+  append_lower_ascii(blob, msg.content.body);
+  for (const auto& att : msg.content.attachments) {
+    blob.push_back('\0');
+    append_lower_ascii(blob, att.filename);
+  }
+  if (msg.content.forward_origin.has_value()) {
+    blob.push_back('\0');
+    append_lower_ascii(blob, msg.content.forward_origin->origin_sender_hint);
+  }
+  return blob;
+}
+
+void remove_reply_dependent(std::unordered_map<std::string, std::vector<uint64_t>>& reply_deps,
+                            const std::string& parent_msg_id,
+                            uint64_t child_seq) {
+  if (parent_msg_id.empty()) return;
+  auto it = reply_deps.find(parent_msg_id);
+  if (it == reply_deps.end()) return;
+  auto& vec = it->second;
+  vec.erase(std::remove(vec.begin(), vec.end(), child_seq), vec.end());
+  if (vec.empty()) {
+    reply_deps.erase(it);
+  }
 }
 
 }  // namespace
@@ -48,11 +86,41 @@ bool LocalMessageSearchIndex::upsert_message(CachedTrackAMessage msg) {
     return false;
   }
 
+  IndexedMessageEntry entry;
+  entry.lower_search_blob = build_lower_search_blob(msg);
+  entry.msg = std::move(msg);
+
   std::lock_guard<std::mutex> lock(mutex_);
-  auto& seq_map = chats_[msg.chat_id];
-  seq_map[msg.chat_seq] = std::move(msg);
-  while (seq_map.size() > max_messages_per_chat_) {
-    seq_map.erase(seq_map.begin());
+  auto& bucket = chats_[entry.msg.chat_id];
+  const uint64_t seq = entry.msg.chat_seq;
+
+  if (const auto existing = bucket.by_seq.find(seq); existing != bucket.by_seq.end()) {
+    if (existing->second.msg.message_id != entry.msg.message_id) {
+      bucket.id_to_seq.erase(existing->second.msg.message_id);
+    }
+    if (existing->second.msg.reply_to_message_id != entry.msg.reply_to_message_id) {
+      remove_reply_dependent(bucket.reply_dependents, existing->second.msg.reply_to_message_id, seq);
+    }
+  }
+
+  if (!entry.msg.reply_to_message_id.empty()) {
+    auto& deps = bucket.reply_dependents[entry.msg.reply_to_message_id];
+    if (std::find(deps.begin(), deps.end(), seq) == deps.end()) {
+      deps.push_back(seq);
+    }
+  }
+
+  bucket.id_to_seq[entry.msg.message_id] = seq;
+  bucket.by_seq[seq] = std::move(entry);
+
+  while (bucket.by_seq.size() > max_messages_per_chat_) {
+    const auto oldest = bucket.by_seq.begin();
+    const uint64_t evicted_seq = oldest->first;
+    bucket.id_to_seq.erase(oldest->second.msg.message_id);
+    bucket.reply_dependents.erase(oldest->second.msg.message_id);
+    remove_reply_dependent(
+        bucket.reply_dependents, oldest->second.msg.reply_to_message_id, evicted_seq);
+    bucket.by_seq.erase(oldest);
   }
   return true;
 }
@@ -62,18 +130,29 @@ bool LocalMessageSearchIndex::mark_recalled(std::string_view chat_id,
   std::lock_guard<std::mutex> lock(mutex_);
   auto chat_it = chats_.find(std::string(chat_id));
   if (chat_it == chats_.end()) return false;
+  auto& bucket = chat_it->second;
 
   bool updated = false;
-  for (auto& [seq, msg] : chat_it->second) {
-    if (msg.message_id == message_id) {
+  const std::string mid(message_id);
+  if (const auto id_it = bucket.id_to_seq.find(mid); id_it != bucket.id_to_seq.end()) {
+    if (const auto seq_it = bucket.by_seq.find(id_it->second); seq_it != bucket.by_seq.end()) {
+      auto& msg = seq_it->second.msg;
       msg.is_recalled = true;
       msg.decrypted_ok = false;
       msg.content = shared::protocol::StructuredMessageContent{};
       msg.reactions.clear();
+      seq_it->second.lower_search_blob.clear();
       updated = true;
-    } else if (msg.reply_to_message_id == message_id) {
-      msg.reply_target_recalled = true;
-      msg.content.reply_quote.reset();
+    }
+  }
+
+  if (const auto dep_it = bucket.reply_dependents.find(mid);
+      dep_it != bucket.reply_dependents.end()) {
+    for (const uint64_t child_seq : dep_it->second) {
+      if (const auto child_it = bucket.by_seq.find(child_seq); child_it != bucket.by_seq.end()) {
+        child_it->second.msg.reply_target_recalled = true;
+        child_it->second.msg.content.reply_quote.reset();
+      }
     }
   }
   return updated;
@@ -87,29 +166,32 @@ bool LocalMessageSearchIndex::apply_reaction_update(std::string_view chat_id,
   std::lock_guard<std::mutex> lock(mutex_);
   auto chat_it = chats_.find(std::string(chat_id));
   if (chat_it == chats_.end()) return false;
+  auto& bucket = chat_it->second;
 
-  for (auto& [seq, msg] : chat_it->second) {
-    if (msg.message_id != message_id || msg.is_recalled) continue;
-    auto r_it = std::find_if(msg.reactions.begin(), msg.reactions.end(),
-                             [&](const CachedMessageReaction& r) { return r.emoji == emoji; });
-    if (added) {
-      if (r_it == msg.reactions.end()) {
-        msg.reactions.push_back(
-            CachedMessageReaction{std::string(emoji), {std::string(principal_id)}});
-      } else if (std::find(r_it->principal_ids.begin(), r_it->principal_ids.end(), principal_id) ==
-                 r_it->principal_ids.end()) {
-        r_it->principal_ids.emplace_back(principal_id);
-      }
-    } else if (r_it != msg.reactions.end()) {
-      auto& pids = r_it->principal_ids;
-      pids.erase(std::remove(pids.begin(), pids.end(), principal_id), pids.end());
-      if (pids.empty()) {
-        msg.reactions.erase(r_it);
-      }
+  const auto id_it = bucket.id_to_seq.find(std::string(message_id));
+  if (id_it == bucket.id_to_seq.end()) return false;
+  const auto seq_it = bucket.by_seq.find(id_it->second);
+  if (seq_it == bucket.by_seq.end() || seq_it->second.msg.is_recalled) return false;
+
+  auto& msg = seq_it->second.msg;
+  auto r_it = std::find_if(msg.reactions.begin(), msg.reactions.end(),
+                           [&](const CachedMessageReaction& r) { return r.emoji == emoji; });
+  if (added) {
+    if (r_it == msg.reactions.end()) {
+      msg.reactions.push_back(
+          CachedMessageReaction{std::string(emoji), {std::string(principal_id)}});
+    } else if (std::find(r_it->principal_ids.begin(), r_it->principal_ids.end(), principal_id) ==
+               r_it->principal_ids.end()) {
+      r_it->principal_ids.emplace_back(principal_id);
     }
-    return true;
+  } else if (r_it != msg.reactions.end()) {
+    auto& pids = r_it->principal_ids;
+    pids.erase(std::remove(pids.begin(), pids.end(), principal_id), pids.end());
+    if (pids.empty()) {
+      msg.reactions.erase(r_it);
+    }
   }
-  return false;
+  return true;
 }
 
 std::vector<CachedTrackAMessage> LocalMessageSearchIndex::list_chat_messages(
@@ -118,9 +200,9 @@ std::vector<CachedTrackAMessage> LocalMessageSearchIndex::list_chat_messages(
   std::vector<CachedTrackAMessage> out;
   const auto it = chats_.find(std::string(chat_id));
   if (it == chats_.end()) return out;
-  out.reserve(it->second.size());
-  for (const auto& [seq, msg] : it->second) {
-    out.push_back(msg);
+  out.reserve(it->second.by_seq.size());
+  for (const auto& [seq, entry] : it->second.by_seq) {
+    out.push_back(entry.msg);
   }
   return out;
 }
@@ -131,10 +213,11 @@ std::optional<CachedTrackAMessage> LocalMessageSearchIndex::find_message(
   std::lock_guard<std::mutex> lock(mutex_);
   const auto it = chats_.find(std::string(chat_id));
   if (it == chats_.end()) return std::nullopt;
-  for (const auto& [seq, msg] : it->second) {
-    if (msg.message_id == message_id) return msg;
-  }
-  return std::nullopt;
+  const auto id_it = it->second.id_to_seq.find(std::string(message_id));
+  if (id_it == it->second.id_to_seq.end()) return std::nullopt;
+  const auto seq_it = it->second.by_seq.find(id_it->second);
+  if (seq_it == it->second.by_seq.end()) return std::nullopt;
+  return seq_it->second.msg;
 }
 
 std::vector<CachedTrackAMessage> LocalMessageSearchIndex::search(
@@ -147,23 +230,11 @@ std::vector<CachedTrackAMessage> LocalMessageSearchIndex::search(
   const std::string needle = to_lower_ascii(query);
 
   std::lock_guard<std::mutex> lock(mutex_);
-  auto scan_chat = [&](const std::map<uint64_t, CachedTrackAMessage>& seq_map) {
-    for (const auto& [seq, msg] : seq_map) {
-      if (msg.is_recalled || !msg.decrypted_ok) continue;
-      bool matched = contains_case_insensitive(msg.content.body, needle);
-      if (!matched) {
-        for (const auto& att : msg.content.attachments) {
-          if (contains_case_insensitive(att.filename, needle)) {
-            matched = true;
-            break;
-          }
-        }
-      }
-      if (!matched && msg.content.forward_origin.has_value()) {
-        matched = contains_case_insensitive(msg.content.forward_origin->origin_sender_hint, needle);
-      }
-      if (matched) {
-        results.push_back(msg);
+  auto scan_chat = [&](const ChatIndexBucket& bucket) {
+    for (const auto& [seq, entry] : bucket.by_seq) {
+      if (entry.msg.is_recalled || !entry.msg.decrypted_ok) continue;
+      if (entry.lower_search_blob.find(needle) != std::string::npos) {
+        results.push_back(entry.msg);
       }
     }
   };
@@ -174,8 +245,8 @@ std::vector<CachedTrackAMessage> LocalMessageSearchIndex::search(
       scan_chat(it->second);
     }
   } else {
-    for (const auto& [cid, seq_map] : chats_) {
-      scan_chat(seq_map);
+    for (const auto& [cid, bucket] : chats_) {
+      scan_chat(bucket);
     }
   }
 
