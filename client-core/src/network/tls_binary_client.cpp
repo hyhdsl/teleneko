@@ -98,19 +98,19 @@ bool verify_peer_spki_sha256(SSL* ssl,
     ~X509Guard() { X509_free(p); }
   } cert_guard{cert};
 
-  X509_PUBKEY* pubkey = X509_get_X509_PUBKEY(cert);
+  const X509_PUBKEY* pubkey = X509_get_X509_PUBKEY(cert);
   if (pubkey == nullptr) {
     if (error_out != nullptr) *error_out = "failed to extract SPKI from peer certificate";
     return false;
   }
-  const int der_len = i2d_X509_PUBKEY(pubkey, nullptr);
+  const int der_len = i2d_X509_PUBKEY(const_cast<X509_PUBKEY*>(pubkey), nullptr);
   if (der_len <= 0) {
     if (error_out != nullptr) *error_out = "failed to measure peer SPKI DER length";
     return false;
   }
   std::vector<uint8_t> der(static_cast<size_t>(der_len));
   unsigned char* ptr = der.data();
-  if (i2d_X509_PUBKEY(pubkey, &ptr) != der_len) {
+  if (i2d_X509_PUBKEY(const_cast<X509_PUBKEY*>(pubkey), &ptr) != der_len) {
     if (error_out != nullptr) *error_out = "failed to serialize peer SPKI DER";
     return false;
   }
