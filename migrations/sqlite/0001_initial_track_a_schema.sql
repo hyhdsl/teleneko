@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS users (
   avatar_sha256 TEXT NOT NULL DEFAULT '',
   bio TEXT NOT NULL DEFAULT '',
   gpg_key_fingerprint TEXT NOT NULL DEFAULT '',
-  gpg_public_key_armored TEXT NOT NULL DEFAULT ''
+  gpg_public_key_armored TEXT NOT NULL DEFAULT '',
+  dm_policy TEXT NOT NULL DEFAULT 'everyone' CHECK (dm_policy IN ('everyone', 'shared_chat_only', 'nobody'))
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS devices (

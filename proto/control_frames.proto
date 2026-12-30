@@ -123,6 +123,7 @@ message UserProfileUpdateRequest {
   string bio = 3;                    // Optional UTF-8 user bio (<= 256 bytes)
   string gpg_key_fingerprint = 4;    // Optional 40-hex (v4) or 64-hex (v5/v6) OpenPGP fingerprint
   string gpg_public_key_armored = 5; // Optional ASCII-armored PGP public key block (<= 32 KiB)
+  string dm_policy = 6;              // Optional: "" (unchanged) | "everyone" | "shared_chat_only" | "nobody"
 }
 
 // Public user profile lookup request (by user_id or username).
@@ -140,6 +141,7 @@ message UserProfilePayload {
   string bio = 5;
   string gpg_key_fingerprint = 6;    // Uppercase 40-hex or 64-hex OpenPGP fingerprint (empty if unbound)
   string gpg_public_key_armored = 7; // ASCII-armored PGP public key block (empty if unbound)
+  string dm_policy = 8;              // "everyone" | "shared_chat_only" | "nobody"
 }
 
 // RAM-only presence status update ("online" | "busy" | "away" | "invisible").

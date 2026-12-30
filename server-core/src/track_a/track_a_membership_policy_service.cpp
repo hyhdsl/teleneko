@@ -257,6 +257,12 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
           }
         }
       }
+      // Creating a brand-new 1:1 direct chat must also satisfy the target's dm_policy.
+      const auto dm_st = check_direct_message_allowed(creator_user_id, peers[0]);
+      if (!dm_st.ok()) {
+        return storage::StorageResult<storage::ChatSummaryRecord>::failure(dm_st.code,
+                                                                           dm_st.message);
+      }
     }
   }
 
@@ -911,6 +917,85 @@ storage::StorageResult<storage::ChatPolicyRecord> TrackAChatService::update_chat
   return storage::StorageResult<storage::ChatPolicyRecord>::success(std::move(merged));
 }
 
+bool TrackAChatService::is_valid_dm_policy(std::string_view policy) noexcept {
+  return policy == "everyone" || policy == "shared_chat_only" || policy == "nobody";
+}
+
+storage::StorageStatus TrackAChatService::check_direct_message_allowed(
+    std::string_view initiator_user_id,
+    std::string_view target_user_id) {
+  if (initiator_user_id == target_user_id) {
+    return storage::StorageStatus::success();
+  }
+  const auto blk1 = store_.is_user_blocked(target_user_id, initiator_user_id);
+  const auto blk2 = store_.is_user_blocked(initiator_user_id, target_user_id);
+  if ((blk1.ok() && *blk1.value) || (blk2.ok() && *blk2.value)) {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "cannot open direct chat due to user block");
+  }
+  const auto target = store_.find_user_by_id(target_user_id);
+  if (!target.ok()) {
+    return target.status;
+  }
+  const std::string& policy = target.value->dm_policy;
+  if (policy.empty() || policy == "everyone") {
+    return storage::StorageStatus::success();
+  }
+  if (policy == "nobody") {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "target user does not accept direct messages");
+  }
+  if (policy == "shared_chat_only") {
+    const auto init_chats = store_.list_chats_for_principal(initiator_user_id);
+    const auto target_chats = store_.list_chats_for_principal(target_user_id);
+    if (!init_chats.ok() || !target_chats.ok()) {
+      return storage::StorageStatus::error(ProtocolErrorCode::InternalError,
+                                           "failed to verify shared chat membership");
+    }
+    std::unordered_set<std::string> init_non_direct;
+    for (const auto& s : *init_chats.value) {
+      if (s.chat.chat_type != "direct") {
+        init_non_direct.insert(s.chat.chat_id);
+      }
+    }
+    for (const auto& s : *target_chats.value) {
+      if (s.chat.chat_type != "direct" && init_non_direct.count(s.chat.chat_id) > 0U) {
+        return storage::StorageStatus::success();
+      }
+    }
+    return storage::StorageStatus::error(
+        ProtocolErrorCode::Forbidden,
+        "target user only accepts direct messages from shared chat members");
+  }
+  return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                       "target user direct-message policy denied");
+}
+
+storage::StorageResult<storage::UserRecord> TrackAChatService::set_user_dm_policy(
+    std::string_view user_id,
+    std::string_view dm_policy,
+    std::string_view actor_id,
+    std::string_view actor_kind,
+    int64_t now_ms) {
+  const auto parsed_user = PrefixedUuidV7::parse(user_id);
+  if (!parsed_user.has_value() || !parsed_user->is_registered_user()) {
+    return storage::StorageResult<storage::UserRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "user_id must be a registered u_<uuidv7>");
+  }
+  if (!is_valid_dm_policy(dm_policy)) {
+    return storage::StorageResult<storage::UserRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier,
+        "dm_policy must be everyone, shared_chat_only, or nobody");
+  }
+  if (auto st = store_.set_user_dm_policy(user_id, dm_policy); !st.ok()) {
+    return storage::StorageResult<storage::UserRecord>::failure(st.code, st.message);
+  }
+  (void)record_audit_event(actor_id, actor_kind, "USER_DM_POLICY_UPDATED", std::nullopt,
+                           std::string(user_id),
+                           "{\"dm_policy\":\"" + std::string(dm_policy) + "\"}", now_ms);
+  return store_.find_user_by_id(user_id);
+}
+
 storage::StorageResult<storage::UserRecord> TrackAChatService::update_user_profile(
     std::string_view user_id,
     std::string_view display_name,
@@ -918,7 +1003,8 @@ storage::StorageResult<storage::UserRecord> TrackAChatService::update_user_profi
     std::string_view bio,
     std::string_view gpg_key_fingerprint,
     std::string_view gpg_public_key_armored,
-    int64_t now_ms) {
+    int64_t now_ms,
+    std::string_view dm_policy) {
   const auto parsed_user = PrefixedUuidV7::parse(user_id);
   if (!parsed_user.has_value() || !parsed_user->is_registered_user()) {
     return storage::StorageResult<storage::UserRecord>::failure(
@@ -935,6 +1021,11 @@ storage::StorageResult<storage::UserRecord> TrackAChatService::update_user_profi
   if (!avatar_sha256.empty() && !shared::media::is_valid_sha256_hex(avatar_sha256)) {
     return storage::StorageResult<storage::UserRecord>::failure(
         ProtocolErrorCode::InvalidIdentifier, "avatar_sha256 must be empty or 64 lowercase hex chars");
+  }
+  if (!dm_policy.empty() && !is_valid_dm_policy(dm_policy)) {
+    return storage::StorageResult<storage::UserRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier,
+        "dm_policy must be empty, everyone, shared_chat_only, or nobody");
   }
   std::string norm_fpr;
   if (!gpg_key_fingerprint.empty() || !gpg_public_key_armored.empty()) {
@@ -958,10 +1049,21 @@ storage::StorageResult<storage::UserRecord> TrackAChatService::update_user_profi
   }
   const auto before = store_.find_user_by_id(user_id);
   const std::string prev_fpr = before.ok() ? before.value->gpg_key_fingerprint : std::string{};
+  const std::string prev_dm_policy = before.ok() ? before.value->dm_policy : std::string{"everyone"};
   if (auto st = store_.update_user_profile(user_id, display_name, avatar_sha256, bio,
                                            norm_fpr, gpg_public_key_armored);
       !st.ok()) {
     return storage::StorageResult<storage::UserRecord>::failure(st.code, st.message);
+  }
+  if (!dm_policy.empty()) {
+    if (auto st = store_.set_user_dm_policy(user_id, dm_policy); !st.ok()) {
+      return storage::StorageResult<storage::UserRecord>::failure(st.code, st.message);
+    }
+    if (prev_dm_policy != dm_policy) {
+      (void)record_audit_event(user_id, "user", "USER_DM_POLICY_UPDATED", std::nullopt,
+                               std::string(user_id),
+                               "{\"dm_policy\":\"" + std::string(dm_policy) + "\"}", now_ms);
+    }
   }
   if (prev_fpr != norm_fpr) {
     (void)record_audit_event(user_id, "user", "USER_GPG_KEY_UPDATED", std::nullopt,

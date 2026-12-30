@@ -709,6 +709,34 @@ TEST(ServerCliOpsTreeTest, FullUserDeviceChatPolicyAuditTreeAndSessionRepl) {
     EXPECT_NE(out.str().find("\"gpg_key_fingerprint\": \"0123456789ABCDEF0123456789ABCDEF01234567\""),
               std::string::npos);
     EXPECT_NE(out.str().find("\"has_gpg_public_key\": true"), std::string::npos);
+    EXPECT_NE(out.str().find("\"dm_policy\": \"everyone\""), std::string::npos);
+  }
+
+  // 9. CLI `user set-dm-policy` (for users and future bots) + JSON verification
+  {
+    std::ostringstream out_bad, err_bad;
+    EXPECT_NE(invoke_argv({"teleneko", "--db", db_path.string(), "user", "set-dm-policy",
+                           "--user-id", alice_id, "--policy", "invalid_mode"},
+                          out_bad, err_bad),
+              0);
+
+    std::ostringstream out_set, err_set;
+    ASSERT_EQ(invoke_argv({"teleneko", "--json", "--db", db_path.string(), "user", "set-dm-policy",
+                           "--user-id", alice_id, "--policy", "nobody"},
+                          out_set, err_set),
+              0)
+        << err_set.str();
+    const auto j_set = nlohmann::json::parse(out_set.str());
+    EXPECT_EQ(j_set["user_id"], alice_id);
+    EXPECT_EQ(j_set["dm_policy"], "nobody");
+
+    std::ostringstream out_info, err_info;
+    ASSERT_EQ(invoke_argv({"teleneko", "--json", "--db", db_path.string(), "user", "info",
+                           "--user-id", alice_id},
+                          out_info, err_info),
+              0)
+        << err_info.str();
+    EXPECT_EQ(nlohmann::json::parse(out_info.str())["dm_policy"], "nobody");
   }
 
   std::error_code ec;

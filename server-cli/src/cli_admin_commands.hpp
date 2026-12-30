@@ -50,6 +50,13 @@ struct UserSetStatusOptions {
   std::string status;          ///< Target status (`"active"` or `"disabled"`).
 };
 
+/** @brief Options for `user set-dm-policy` (`everyone`, `shared_chat_only`, or `nobody`). */
+struct UserSetDmPolicyOptions {
+  StoreConnectionConfig conn;  ///< Track A store connection configuration.
+  std::string user_id;         ///< Target user ID (`u_<uuidv7>`).
+  std::string dm_policy;       ///< Target DM privacy policy (`"everyone"|"shared_chat_only"|"nobody"`).
+};
+
 /** @brief Options for `user reset-recovery-codes`. */
 struct UserResetRecoveryCodesOptions {
   StoreConnectionConfig conn;  ///< Track A store connection configuration.
@@ -294,6 +301,8 @@ CliExitCode run_cmd_user_list(const UserListOptions& opts, const OutputStyle& st
 CliExitCode run_cmd_user_info(const UserInfoOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Transitions a user account between `active` and `disabled`. */
 CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Updates a user account's direct-message privacy policy (`everyone|shared_chat_only|nobody`). */
+CliExitCode run_cmd_user_set_dm_policy(const UserSetDmPolicyOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Replaces a user's single-use TOTP recovery codes with freshly generated ones. */
 CliExitCode run_cmd_user_reset_recovery_codes(const UserResetRecoveryCodesOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Resets a registered user's Argon2id password hash and records `CLI_USER_PASSWORD_RESET`. */
