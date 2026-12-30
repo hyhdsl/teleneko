@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -34,8 +35,27 @@ namespace teleneko::server::track_a {
  * - Physical GC only unlinks blobs with zero `ACTIVE` and zero `RECALLED_RETAINED`
  *   references in the database, preserving recalled attachments needed for offline audit.
  */
+/**
+ * @brief Byte-range slice returned by ranged CAS reads (`seekg` + strict `gcount()` check).
+ */
+struct MediaBlobSlice {
+  std::vector<uint8_t> data;       ///< Slice payload bytes (exact length read from disk).
+  uint64_t offset = 0;             ///< Clamped byte offset where `data` starts.
+  uint64_t total_size_bytes = 0;   ///< Total verified blob size on disk.
+  bool is_final_chunk = true;      ///< True when `offset + data.size() >= total_size_bytes`.
+};
+
 class CasMediaStorage {
  public:
+  /// @brief Default upload grace period before an unreferenced blob becomes GC-eligible (15 min).
+  static constexpr int64_t kDefaultUploadGraceMs = 15LL * 60LL * 1000LL;
+  /// @brief Default per-user CAS media storage quota (512 MiB; 0 = unlimited).
+  static constexpr uint64_t kDefaultPerUserQuotaBytes = 512ULL * 1024ULL * 1024ULL;
+  /// @brief Default tenant-wide CAS media storage quota (16 GiB; 0 = unlimited).
+  static constexpr uint64_t kDefaultGlobalQuotaBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+  /// @brief Maximum permitted single avatar blob upload size (1 MiB).
+  static constexpr size_t kMaxAvatarUploadBytes = 1U * 1024U * 1024U;
+
   /**
    * @brief Constructs the CAS storage manager rooted at @p media_root.
    *
@@ -44,20 +64,34 @@ class CasMediaStorage {
    */
   CasMediaStorage(std::filesystem::path media_root, storage::ITrackAStore& store);
 
+  /// @brief Configures per-user and global CAS storage quotas in bytes (`0` disables a cap).
+  void set_quota_limits(uint64_t per_user_quota_bytes, uint64_t global_quota_bytes) noexcept {
+    per_user_quota_bytes_ = per_user_quota_bytes;
+    global_quota_bytes_ = global_quota_bytes;
+  }
+
+  /// @brief Configures the upload-to-attach GC grace window in milliseconds (`>= 0`).
+  void set_upload_grace_ms(int64_t grace_ms) noexcept {
+    upload_grace_ms_ = grace_ms < 0 ? 0 : grace_ms;
+  }
+
   /**
-   * @brief Computes SHA-256, atomically writes an encrypted blob to disk, and registers it in DB.
+   * @brief Computes SHA-256, checks quotas, atomically writes an encrypted blob to disk,
+   *        and registers it in DB with upload grace timer and uploader ownership.
    *
    * Deduplicates automatically if a blob with the same SHA-256 already exists on disk.
    *
-   * @param encrypted_bytes  Client-encrypted media payload bytes.
-   * @param mime_hint        Client-supplied MIME type hint.
-   * @param now_ms           Upload timestamp in UTC Unix epoch milliseconds.
+   * @param encrypted_bytes   Client-encrypted media payload bytes.
+   * @param mime_hint         Client-supplied MIME type hint.
+   * @param now_ms            Upload timestamp in UTC Unix epoch milliseconds.
+   * @param uploader_user_id  Optional registered uploader user ID (`u_<uuidv7>`).
    * @return Registered `MediaBlobRecord` (including computed `sha256_hex` and relative path).
    */
   storage::StorageResult<storage::MediaBlobRecord> store_encrypted_blob(
       std::span<const uint8_t> encrypted_bytes,
       std::string_view mime_hint,
-      int64_t now_ms);
+      int64_t now_ms,
+      std::string_view uploader_user_id = {});
 
   /**
    * @brief Authorizes and reads an encrypted media blob for a Track A chat.
@@ -79,14 +113,39 @@ class CasMediaStorage {
       uint64_t min_epoch = 0);
 
   /**
-   * @brief Deletes unreferenced `media_blobs` rows and unlinks their physical files from disk.
+   * @brief Authorizes and reads a byte range `[offset, offset + max_bytes)` directly via `seekg`.
+   *
+   * Eliminates full-file memory amplification on chunked downloads and validates file size
+   * and exact `gcount()` bytes read.
+   */
+  storage::StorageResult<MediaBlobSlice> load_authorized_blob_slice(
+      std::string_view chat_id,
+      std::string_view sha256_hex,
+      uint64_t offset,
+      uint32_t max_bytes,
+      int64_t effective_cutoff_ms,
+      uint64_t min_epoch = 0);
+
+  /**
+   * @brief Authorizes and reads a byte range of an avatar blob referenced by `users.avatar_sha256`.
+   */
+  storage::StorageResult<MediaBlobSlice> load_authorized_avatar_slice(
+      std::string_view sha256_hex,
+      uint64_t offset,
+      uint32_t max_bytes);
+
+  /**
+   * @brief Deletes unreferenced `media_blobs` rows whose grace period elapsed and unlinks their disk files.
    *
    * Also sweeps stale orphan `.tmp.*` staging files left behind by interrupted uploads.
    *
    * @param batch_limit  Maximum number of unreferenced blobs to collect in a single GC pass.
+   * @param now_ms       Optional evaluation timestamp in UTC ms (defaults to current wall-clock UTC ms).
    * @return Number of physical DB-tracked blobs reclaimed on success.
    */
-  storage::StorageResult<uint64_t> prune_unreferenced_blobs(uint32_t batch_limit = 256);
+  storage::StorageResult<uint64_t> prune_unreferenced_blobs(
+      uint32_t batch_limit = 256,
+      std::optional<int64_t> now_ms = std::nullopt);
 
   /**
    * @brief Sweeps orphaned `.tmp.*` staging files under `<media_root>/blobs/` older than @p min_age.
@@ -97,8 +156,17 @@ class CasMediaStorage {
   uint64_t sweep_orphan_staging_files(std::chrono::seconds min_age = std::chrono::hours(1));
 
  private:
+  storage::StorageResult<MediaBlobSlice> read_blob_slice_from_disk(
+      std::string_view sha256_hex,
+      uint64_t expected_size_bytes,
+      uint64_t offset,
+      uint32_t max_bytes);
+
   std::filesystem::path media_root_;  ///< Base filesystem directory for sharded CAS blobs.
   storage::ITrackAStore& store_;      ///< Track A repository managing blob metadata and refcounts.
+  uint64_t per_user_quota_bytes_ = kDefaultPerUserQuotaBytes; ///< Per-user CAS quota in bytes (`0` = unlimited).
+  uint64_t global_quota_bytes_ = kDefaultGlobalQuotaBytes;    ///< Global tenant CAS quota in bytes (`0` = unlimited).
+  int64_t upload_grace_ms_ = kDefaultUploadGraceMs;           ///< Upload-to-message GC grace window in ms.
 };
 
 }  // namespace teleneko::server::track_a

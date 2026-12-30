@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include "teleneko/server/audit/offline_audit_decryptor.hpp"
+#include "teleneko/server/track_a/cas_media_storage.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 #include "teleneko/shared/crypto/audit_subkey_deriver.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
@@ -68,6 +69,7 @@ CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts,
                {"active_audit_auditors", std::move(auditors_json)},
                {"mention_all_daily_limit", p.mention_all_daily_limit},
                {"self_recall_window_sec", p.self_recall_window_sec},
+               {"audit_retention_days", p.audit_retention_days},
                {"updated_at_ms", p.updated_at_ms},
            }
                .dump(2)
@@ -77,6 +79,8 @@ CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts,
         << "guest_ttl_sec: " << p.guest_ttl_sec << "\n"
         << "default_retention_days: " << p.default_retention_days << "\n"
         << "max_retention_days: " << p.max_retention_days << "\n"
+        << "audit_retention_days: " << p.audit_retention_days
+        << (p.audit_retention_days == 0 ? " (permanent)" : " days") << "\n"
         << "mention_all_daily_limit: " << p.mention_all_daily_limit << "\n"
         << "self_recall_window_sec: " << p.self_recall_window_sec << "\n"
         << "active_audit_key_version: " << p.active_audit_key_version << "\n"
@@ -117,6 +121,9 @@ CliExitCode run_cmd_policy_set(const PolicySetOptions& opts,
   if (opts.self_recall_window_sec.has_value()) {
     p.self_recall_window_sec = *opts.self_recall_window_sec;
   }
+  if (opts.audit_retention_days.has_value()) {
+    p.audit_retention_days = *opts.audit_retention_days;
+  }
   if (p.default_retention_days > p.max_retention_days) {
     err << style.err_tag() << "default_retention_days cannot exceed max_retention_days\n";
     return CliExitCode::InvalidArguments;
@@ -136,6 +143,7 @@ CliExitCode run_cmd_policy_set(const PolicySetOptions& opts,
                {"max_retention_days", p.max_retention_days},
                {"mention_all_daily_limit", p.mention_all_daily_limit},
                {"self_recall_window_sec", p.self_recall_window_sec},
+               {"audit_retention_days", p.audit_retention_days},
                {"updated_at_ms", p.updated_at_ms},
            }
                .dump(2)
@@ -238,6 +246,76 @@ CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts,
     out << nlohmann::json{{"valid", true}, {"verified_entries", verified}}.dump(2) << "\n";
   } else {
     out << style.ok_tag() << "Verified " << verified << " audit log entries (intact)\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_audit_prune_retained(const AuditPruneRetainedOptions& opts,
+                                         const OutputStyle& style,
+                                         std::ostream& out,
+                                         std::ostream& err) {
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  uint32_t days = 0;
+  if (opts.older_than_days.has_value()) {
+    days = *opts.older_than_days;
+  } else {
+    const auto pol = store->get_policy();
+    if (!pol.ok()) {
+      err << style.err_tag() << "failed to read server_policies: " << pol.status.message << "\n";
+      return CliExitCode::RuntimeError;
+    }
+    days = pol.value->audit_retention_days;
+  }
+  if (days == 0U) {
+    err << style.err_tag()
+        << "audit_retention_days is 0 (permanent); pass --older-than-days <N> (>=1) explicitly\n";
+    return CliExitCode::InvalidArguments;
+  }
+
+  const int64_t now_ms = current_utc_ms();
+  const int64_t cutoff_ms = now_ms - static_cast<int64_t>(days) * 86'400'000LL;
+  const auto pruned = store->prune_retained_messages_older_than(cutoff_ms);
+  if (!pruned.ok()) {
+    err << style.err_tag() << "prune retained failed: " << pruned.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  server::track_a::CasMediaStorage cas(opts.media_root, *store);
+  uint64_t total_reclaimed = 0;
+  while (true) {
+    const auto gc = cas.prune_unreferenced_blobs(256, now_ms);
+    if (!gc.ok() || *gc.value == 0U) {
+      break;
+    }
+    total_reclaimed += *gc.value;
+  }
+
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_AUDIT_RETAINED_PRUNED", std::nullopt, std::nullopt,
+      nlohmann::json{{"older_than_days", days},
+                     {"cutoff_ms", cutoff_ms},
+                     {"pruned_retained_messages", *pruned.value},
+                     {"reclaimed_media_blobs", total_reclaimed}}
+          .dump(),
+      now_ms);
+
+  if (style.json_output) {
+    out << nlohmann::json{{"older_than_days", days},
+                          {"cutoff_ms", cutoff_ms},
+                          {"pruned_retained_messages", *pruned.value},
+                          {"reclaimed_media_blobs", total_reclaimed}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Pruned " << *pruned.value
+        << " expired retained audit messages (older than " << days
+        << "d; reclaimed " << total_reclaimed << " CAS blobs)\n";
   }
   return CliExitCode::Ok;
 }

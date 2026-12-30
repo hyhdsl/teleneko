@@ -68,12 +68,17 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
         ProtocolErrorCode::Forbidden, "member is currently muted in this chat");
   }
 
-  // Enforce user-block isolation on 1:1 direct chats, per-chat slow mode, and L2 media upload policy.
+  // Enforce archived-chat freeze (ST-8), user-block isolation on 1:1 direct chats, per-chat slow mode,
+  // and L2 media upload policy.
   std::optional<storage::ChatRecord> cached_chat_meta;
   {
     const auto chat_meta = store_.find_chat(msg.chat_id);
     if (chat_meta.ok()) {
       cached_chat_meta = *chat_meta.value;
+    }
+    if (cached_chat_meta.has_value() && cached_chat_meta->status == "archived") {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::Forbidden, "chat is archived and read-only");
     }
     if (cached_chat_meta.has_value() && msg.epoch != cached_chat_meta->current_epoch) {
       return storage::StorageResult<uint64_t>::failure(
@@ -286,6 +291,25 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
     }
   }
 
+  // ST-7: Verify reference ownership for every attached CAS media blob BEFORE inserting
+  // the message or any chat_media_refs row (prevents cross-chat SHA-256 hash claiming while
+  // supporting zero-copy forwarding reuse for authorized active members).
+  for (const auto& sha : msg.media_sha256_refs) {
+    if (!shared::media::is_valid_sha256_hex(sha)) {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::InvalidIdentifier, "invalid media sha256_hex reference");
+    }
+    const auto can_ref = store_.can_principal_reference_media(msg.sender_id, sha);
+    if (!can_ref.ok()) {
+      return storage::StorageResult<uint64_t>::failure(can_ref.status.code, can_ref.status.message);
+    }
+    if (!*can_ref.value) {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::Forbidden,
+          "sender is not authorized to reference this media blob");
+    }
+  }
+
   // Leave merkle_leaf_hash zeroed when not explicitly pre-supplied so store_.append_message()
   // binds the Merkle leaf atomically to the real allocated chat_seq inside its DB transaction.
   storage::TrackAMessageRecord persisted_msg = msg;
@@ -440,6 +464,10 @@ storage::StorageResult<int64_t> TrackAChatService::authorize_media_upload(
     return storage::StorageResult<int64_t>::failure(
         ProtocolErrorCode::NotFound, "chat or server policy not found");
   }
+  if (chat.value->status == "archived") {
+    return storage::StorageResult<int64_t>::failure(
+        ProtocolErrorCode::Forbidden, "cannot upload media to an archived chat");
+  }
   if (!chat.value->allow_media_upload) {
     return storage::StorageResult<int64_t>::failure(
         ProtocolErrorCode::Forbidden, "media uploads are disabled by chat policy");
@@ -466,6 +494,12 @@ storage::StorageResult<storage::RecallEventRecord> TrackAChatService::recall_mes
   if (!parsed_actor.has_value() || !parsed_actor->is_registered_user()) {
     return storage::StorageResult<storage::RecallEventRecord>::failure(
         ProtocolErrorCode::Forbidden, "guests cannot perform administrative recall");
+  }
+
+  const auto chat_meta = store_.find_chat(chat_id);
+  if (chat_meta.ok() && chat_meta.value->status == "archived") {
+    return storage::StorageResult<storage::RecallEventRecord>::failure(
+        ProtocolErrorCode::Forbidden, "cannot recall messages in an archived chat");
   }
 
   const auto member = store_.find_chat_member(chat_id, actor_user_id);
@@ -568,6 +602,11 @@ storage::StorageStatus TrackAChatService::set_announcement(
     return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
                                          "announcement requires c_<uuidv7>");
   }
+  const auto chat_meta = store_.find_chat(chat_id);
+  if (chat_meta.ok() && chat_meta.value->status == "archived") {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "cannot update announcement in an archived chat");
+  }
   const auto actor = store_.find_chat_member(chat_id, actor_user_id);
   if (!actor.ok() || actor.value->join_state != "active" ||
       !has_permission(actor.value->permission_mask, PermissionBit::UpdateAnnouncement)) {
@@ -595,6 +634,11 @@ storage::StorageStatus TrackAChatService::toggle_pin(
   if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
     return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
                                          "pin toggle requires c_<uuidv7>");
+  }
+  const auto chat_meta = store_.find_chat(chat_id);
+  if (chat_meta.ok() && chat_meta.value->status == "archived") {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "cannot modify pins in an archived chat");
   }
   const auto actor = store_.find_chat_member(chat_id, actor_user_id);
   if (!actor.ok() || actor.value->join_state != "active" ||
@@ -654,6 +698,11 @@ storage::StorageStatus TrackAChatService::toggle_reaction(std::string_view chat_
     return storage::StorageStatus::error(ProtocolErrorCode::InvalidIdentifier,
                                          "emoji token must be 1..32 UTF-8 bytes");
   }
+  const auto chat_meta = store_.find_chat(chat_id);
+  if (chat_meta.ok() && chat_meta.value->status == "archived") {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "cannot toggle reactions in an archived chat");
+  }
   const auto member = store_.find_chat_member(chat_id, principal_id);
   if (!member.ok() || member.value->join_state != "active") {
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
@@ -679,6 +728,11 @@ storage::StorageStatus TrackAChatService::can_emit_typing(std::string_view chat_
   if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
     return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
                                          "typing indicator requires c_<uuidv7>");
+  }
+  const auto chat_meta = store_.find_chat(chat_id);
+  if (chat_meta.ok() && chat_meta.value->status == "archived") {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "cannot emit typing indicator in an archived chat");
   }
   const auto member = store_.find_chat_member(chat_id, principal_id);
   if (!member.ok() || member.value->join_state != "active" ||

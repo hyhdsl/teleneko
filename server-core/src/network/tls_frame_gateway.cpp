@@ -953,11 +953,12 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
           continue;
         }
         // Enforce secondary burst cap on high-bandwidth/directory frames (Track B relay,
-        // CAS media chunk uploads, and directory lookups) to bound server resource usage.
+        // CAS media chunk uploads/downloads, and directory lookups) to bound server resource usage.
         if (aux_rate_limiter_ &&
             (hdr.msg_type == FrameMsgType::TrackBRatchetMessage ||
              hdr.msg_type == FrameMsgType::TrackBEphemeralMediaChunk ||
              hdr.msg_type == FrameMsgType::TrackAMediaUploadChunk ||
+             hdr.msg_type == FrameMsgType::TrackAMediaDownloadRequest ||
              hdr.msg_type == FrameMsgType::ControlLookupUserDevices ||
              hdr.msg_type == FrameMsgType::ControlSearchUsers) &&
             !aux_rate_limiter_->allow(principal_.principal_id, dispatch_now_ms)) {

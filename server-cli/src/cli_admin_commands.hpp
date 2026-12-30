@@ -190,6 +190,23 @@ struct ChatPolicySetOptions {
   server::storage::ChatPolicyPatch patch; ///< Partial L2 policy overrides and clear flags.
 };
 
+/** @brief Options for `chat archive` / `chat unarchive` (soft-archive freeze; never deletes data). */
+struct ChatArchiveOptions {
+  StoreConnectionConfig conn;       ///< Track A store connection configuration.
+  std::string chat_id;              ///< Track A chat ID (`c_<uuidv7>`).
+  std::string actor_user_id;        ///< Acting Owner user ID (`u_<uuidv7>`).
+  bool archive = true;              ///< `true` = archive (freeze); `false` = unarchive (restore).
+};
+
+/** @brief Options for `chat purge` (CLI-only irreversible physical destruction of a Track A chat). */
+struct ChatPurgeOptions {
+  StoreConnectionConfig conn;                  ///< Track A store connection configuration.
+  std::string chat_id;                         ///< Track A chat ID (`c_<uuidv7>`) to purge.
+  std::string confirm_chat_id;                 ///< Mandatory double-confirmation matching `chat_id`.
+  std::filesystem::path media_root = "./data/media"; ///< CAS media root directory for physical GC.
+  std::string operator_id = "cli_operator";    ///< Operator ID recorded in `audit_logs`.
+};
+
 // --- policy subcommands ---
 
 /** @brief Options for `policy show`. */
@@ -206,6 +223,7 @@ struct PolicySetOptions {
   std::optional<uint32_t> max_retention_days;      ///< Optional global maximum retention ceiling.
   std::optional<uint32_t> mention_all_daily_limit; ///< Optional per-user per-group daily `@all` limit (`0` disables).
   std::optional<uint32_t> self_recall_window_sec;  ///< Optional member self-recall window in seconds (`0` disables; default 120).
+  std::optional<uint32_t> audit_retention_days;    ///< Independent L1 retention for `messages_retained` (`0` = permanent).
 };
 
 // --- audit subcommands ---
@@ -220,6 +238,14 @@ struct AuditListOptions {
 struct AuditVerifyChainOptions {
   StoreConnectionConfig conn;  ///< Track A store connection configuration.
   uint32_t limit = 1000;       ///< Maximum audit log entries to hash-verify.
+};
+
+/** @brief Options for `audit prune-retained` (explicit admin cleanup of expired `messages_retained`). */
+struct AuditPruneRetainedOptions {
+  StoreConnectionConfig conn;                  ///< Track A store connection configuration.
+  std::optional<uint32_t> older_than_days;     ///< Optional override age in days (defaults to `server_policies.audit_retention_days`).
+  std::filesystem::path media_root = "./data/media"; ///< CAS media root directory for physical GC.
+  std::string operator_id = "cli_operator";    ///< Operator ID recorded in `audit_logs`.
 };
 
 /** @brief Options for `audit keygen` (independent offline X25519 auditor keypair, zero master key). */
@@ -339,6 +365,10 @@ CliExitCode run_cmd_chat_set_slow_mode(const ChatSetSlowModeOptions& opts, const
 CliExitCode run_cmd_chat_policy_show(const ChatPolicyShowOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Partially updates unified L2 per-chat policies under L1 ceilings (rejects `s_*`). */
 CliExitCode run_cmd_chat_policy_set(const ChatPolicySetOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Soft-archives or unarchives a Track A chat (Owner-only via ArchiveChat; never deletes data). */
+CliExitCode run_cmd_chat_archive(const ChatArchiveOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Hard-purges a Track A chat, dependent tables, and exclusive CAS blobs (CLI-only, double-confirmed). */
+CliExitCode run_cmd_chat_purge(const ChatPurgeOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
 /** @brief Displays the active global `server_policies` record. */
 CliExitCode run_cmd_policy_show(const PolicyShowOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
@@ -349,6 +379,8 @@ CliExitCode run_cmd_policy_set(const PolicySetOptions& opts, const OutputStyle& 
 CliExitCode run_cmd_audit_list(const AuditListOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Recomputes and verifies SHA-256 `entry_hash` integrity across `audit_logs`. */
 CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Explicitly prunes `messages_retained` older than retention horizon and GCs released CAS blobs. */
+CliExitCode run_cmd_audit_prune_retained(const AuditPruneRetainedOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Generates an independent offline X25519 auditor keypair (no master key) and writes `0600` private key. */
 CliExitCode run_cmd_audit_keygen(const AuditKeygenOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Displays the active single- or multi-auditor policy from `server_policies`. */

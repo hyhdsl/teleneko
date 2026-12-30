@@ -193,6 +193,10 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::join_publi
     return storage::StorageResult<storage::ChatSummaryRecord>::failure(
         ProtocolErrorCode::Forbidden, "only public_channel chats support self-service join");
   }
+  if (chat.value->status == "archived") {
+    return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+        ProtocolErrorCode::Forbidden, "cannot join an archived public channel");
+  }
   if (is_guest) {
     const auto pol = store_.get_policy();
     const bool l1_guest = pol.ok() && pol.value->guest_enabled;
@@ -456,6 +460,10 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
   if (chat.value->chat_type == "direct") {
     return storage::StorageResult<storage::ChatMemberRecord>::failure(
         ProtocolErrorCode::Forbidden, "cannot invite members into a 1:1 direct chat");
+  }
+  if (chat.value->status == "archived") {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::Forbidden, "cannot invite members into an archived chat");
   }
   const auto actor = store_.find_chat_member(chat_id, actor_user_id);
   const bool has_rbac_invite =
@@ -823,6 +831,10 @@ storage::StorageStatus TrackAChatService::rename_chat(std::string_view chat_id,
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
                                          "cannot rename a direct chat");
   }
+  if (chat.value->status == "archived") {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "cannot rename an archived chat");
+  }
   const auto actor = store_.find_chat_member(chat_id, actor_user_id);
   if (!actor.ok() || actor.value->join_state != "active" ||
       !has_permission(actor.value->permission_mask, PermissionBit::ManageChatProfile)) {
@@ -832,6 +844,58 @@ storage::StorageStatus TrackAChatService::rename_chat(std::string_view chat_id,
   const auto st = store_.rename_chat(chat_id, new_title);
   if (st.ok()) {
     (void)record_audit_event(actor_user_id, "admin", "TRACK_A_CHAT_RENAMED",
+                             std::string(chat_id), std::string(chat_id), "{}", now_ms);
+  }
+  return st;
+}
+
+storage::StorageStatus TrackAChatService::archive_chat(std::string_view chat_id,
+                                                       std::string_view actor_user_id,
+                                                       int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
+                                         "archive_chat requires c_<uuidv7>");
+  }
+  const auto chat = store_.find_chat(chat_id);
+  if (!chat.ok()) {
+    return chat.status;
+  }
+  const auto actor = store_.find_chat_member(chat_id, actor_user_id);
+  if (!actor.ok() || actor.value->join_state != "active" ||
+      !has_permission(actor.value->permission_mask, PermissionBit::ArchiveChat)) {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "actor lacks ArchiveChat permission");
+  }
+  const auto st = store_.set_chat_status(chat_id, "archived", now_ms);
+  if (st.ok()) {
+    (void)record_audit_event(actor_user_id, "admin", "TRACK_A_CHAT_ARCHIVED",
+                             std::string(chat_id), std::string(chat_id), "{}", now_ms);
+  }
+  return st;
+}
+
+storage::StorageStatus TrackAChatService::unarchive_chat(std::string_view chat_id,
+                                                         std::string_view actor_user_id,
+                                                         int64_t now_ms) {
+  const auto parsed_chat = PrefixedUuidV7::parse(chat_id);
+  if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::TrackViolation,
+                                         "unarchive_chat requires c_<uuidv7>");
+  }
+  const auto chat = store_.find_chat(chat_id);
+  if (!chat.ok()) {
+    return chat.status;
+  }
+  const auto actor = store_.find_chat_member(chat_id, actor_user_id);
+  if (!actor.ok() || actor.value->join_state != "active" ||
+      !has_permission(actor.value->permission_mask, PermissionBit::ArchiveChat)) {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "actor lacks ArchiveChat permission");
+  }
+  const auto st = store_.set_chat_status(chat_id, "active", std::nullopt);
+  if (st.ok()) {
+    (void)record_audit_event(actor_user_id, "admin", "TRACK_A_CHAT_UNARCHIVED",
                              std::string(chat_id), std::string(chat_id), "{}", now_ms);
   }
   return st;
@@ -944,6 +1008,10 @@ storage::StorageStatus TrackAChatService::set_chat_slow_mode(std::string_view ch
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
                                          "slow mode is not supported on direct chats");
   }
+  if (chat.value->status == "archived") {
+    return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
+                                         "cannot modify slow mode on an archived chat");
+  }
   const auto actor = store_.find_chat_member(chat_id, actor_user_id);
   if (!actor.ok() || actor.value->join_state != "active" ||
       !has_permission(actor.value->permission_mask, PermissionBit::ManageChatPolicy)) {
@@ -978,6 +1046,10 @@ storage::StorageResult<storage::ChatPolicyRecord> TrackAChatService::update_chat
   if (chat.value->chat_type == "direct") {
     return storage::StorageResult<storage::ChatPolicyRecord>::failure(
         ProtocolErrorCode::Forbidden, "per-chat policies are not supported on direct chats");
+  }
+  if (chat.value->status == "archived") {
+    return storage::StorageResult<storage::ChatPolicyRecord>::failure(
+        ProtocolErrorCode::Forbidden, "cannot modify policies on an archived chat");
   }
   const auto actor = store_.find_chat_member(chat_id, actor_user_id);
   if (!actor.ok() || actor.value->join_state != "active") {

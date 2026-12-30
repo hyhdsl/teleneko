@@ -9,8 +9,10 @@
  */
 #include "teleneko/server/track_a/cas_media_storage.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <fstream>
 
 #if !defined(_WIN32)
@@ -76,7 +78,8 @@ CasMediaStorage::CasMediaStorage(std::filesystem::path media_root, storage::ITra
 storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypted_blob(
     std::span<const uint8_t> encrypted_bytes,
     std::string_view mime_hint,
-    int64_t now_ms) {
+    int64_t now_ms,
+    std::string_view uploader_user_id) {
   // 1. Derive content-addressed sharded path from SHA-256 digest (never contains chat_id).
   const std::string sha_hex = shared::crypto::sha256_hex(encrypted_bytes);
   const auto rel_path = shared::media::derive_cas_relative_path(sha_hex);
@@ -86,6 +89,36 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
         ProtocolErrorCode::InternalError, "failed to derive CAS path");
   }
 
+  // 2. Enforce per-user and global CAS storage quotas when storing a new (non-dedup) blob (ST-1).
+  const bool already_registered = store_.find_media_blob(sha_hex).ok();
+  const uint64_t blob_size = static_cast<uint64_t>(encrypted_bytes.size());
+  if (!already_registered) {
+    if (per_user_quota_bytes_ > 0 && !uploader_user_id.empty()) {
+      const auto used = store_.get_media_storage_usage_bytes(uploader_user_id);
+      if (!used.ok()) {
+        return storage::StorageResult<storage::MediaBlobRecord>::failure(used.status.code,
+                                                                         used.status.message);
+      }
+      if (*used.value > per_user_quota_bytes_ ||
+          blob_size > (per_user_quota_bytes_ - *used.value)) {
+        return storage::StorageResult<storage::MediaBlobRecord>::failure(
+            ProtocolErrorCode::PayloadTooLarge, "per-user CAS media storage quota exceeded");
+      }
+    }
+    if (global_quota_bytes_ > 0) {
+      const auto total_used = store_.get_total_media_storage_usage_bytes();
+      if (!total_used.ok()) {
+        return storage::StorageResult<storage::MediaBlobRecord>::failure(
+            total_used.status.code, total_used.status.message);
+      }
+      if (*total_used.value > global_quota_bytes_ ||
+          blob_size > (global_quota_bytes_ - *total_used.value)) {
+        return storage::StorageResult<storage::MediaBlobRecord>::failure(
+            ProtocolErrorCode::PayloadTooLarge, "global CAS media storage quota exceeded");
+      }
+    }
+  }
+
   std::error_code ec;
   std::filesystem::create_directories(abs_path->parent_path(), ec);
   if (ec) {
@@ -93,7 +126,7 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
         ProtocolErrorCode::InternalError, "failed to create CAS shard directory: " + ec.message());
   }
 
-  // 2. Deduplicate: skip disk write if the identical SHA-256 blob already exists.
+  // 3. Deduplicate: skip disk write if the identical SHA-256 blob already exists.
   //    Otherwise write to a unique per-call staging .tmp file and atomically rename into place
   //    so concurrent uploads of the same SHA-256 blob never collide on the staging path.
   if (!std::filesystem::exists(*abs_path, ec)) {
@@ -145,13 +178,16 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
     }
   }
 
-  // 3. Idempotently register blob metadata in media_blobs table.
+  // 4. Idempotently register blob metadata in media_blobs table with upload grace window (ST-2)
+  //    and uploader ownership (ST-7).
   storage::MediaBlobRecord rec;
   rec.sha256_hex = sha_hex;
-  rec.size_bytes = encrypted_bytes.size();
+  rec.size_bytes = blob_size;
   rec.storage_rel_path = *rel_path;
   rec.mime_hint = std::string(mime_hint);
   rec.created_at_ms = now_ms;
+  rec.uploader_user_id = std::string(uploader_user_id);
+  rec.gc_eligible_after_ms = now_ms + upload_grace_ms_;
 
   const auto st = store_.register_media_blob(rec);
   if (!st.ok()) {
@@ -160,48 +196,118 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
   return storage::StorageResult<storage::MediaBlobRecord>::success(std::move(rec));
 }
 
-storage::StorageResult<std::vector<uint8_t>> CasMediaStorage::load_authorized_blob(
-    std::string_view chat_id,
+storage::StorageResult<MediaBlobSlice> CasMediaStorage::read_blob_slice_from_disk(
     std::string_view sha256_hex,
-    int64_t effective_cutoff_ms,
-    uint64_t min_epoch) {
-  if (!shared::media::is_valid_sha256_hex(sha256_hex)) {
-    return storage::StorageResult<std::vector<uint8_t>>::failure(
-        ProtocolErrorCode::InvalidIdentifier, "invalid sha256_hex");
-  }
-
-  // Enforce active chat membership reference, joined_epoch floor, and retention cutoff (410 Gone)
-  // before touching disk.
-  const auto auth = store_.resolve_authorized_media_download(
-      chat_id, sha256_hex, effective_cutoff_ms, min_epoch);
-  if (!auth.ok()) {
-    return storage::StorageResult<std::vector<uint8_t>>::failure(auth.status.code, auth.status.message);
-  }
-
+    uint64_t expected_size_bytes,
+    uint64_t offset,
+    uint32_t max_bytes) {
   const auto abs_path = shared::media::resolve_cas_absolute_path(media_root_, sha256_hex);
   if (!abs_path.has_value()) {
-    return storage::StorageResult<std::vector<uint8_t>>::failure(
+    return storage::StorageResult<MediaBlobSlice>::failure(
         ProtocolErrorCode::InvalidIdentifier, "invalid CAS path");
   }
 
   std::ifstream ifs(*abs_path, std::ios::binary | std::ios::ate);
   if (!ifs) {
-    return storage::StorageResult<std::vector<uint8_t>>::failure(
+    return storage::StorageResult<MediaBlobSlice>::failure(
         ProtocolErrorCode::NotFound, "CAS blob missing on disk");
   }
-  const auto file_size = ifs.tellg();
-  ifs.seekg(0, std::ios::beg);
-  std::vector<uint8_t> data(static_cast<size_t>(file_size));
-  if (!data.empty()) {
-    ifs.read(reinterpret_cast<char*>(data.data()), file_size);
+  const std::streampos raw_size = ifs.tellg();
+  if (raw_size < 0 || !ifs.good()) {
+    return storage::StorageResult<MediaBlobSlice>::failure(
+        ProtocolErrorCode::InternalError, "failed to stat CAS blob size on disk");
   }
-  return storage::StorageResult<std::vector<uint8_t>>::success(std::move(data));
+  const uint64_t total_size = static_cast<uint64_t>(raw_size);
+  if (total_size != expected_size_bytes) {
+    return storage::StorageResult<MediaBlobSlice>::failure(
+        ProtocolErrorCode::InternalError, "CAS blob size on disk does not match DB metadata");
+  }
+
+  const uint64_t clamped_offset = std::min<uint64_t>(offset, total_size);
+  const uint64_t remaining = total_size - clamped_offset;
+  const uint64_t to_read_u64 =
+      (max_bytes == 0U) ? remaining : std::min<uint64_t>(max_bytes, remaining);
+  const size_t to_read = static_cast<size_t>(to_read_u64);
+
+  MediaBlobSlice slice;
+  slice.offset = clamped_offset;
+  slice.total_size_bytes = total_size;
+  if (to_read > 0U) {
+    ifs.seekg(static_cast<std::streamoff>(clamped_offset), std::ios::beg);
+    if (!ifs.good()) {
+      return storage::StorageResult<MediaBlobSlice>::failure(
+          ProtocolErrorCode::InternalError, "failed to seek CAS blob offset");
+    }
+    slice.data.resize(to_read);
+    ifs.read(reinterpret_cast<char*>(slice.data.data()), static_cast<std::streamsize>(to_read));
+    const std::streamsize got = ifs.gcount();
+    if (got != static_cast<std::streamsize>(to_read) || ifs.bad()) {
+      return storage::StorageResult<MediaBlobSlice>::failure(
+          ProtocolErrorCode::InternalError, "short read or I/O error reading CAS blob slice");
+    }
+  }
+  slice.is_final_chunk = (clamped_offset + static_cast<uint64_t>(slice.data.size())) >= total_size;
+  return storage::StorageResult<MediaBlobSlice>::success(std::move(slice));
 }
 
-storage::StorageResult<uint64_t> CasMediaStorage::prune_unreferenced_blobs(uint32_t batch_limit) {
-  // Atomically delete DB rows that have zero ACTIVE and zero RECALLED_RETAINED refs first,
-  // then unlink the corresponding physical files so no live or audit-retained blob is ever lost.
-  const auto reclaimed = store_.collect_and_delete_unreferenced_blobs(batch_limit);
+storage::StorageResult<MediaBlobSlice> CasMediaStorage::load_authorized_blob_slice(
+    std::string_view chat_id,
+    std::string_view sha256_hex,
+    uint64_t offset,
+    uint32_t max_bytes,
+    int64_t effective_cutoff_ms,
+    uint64_t min_epoch) {
+  if (!shared::media::is_valid_sha256_hex(sha256_hex)) {
+    return storage::StorageResult<MediaBlobSlice>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "invalid sha256_hex");
+  }
+  const auto auth = store_.resolve_authorized_media_download(
+      chat_id, sha256_hex, effective_cutoff_ms, min_epoch);
+  if (!auth.ok()) {
+    return storage::StorageResult<MediaBlobSlice>::failure(auth.status.code, auth.status.message);
+  }
+  return read_blob_slice_from_disk(sha256_hex, auth.value->size_bytes, offset, max_bytes);
+}
+
+storage::StorageResult<MediaBlobSlice> CasMediaStorage::load_authorized_avatar_slice(
+    std::string_view sha256_hex,
+    uint64_t offset,
+    uint32_t max_bytes) {
+  if (!shared::media::is_valid_sha256_hex(sha256_hex)) {
+    return storage::StorageResult<MediaBlobSlice>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "invalid sha256_hex");
+  }
+  const auto auth = store_.find_avatar_media_blob(sha256_hex);
+  if (!auth.ok()) {
+    return storage::StorageResult<MediaBlobSlice>::failure(auth.status.code, auth.status.message);
+  }
+  return read_blob_slice_from_disk(sha256_hex, auth.value->size_bytes, offset, max_bytes);
+}
+
+storage::StorageResult<std::vector<uint8_t>> CasMediaStorage::load_authorized_blob(
+    std::string_view chat_id,
+    std::string_view sha256_hex,
+    int64_t effective_cutoff_ms,
+    uint64_t min_epoch) {
+  auto slice = load_authorized_blob_slice(
+      chat_id, sha256_hex, /*offset=*/0, /*max_bytes=*/0, effective_cutoff_ms, min_epoch);
+  if (!slice.ok()) {
+    return storage::StorageResult<std::vector<uint8_t>>::failure(
+        slice.status.code, slice.status.message);
+  }
+  return storage::StorageResult<std::vector<uint8_t>>::success(std::move(slice.value->data));
+}
+
+storage::StorageResult<uint64_t> CasMediaStorage::prune_unreferenced_blobs(
+    uint32_t batch_limit,
+    std::optional<int64_t> now_ms) {
+  const int64_t eval_now_ms =
+      now_ms.value_or(std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count());
+  // Atomically delete DB rows whose grace window elapsed and that have zero ACTIVE/RECALLED_RETAINED
+  // refs and zero users.avatar_sha256 refs first, then unlink their physical files.
+  const auto reclaimed = store_.collect_and_delete_unreferenced_blobs(batch_limit, eval_now_ms);
   if (!reclaimed.ok()) {
     return storage::StorageResult<uint64_t>::failure(reclaimed.status.code, reclaimed.status.message);
   }
