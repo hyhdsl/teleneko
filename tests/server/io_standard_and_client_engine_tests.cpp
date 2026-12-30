@@ -398,9 +398,9 @@ TEST(ServerP1LifecycleAndAsyncClientEngineE2E, FullDuplexCorrelationDedupRolesLe
 
   // 1. Correlated async login for Alice and Bob.
   const uint16_t alice_login_rid = alice_sess.submit(CmdAuthenticateLogin{
-      "alice", "alice-secret-1", "", "", "alice-laptop", alice_sign.public_key, alice_dh.public_key});
+      "alice", "alice-secret-1", "", "", "alice-laptop", alice_sign.public_key, alice_dh.public_key, ""});
   const uint16_t bob_login_rid = bob_sess.submit(CmdAuthenticateLogin{
-      "bob", "bob-secret-1", "", "", "bob-phone", bob_sign.public_key, bob_dh.public_key});
+      "bob", "bob-secret-1", "", "", "bob-phone", bob_sign.public_key, bob_dh.public_key, ""});
   ASSERT_NE(alice_login_rid, 0U);
   ASSERT_NE(bob_login_rid, 0U);
 
@@ -576,7 +576,7 @@ TEST(ServerP1LifecycleAndAsyncClientEngineE2E, FullDuplexCorrelationDedupRolesLe
   ASSERT_TRUE(bob_relogin.start());
   ASSERT_TRUE(wait_for_event_type<EvtConnected>(bob_relogin, std::chrono::seconds(5)).has_value());
   const uint16_t new_pw_rid = bob_relogin.submit(CmdAuthenticateLogin{
-      "bob", "bob-new-secret-2", "", "", "bob-phone-2", bob_sign.public_key, bob_dh.public_key});
+      "bob", "bob-new-secret-2", "", "", "bob-phone-2", bob_sign.public_key, bob_dh.public_key, ""});
   const auto relogin_ev = wait_for_event_type<EvtResponseFrame>(bob_relogin, std::chrono::seconds(5));
   ASSERT_TRUE(relogin_ev.has_value());
   EXPECT_EQ(relogin_ev->request_id, new_pw_rid);

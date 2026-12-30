@@ -50,6 +50,7 @@ struct CmdAuthenticateLogin {
   std::string device_name;
   std::array<uint8_t, 32> device_sign_pub{};
   std::array<uint8_t, 32> device_dh_pub{};
+  std::string session_resume_token;
 };
 
 /**

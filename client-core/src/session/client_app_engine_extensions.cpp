@@ -221,9 +221,9 @@ EngineResult<EmptyOk> ClientAppEngine::change_password(const std::string& curren
 
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    if (stored_creds_.valid) {
-      stored_creds_.password = new_password;
-    }
+    // Password rotation invalidates server-side session resume tokens; require fresh login on drop.
+    stored_creds_.valid = false;
+    detail::wipe_string(stored_creds_.resume_token);
   }
   return EngineResult<EmptyOk>::success(EmptyOk{});
 }
