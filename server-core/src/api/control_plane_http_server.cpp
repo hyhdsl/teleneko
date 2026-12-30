@@ -153,11 +153,13 @@ ControlPlaneHttpServer::ControlPlaneHttpServer(asio::io_context& io_ctx,
       bearer_token_(cfg.bearer_token),
       review_bearer_token_(cfg.review_bearer_token),
       mcp_bearer_token_(cfg.mcp_bearer_token),
+      admin_bearer_token_(cfg.admin_bearer_token),
       ssl_ctx_(maybe_create_control_tls_context(cfg)),
       request_timeout_sec_(cfg.request_timeout_sec),
       max_connections_(cfg.max_connections),
       active_connections_(std::make_shared<std::atomic<size_t>>(0)),
-      extra_metrics_provider_(cfg.extra_metrics_provider) {}
+      extra_metrics_provider_(cfg.extra_metrics_provider),
+      session_invalidate_callback_(cfg.session_invalidate_callback) {}
 
 bool ControlPlaneHttpServer::verify_bearer_token(std::string_view authorization_header,
                                                  std::string_view expected_token) noexcept {
@@ -242,8 +244,10 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
   const bool is_mcp_route = (method == "POST" && target == "/mcp");
   const bool is_review_route =
       (segs.size() >= 2 && segs[0] == "v1" && segs[1] == "review");
-  const bool any_token_configured =
-      !bearer_token_.empty() || !review_bearer_token_.empty() || !mcp_bearer_token_.empty();
+  const bool is_admin_route =
+      (segs.size() >= 2 && segs[0] == "v1" && segs[1] == "admin");
+  const bool any_token_configured = !bearer_token_.empty() || !review_bearer_token_.empty() ||
+                                    !mcp_bearer_token_.empty() || !admin_bearer_token_.empty();
 
   if (is_mcp_route) {
     const std::string_view expected =
@@ -264,14 +268,59 @@ HttpApiResponse ControlPlaneHttpServer::route_request(std::string_view method,
       return make_http_error(401, "UNAUTHORIZED", "missing or invalid review bearer token",
                              request_id);
     }
+  } else if (is_admin_route) {
+    const std::string_view expected =
+        !admin_bearer_token_.empty() ? std::string_view(admin_bearer_token_)
+                                     : std::string_view(bearer_token_);
+    if ((any_token_configured && expected.empty()) ||
+        !verify_bearer_token(auth_header, expected)) {
+      auth_failures_total_.fetch_add(1, std::memory_order_relaxed);
+      return make_http_error(401, "UNAUTHORIZED", "missing or invalid admin bearer token",
+                             request_id);
+    }
   } else if (any_token_configured) {
     const bool ok_any =
         (!bearer_token_.empty() && verify_bearer_token(auth_header, bearer_token_)) ||
         (!review_bearer_token_.empty() && verify_bearer_token(auth_header, review_bearer_token_)) ||
-        (!mcp_bearer_token_.empty() && verify_bearer_token(auth_header, mcp_bearer_token_));
+        (!mcp_bearer_token_.empty() && verify_bearer_token(auth_header, mcp_bearer_token_)) ||
+        (!admin_bearer_token_.empty() && verify_bearer_token(auth_header, admin_bearer_token_));
     if (!ok_any) {
       auth_failures_total_.fetch_add(1, std::memory_order_relaxed);
       return make_http_error(401, "UNAUTHORIZED", "missing or invalid bearer token", request_id);
+    }
+  }
+
+  // Admin session invalidation route (`BD-1`): POST /v1/admin/sessions/invalidate
+  if (method == "POST" && segs.size() == 4 && segs[0] == "v1" && segs[1] == "admin" &&
+      segs[2] == "sessions" && segs[3] == "invalidate") {
+    try {
+      const auto req_json = nlohmann::json::parse(body.begin(), body.end());
+      if (!req_json.is_object()) {
+        return make_http_error(400, "BAD_REQUEST", "request body must be a JSON object", request_id);
+      }
+      const std::string user_id = req_json.value("user_id", std::string{});
+      const std::string device_id = req_json.value("device_id", std::string{});
+      if (user_id.empty() && device_id.empty()) {
+        return make_http_error(400, "BAD_REQUEST",
+                               "at least one of user_id or device_id is required", request_id);
+      }
+      if (!user_id.empty() && user_id.rfind("u_", 0) != 0) {
+        return make_http_error(400, "BAD_REQUEST", "user_id must start with u_", request_id);
+      }
+      if (!device_id.empty() && device_id.rfind("d_", 0) != 0) {
+        return make_http_error(400, "BAD_REQUEST", "device_id must start with d_", request_id);
+      }
+      const size_t kicked =
+          session_invalidate_callback_ ? session_invalidate_callback_(user_id, device_id) : 0U;
+      return HttpApiResponse{
+          200,
+          {{"invalidated_sessions", kicked},
+           {"user_id", user_id},
+           {"device_id", device_id},
+           {"request_id", std::string(request_id)}},
+      };
+    } catch (const std::exception&) {
+      return make_http_error(400, "BAD_REQUEST", "malformed JSON request body", request_id);
     }
   }
 

@@ -306,8 +306,14 @@ TEST(GroupManagementAndProfileAndBlockServiceTest, EnforcesRbacMuteBlockAndOwner
   EXPECT_FALSE(track_a.update_user_profile(*alice_id.value, std::string(65, 'a'), "", "").ok());
 
   // --- Group Creation & Roles ---
+  const TrackAChatService::ClientWrappedEpochKeyMap grp_keys = {
+      {*alice_id.value, {0x01, 0x02}},
+      {*bob_id.value, {0x01, 0x02}},
+      {*charlie_id.value, {0x01, 0x02}},
+  };
   const auto grp = track_a.create_chat_online(*alice_id.value, "group", "Initial Room",
-                                              {*bob_id.value, *charlie_id.value}, t0);
+                                              {*bob_id.value, *charlie_id.value}, t0,
+                                              nullptr, {}, &grp_keys);
   ASSERT_TRUE(grp.ok());
   const std::string chat_id = grp.value->chat.chat_id;
   ASSERT_TRUE(track_a.set_member_role(chat_id, *alice_id.value, *bob_id.value, ChatRole::Admin, t0).ok());
@@ -414,17 +420,20 @@ TEST(GroupManagementAndProfileAndBlockServiceTest, EnforcesRbacMuteBlockAndOwner
   EXPECT_EQ((*blocked.value)[0], *alice_id.value);
 
   // Direct chat creation and group invite must be rejected while blocked.
-  EXPECT_EQ(track_a.create_chat_online(*alice_id.value, "direct", "DM", {*charlie_id.value}, t0 + 4100).status.code,
+  EXPECT_EQ(track_a.create_chat_online(*alice_id.value, "direct", "DM", {*charlie_id.value}, t0 + 4100,
+                                       nullptr, {}, &grp_keys).status.code,
             ProtocolErrorCode::Forbidden);
-  const auto grp2 = track_a.create_chat_online(*alice_id.value, "group", "Room 2", {}, t0 + 4200);
+  const auto grp2 = track_a.create_chat_online(*alice_id.value, "group", "Room 2", {}, t0 + 4200,
+                                               nullptr, {}, &grp_keys);
   ASSERT_TRUE(grp2.ok());
   EXPECT_EQ(track_a.invite_member(grp2.value->chat.chat_id, *alice_id.value, *charlie_id.value,
-                                  ChatRole::Member, t0 + 4300).status.code,
+                                  ChatRole::Member, t0 + 4300, &grp_keys).status.code,
             ProtocolErrorCode::Forbidden);
 
   // Unblock Charlie -> direct chat succeeds; re-block -> sending in existing direct chat fails.
   ASSERT_TRUE(track_a.set_user_block(*charlie_id.value, *alice_id.value, false, t0 + 4400).ok());
-  const auto dm = track_a.create_chat_online(*alice_id.value, "direct", "DM", {*charlie_id.value}, t0 + 4500);
+  const auto dm = track_a.create_chat_online(*alice_id.value, "direct", "DM", {*charlie_id.value}, t0 + 4500,
+                                             nullptr, {}, &grp_keys);
   ASSERT_TRUE(dm.ok());
   // Renaming a direct chat must be forbidden.
   EXPECT_EQ(track_a.rename_chat(dm.value->chat.chat_id, *alice_id.value, "New DM", t0 + 4550).code,
@@ -538,11 +547,13 @@ TEST(GroupManagementAndProfileAndBlockServiceTest, EnforcesRbacMuteBlockAndOwner
   //    and guest invites are blocked when L2 allow_guests_override == false even if L1 enables guests.
   {
     const std::string dave_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+    TrackAChatService::ClientWrappedEpochKeyMap inv_keys = grp_keys;
+    inv_keys[dave_id] = {0x01, 0x02};
     EXPECT_EQ(track_a.invite_member(chat_id, *charlie_id.value, dave_id, ChatRole::Admin,
-                                    sm_t0 + 64'300).status.code,
+                                    sm_t0 + 64'300, &inv_keys).status.code,
               ProtocolErrorCode::Forbidden);
     ASSERT_TRUE(track_a.invite_member(chat_id, *charlie_id.value, dave_id, ChatRole::Member,
-                                      sm_t0 + 64'400).ok());
+                                      sm_t0 + 64'400, &inv_keys).ok());
 
     // Enable L1 guests, but disable guests at L2 -> guest invite MUST be forbidden.
     l1_pol.guest_enabled = true;
@@ -600,7 +611,10 @@ TEST(LiveTlsPresenceTypingReactionsAndBlocksE2E, FullDuplexPushAndInvisibleMaski
   const std::string alice_id = create_e2e_user("alice_e2e", "PassA#1234", alice_sign);
   const std::string bob_id = create_e2e_user("bob_e2e", "PassB#1234", bob_sign);
 
-  const auto grp = track_a.create_chat_online(alice_id, "group", "Live Group", {bob_id}, t0);
+  const TrackAChatService::ClientWrappedEpochKeyMap e2e_keys = {
+      {alice_id, {0x01, 0x02}}, {bob_id, {0x01, 0x02}}};
+  const auto grp = track_a.create_chat_online(alice_id, "group", "Live Group", {bob_id}, t0,
+                                              nullptr, {}, &e2e_keys);
   ASSERT_TRUE(grp.ok());
   const std::string chat_id = grp.value->chat.chat_id;
 
@@ -926,7 +940,9 @@ TEST(GatewayLimitsAndMessageRateLimitE2E, EnforcesConnectionCapAndReactionBurstL
   RamOnlyFrameForwarder track_b;
   TrackIsolationRouter router(track_a, track_b);
 
-  const auto grp = track_a.create_chat_online(alice_id, "group", "RateRoom", {}, now_utc_ms());
+  const TrackAChatService::ClientWrappedEpochKeyMap rate_keys = {{alice_id, {0x01, 0x02}}};
+  const auto grp = track_a.create_chat_online(alice_id, "group", "RateRoom", {}, now_utc_ms(),
+                                              nullptr, {}, &rate_keys);
   ASSERT_TRUE(grp.ok());
   const std::string chat_id = grp.value->chat.chat_id;
   TrackAMessageRecord seed_msg;
@@ -1089,9 +1105,15 @@ TEST(Batch1BoundaryTests, BD10AndBD7FiveTierRbacMatrixSingleOwnerAndRecallCleanu
   const auto [mem_id, mem_dev, mem_kp] = make_user("b1_member");
   const auto [custom_id, custom_dev, custom_kp] = make_user("b1_custom");
 
+  const TrackAChatService::ClientWrappedEpochKeyMap rbac_keys = {
+      {owner_id, {0x01, 0x02}},  {admin1_id, {0x01, 0x02}}, {admin2_id, {0x01, 0x02}},
+      {mod1_id, {0x01, 0x02}},   {mod2_id, {0x01, 0x02}},   {mem_id, {0x01, 0x02}},
+      {custom_id, {0x01, 0x02}},
+  };
   const auto grp = track_a.create_chat_online(
       owner_id, "group", "RBAC Matrix Room",
-      {admin1_id, admin2_id, mod1_id, mod2_id, mem_id, custom_id}, t0);
+      {admin1_id, admin2_id, mod1_id, mod2_id, mem_id, custom_id}, t0,
+      nullptr, {}, &rbac_keys);
   ASSERT_TRUE(grp.ok());
   const std::string cid = grp.value->chat.chat_id;
 
@@ -1336,7 +1358,10 @@ TEST(Batch1BoundaryTests, BD5JoinedEpochHistoryMediaCutoffAndPendingRejection) {
   const auto [bob_id, bob_dev, bob_kp] = make_user("bd5_bob");
   const auto [carol_id, carol_dev, carol_kp] = make_user("bd5_carol");
 
-  const auto grp = track_a.create_chat_online(alice_id, "group", "Epoch Cutoff Room", {}, t0);
+  const TrackAChatService::ClientWrappedEpochKeyMap bd5_keys = {
+      {alice_id, {0x01, 0x02}}, {bob_id, {0x01, 0x02}}};
+  const auto grp = track_a.create_chat_online(alice_id, "group", "Epoch Cutoff Room", {}, t0,
+                                              nullptr, {}, &bd5_keys);
   ASSERT_TRUE(grp.ok());
   const std::string cid = grp.value->chat.chat_id;
 
@@ -1387,7 +1412,8 @@ TEST(Batch1BoundaryTests, BD5JoinedEpochHistoryMediaCutoffAndPendingRejection) {
   }
 
   // 3. Invite Bob -> epoch rotates to 2, Bob's DB joined_epoch == 2.
-  const auto inv = track_a.invite_member(cid, alice_id, bob_id, ChatRole::Member, t0 + 100);
+  const auto inv =
+      track_a.invite_member(cid, alice_id, bob_id, ChatRole::Member, t0 + 100, &bd5_keys);
   ASSERT_TRUE(inv.ok());
   const auto bob_rec = store.find_chat_member(cid, bob_id);
   ASSERT_TRUE(bob_rec.ok());

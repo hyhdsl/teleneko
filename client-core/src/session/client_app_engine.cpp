@@ -739,9 +739,16 @@ EngineResult<std::vector<ChatSummaryView>> ClientAppEngine::refresh_chats(
       }
       ChatSummaryView view;
       view.chat_id = c.chat_id();
-      if (const auto old_it = old_chats.find(view.chat_id); old_it != old_chats.end()) {
+      if (!c.announcement_id().empty() || !c.announcement_blob().empty()) {
+        view.latest_announcement_id = c.announcement_id();
+        view.latest_announcement_blob.assign(c.announcement_blob().begin(),
+                                             c.announcement_blob().end());
+        view.latest_announcement_sig.assign(c.announcement_sig().begin(),
+                                            c.announcement_sig().end());
+      } else if (const auto old_it = old_chats.find(view.chat_id); old_it != old_chats.end()) {
         view.latest_announcement_id = old_it->second.latest_announcement_id;
         view.latest_announcement_blob = old_it->second.latest_announcement_blob;
+        view.latest_announcement_sig = old_it->second.latest_announcement_sig;
       }
       view.chat_type = c.chat_type();
       view.title = c.title();
@@ -759,6 +766,7 @@ EngineResult<std::vector<ChatSummaryView>> ClientAppEngine::refresh_chats(
       view.my_muted_until_ms = c.my_muted_until_ms();
       view.slow_mode_max_msgs_per_min = c.slow_mode_max_msgs_per_min();
       view.has_epoch_key = lookup_epoch_key_locked(c.chat_id(), c.current_epoch()).has_value();
+      view.needs_epoch_rotation = c.needs_epoch_rotation();
 
       chats_[view.chat_id] = view;
       list.push_back(std::move(view));
@@ -1993,6 +2001,8 @@ void ClientAppEngine::handle_server_push(const EvtServerPushFrame& push) {
         it->second.latest_announcement_id = ev.announcement_id();
         it->second.latest_announcement_blob.assign(ev.announcement_blob().begin(),
                                                    ev.announcement_blob().end());
+        it->second.latest_announcement_sig.assign(ev.announcement_sig().begin(),
+                                                  ev.announcement_sig().end());
       }
     }
     notify_ui();

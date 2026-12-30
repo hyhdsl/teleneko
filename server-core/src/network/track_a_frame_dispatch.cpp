@@ -430,11 +430,16 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
           item->set_announcement_blob(s.chat.announcement_blob.data(),
                                       s.chat.announcement_blob.size());
         }
+        if (!s.chat.announcement_sig.empty()) {
+          item->set_announcement_sig(s.chat.announcement_sig.data(),
+                                     s.chat.announcement_sig.size());
+        }
         item->set_notifications_muted_until_ms(s.membership.notifications_muted_until_ms);
         item->set_my_muted_until_ms(s.membership.muted_until_ms);
         item->set_slow_mode_max_msgs_per_min(s.chat.slow_mode_max_msgs_per_min);
         item->set_status(s.chat.status);
         item->set_archived_at_ms(s.chat.archived_at_ms.value_or(0));
+        item->set_needs_epoch_rotation(s.chat.needs_epoch_rotation);
         // Populate the unified L2 ChatPolicy snapshot for multi-device UI synchronization.
         auto* pol_pb = item->mutable_policy();
         if (s.chat.retention_days_override.has_value()) {

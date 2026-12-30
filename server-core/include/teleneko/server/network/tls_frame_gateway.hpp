@@ -114,6 +114,13 @@ class TlsFrameGateway {
    */
   size_t active_connection_count() const noexcept;
 
+  /**
+   * @brief Immediately invalidates resume tokens and forcefully disconnects active TLS sessions
+   *        matching @p user_id and/or @p device_id (`BD-1`).
+   * @return Number of active live TLS sessions signaled to disconnect.
+   */
+  size_t invalidate_sessions(std::string_view user_id, std::string_view device_id = {});
+
  private:
   /**
    * @brief Coroutine loop accepting TCP connections and spawning per-session TLS coroutines.

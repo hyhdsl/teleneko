@@ -947,8 +947,8 @@ StorageStatus SqliteTrackAStore::create_chat(const ChatRecord& c) {
       "INSERT INTO chats (chat_id, chat_type, title, current_epoch, retention_days_override, "
       "created_at_ms, slow_mode_max_msgs_per_min, mention_all_daily_limit_override, "
       "allow_guests_override, allow_media_upload, allow_member_invite, extra_policy_json, "
-      "status, archived_at_ms) "
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+      "status, archived_at_ms, needs_epoch_rotation) "
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -982,6 +982,7 @@ StorageStatus SqliteTrackAStore::create_chat(const ChatRecord& c) {
   } else {
     sqlite3_bind_null(g.stmt, 14);
   }
+  sqlite3_bind_int64(g.stmt, 15, c.needs_epoch_rotation ? 1 : 0);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -995,7 +996,8 @@ StorageResult<ChatRecord> SqliteTrackAStore::find_chat(std::string_view chat_id)
       "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, "
       "announcement_id, announcement_blob, announcement_sig, created_at_ms, "
       "slow_mode_max_msgs_per_min, mention_all_daily_limit_override, allow_guests_override, "
-      "allow_media_upload, allow_member_invite, extra_policy_json, status, archived_at_ms "
+      "allow_media_upload, allow_member_invite, extra_policy_json, status, archived_at_ms, "
+      "needs_epoch_rotation "
       "FROM chats WHERE chat_id = ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<ChatRecord>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -1034,6 +1036,7 @@ StorageResult<ChatRecord> SqliteTrackAStore::find_chat(std::string_view chat_id)
   if (sqlite3_column_type(g.stmt, 16) != SQLITE_NULL) {
     c.archived_at_ms = sqlite3_column_int64(g.stmt, 16);
   }
+  c.needs_epoch_rotation = (sqlite3_column_int64(g.stmt, 17) != 0);
   return StorageResult<ChatRecord>::success(std::move(c));
 }
 
@@ -1150,7 +1153,7 @@ StorageResult<std::vector<ChatSummaryRecord>> SqliteTrackAStore::list_chats_for_
       "COALESCE((SELECT MAX(msg.chat_seq) FROM messages msg WHERE msg.chat_id = c.chat_id), 0), "
       "m.muted_until_ms, m.notifications_muted_until_ms, c.slow_mode_max_msgs_per_min, "
       "c.mention_all_daily_limit_override, c.allow_guests_override, c.allow_media_upload, "
-      "c.allow_member_invite, c.extra_policy_json, c.status, c.archived_at_ms "
+      "c.allow_member_invite, c.extra_policy_json, c.status, c.archived_at_ms, c.needs_epoch_rotation "
       "FROM chat_members m JOIN chats c ON c.chat_id = m.chat_id "
       "WHERE m.principal_id = ? AND m.join_state = 'active' ORDER BY c.created_at_ms DESC";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -1203,6 +1206,7 @@ StorageResult<std::vector<ChatSummaryRecord>> SqliteTrackAStore::list_chats_for_
     if (sqlite3_column_type(g.stmt, 26) != SQLITE_NULL) {
       s.chat.archived_at_ms = sqlite3_column_int64(g.stmt, 26);
     }
+    s.chat.needs_epoch_rotation = (sqlite3_column_int64(g.stmt, 27) != 0);
     out.push_back(std::move(s));
   }
   return StorageResult<std::vector<ChatSummaryRecord>>::success(std::move(out));
@@ -1215,7 +1219,8 @@ StorageResult<std::vector<ChatRecord>> SqliteTrackAStore::list_all_chats(uint32_
       "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, "
       "announcement_id, announcement_blob, announcement_sig, created_at_ms, "
       "slow_mode_max_msgs_per_min, mention_all_daily_limit_override, allow_guests_override, "
-      "allow_media_upload, allow_member_invite, extra_policy_json, status, archived_at_ms "
+      "allow_media_upload, allow_member_invite, extra_policy_json, status, archived_at_ms, "
+      "needs_epoch_rotation "
       "FROM chats ORDER BY created_at_ms ASC LIMIT ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<std::vector<ChatRecord>>::failure(
@@ -1254,6 +1259,7 @@ StorageResult<std::vector<ChatRecord>> SqliteTrackAStore::list_all_chats(uint32_
     if (sqlite3_column_type(g.stmt, 16) != SQLITE_NULL) {
       c.archived_at_ms = sqlite3_column_int64(g.stmt, 16);
     }
+    c.needs_epoch_rotation = (sqlite3_column_int64(g.stmt, 17) != 0);
     out.push_back(std::move(c));
   }
   return StorageResult<std::vector<ChatRecord>>::success(std::move(out));
@@ -1269,7 +1275,8 @@ StorageResult<std::vector<ChatRecord>> SqliteTrackAStore::list_all_chats_page(
       "SELECT chat_id, chat_type, title, current_epoch, retention_days_override, "
       "announcement_id, announcement_blob, announcement_sig, created_at_ms, "
       "slow_mode_max_msgs_per_min, mention_all_daily_limit_override, allow_guests_override, "
-      "allow_media_upload, allow_member_invite, extra_policy_json, status, archived_at_ms "
+      "allow_media_upload, allow_member_invite, extra_policy_json, status, archived_at_ms, "
+      "needs_epoch_rotation "
       "FROM chats WHERE (? = '' OR chat_id > ?) ORDER BY chat_id ASC LIMIT ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<std::vector<ChatRecord>>::failure(
@@ -1310,6 +1317,7 @@ StorageResult<std::vector<ChatRecord>> SqliteTrackAStore::list_all_chats_page(
     if (sqlite3_column_type(g.stmt, 16) != SQLITE_NULL) {
       c.archived_at_ms = sqlite3_column_int64(g.stmt, 16);
     }
+    c.needs_epoch_rotation = (sqlite3_column_int64(g.stmt, 17) != 0);
     out.push_back(std::move(c));
   }
   return StorageResult<std::vector<ChatRecord>>::success(std::move(out));
@@ -1342,6 +1350,76 @@ StorageStatus SqliteTrackAStore::set_chat_status(std::string_view chat_id,
     return StorageStatus::error(ProtocolErrorCode::NotFound, "chat not found");
   }
   return StorageStatus::success();
+}
+
+StorageStatus SqliteTrackAStore::set_chat_needs_epoch_rotation(std::string_view chat_id,
+                                                               bool needs_rotation) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql = "UPDATE chats SET needs_epoch_rotation = ? WHERE chat_id = ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  sqlite3_bind_int64(g.stmt, 1, needs_rotation ? 1 : 0);
+  bind_text(g.stmt, 2, chat_id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "chat not found");
+  }
+  return StorageStatus::success();
+}
+
+StorageStatus SqliteTrackAStore::append_checkpoint_key_rotation(
+    const shared::crypto::CheckpointKeyRotationCert& cert,
+    int64_t created_at_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "INSERT INTO checkpoint_key_rotations (key_version, old_ed25519_pub, new_ed25519_pub, "
+      "valid_from_ms, signed_by_old_key, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  sqlite3_bind_int64(g.stmt, 1, static_cast<int64_t>(cert.key_version));
+  bind_blob(g.stmt, 2, cert.old_ed25519_pub.data(), cert.old_ed25519_pub.size());
+  bind_blob(g.stmt, 3, cert.new_ed25519_pub.data(), cert.new_ed25519_pub.size());
+  sqlite3_bind_int64(g.stmt, 4, cert.valid_from_ms);
+  bind_blob(g.stmt, 5, cert.signed_by_old_key.data(), cert.signed_by_old_key.size());
+  sqlite3_bind_int64(g.stmt, 6, created_at_ms);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  return StorageStatus::success();
+}
+
+StorageResult<std::vector<shared::crypto::CheckpointKeyRotationCert>>
+SqliteTrackAStore::list_checkpoint_key_rotations() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "SELECT key_version, old_ed25519_pub, new_ed25519_pub, valid_from_ms, signed_by_old_key "
+      "FROM checkpoint_key_rotations ORDER BY key_version ASC";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::vector<shared::crypto::CheckpointKeyRotationCert>>::failure(
+        ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  std::vector<shared::crypto::CheckpointKeyRotationCert> out;
+  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    shared::crypto::CheckpointKeyRotationCert cert;
+    cert.key_version = static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 0));
+    const auto old_b = col_blob(g.stmt, 1);
+    const auto new_b = col_blob(g.stmt, 2);
+    const auto sig_b = col_blob(g.stmt, 4);
+    if (old_b.size() == 32U) std::copy(old_b.begin(), old_b.end(), cert.old_ed25519_pub.begin());
+    if (new_b.size() == 32U) std::copy(new_b.begin(), new_b.end(), cert.new_ed25519_pub.begin());
+    cert.valid_from_ms = sqlite3_column_int64(g.stmt, 3);
+    if (sig_b.size() == 64U) std::copy(sig_b.begin(), sig_b.end(), cert.signed_by_old_key.begin());
+    out.push_back(std::move(cert));
+  }
+  return StorageResult<std::vector<shared::crypto::CheckpointKeyRotationCert>>::success(
+      std::move(out));
 }
 
 StorageStatus SqliteTrackAStore::purge_chat_hard_atomic(std::string_view chat_id) {

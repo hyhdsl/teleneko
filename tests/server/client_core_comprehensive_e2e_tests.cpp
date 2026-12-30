@@ -843,14 +843,14 @@ TEST(ClientCoreComprehensiveE2E, SecurityHardeningDirectBypassInviteEpochKickHie
   EXPECT_EQ(bob.kick_member(gid, alice_id).code, ProtocolErrorCode::Forbidden);
   EXPECT_EQ(alice.kick_member(gid, alice_id).code, ProtocolErrorCode::Forbidden);
 
-  // 5. Disabled user MUST be blocked from sending even on an already-authenticated TLS session.
+  // 5. Disabled user MUST be blocked from sending even on an already-authenticated TLS session (BD-1).
   ASSERT_TRUE(srv.store.update_user_status(bob_id, "disabled").ok());
   StructuredMessageContent blocked_send;
   blocked_send.kind = MessageContentKind::Text;
   blocked_send.body = "should fail after disable";
   const auto disabled_res = bob.send_track_a_message(gid, blocked_send);
   EXPECT_FALSE(disabled_res.ok);
-  EXPECT_EQ(disabled_res.code, ProtocolErrorCode::AuthenticationFailed);
+  EXPECT_EQ(disabled_res.code, ProtocolErrorCode::Forbidden);
 
   // 6. Guest MUST NOT be allowed to upload Track A CAS media blobs.
   ClientAppEngine guest(cfg);

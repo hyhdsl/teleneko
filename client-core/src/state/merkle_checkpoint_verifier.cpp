@@ -62,4 +62,13 @@ bool MerkleCheckpointVerifier::verify_leaf_inclusion(
       leaf_hash, proof, checkpoint.merkle_root);
 }
 
+bool MerkleCheckpointVerifier::apply_key_rotation_cert(
+    const shared::crypto::CheckpointKeyRotationCert& cert) noexcept {
+  if (!shared::crypto::verify_checkpoint_key_rotation(cert, server_pub_)) {
+    return false;
+  }
+  server_pub_ = cert.new_ed25519_pub;
+  return true;
+}
+
 }  // namespace teleneko::client::state

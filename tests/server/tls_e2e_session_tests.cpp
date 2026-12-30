@@ -28,6 +28,7 @@
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 #include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/epoch_key_distributor.hpp"
 #include "teleneko/shared/crypto/totp_authenticator.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
@@ -541,6 +542,11 @@ TEST(Tls13E2ESessionTest, BidirectionalTrackAAndLiveTrackBRatchetWithShutdownWip
     // Secondary device's live TLS stream is immediately closed by the gateway.
     EXPECT_FALSE(alice_dev2.read_frame().has_value());
     alice_dev2.close();
+
+    // BD-3: Revoking alice_dev2 rotates shared Track A chat epoch and notifies online peer Bob.
+    const auto bob_rot = bob_cli.read_frame();
+    ASSERT_TRUE(bob_rot.has_value());
+    EXPECT_EQ(bob_rot->header.msg_type, FrameMsgType::TrackAEpochRotate);
   }
 
   // H4: Verify strict TLS DNS SAN verification succeeds for "localhost" while gateway is live.
@@ -669,13 +675,31 @@ TEST(ChatLoopAndHardeningTest, OnlineChatLifecycleSelfRecallMaintenanceAndRateLi
     EXPECT_TRUE(resp.devices(0).is_online());
   }
 
-  // 2. TrackACreateChat: Alice creates a Track A group with Bob online.
+  // 2. TrackACreateChat: Alice creates a Track A group with Bob online (BD-4 client-sealed keys).
   std::string created_chat_id;
   {
+    const std::string pre_cid = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+    const auto epoch1_key = SecureByteBuffer::random(32);
+    const auto alice_sealed = teleneko::shared::crypto::EpochKeyDistributor::seal_for_device(
+        pre_cid, 1, alice_login->device_id(), epoch1_key.span(), alice_dh.public_key);
+    const auto bob_sealed = teleneko::shared::crypto::EpochKeyDistributor::seal_for_device(
+        pre_cid, 1, bob_login->device_id(), epoch1_key.span(), bob_dh.public_key);
+    ASSERT_TRUE(alice_sealed.has_value() && bob_sealed.has_value());
+    const auto alice_bundle = teleneko::shared::crypto::EpochKeyDistributor::encode_device_key_bundle(
+        {teleneko::shared::crypto::DeviceWrappedEpochKey{alice_login->device_id(), *alice_sealed}});
+    const auto bob_bundle = teleneko::shared::crypto::EpochKeyDistributor::encode_device_key_bundle(
+        {teleneko::shared::crypto::DeviceWrappedEpochKey{bob_login->device_id(), *bob_sealed}});
     teleneko::proto::track_a::CreateChatRequest req;
     req.set_chat_type("group");
     req.set_title("OnlineGroup");
+    req.set_client_chat_id(pre_cid);
     req.add_initial_member_ids(bob_id);
+    auto* ka = req.add_client_wrapped_epoch_keys();
+    ka->set_principal_id(alice_id);
+    ka->set_wrapped_epoch_key_for_devices(alice_bundle.data(), alice_bundle.size());
+    auto* kb = req.add_client_wrapped_epoch_keys();
+    kb->set_principal_id(bob_id);
+    kb->set_wrapped_epoch_key_for_devices(bob_bundle.data(), bob_bundle.size());
     std::string wire;
     ASSERT_TRUE(req.SerializeToString(&wire));
     ASSERT_TRUE(alice_cli.send_frame(
@@ -807,10 +831,16 @@ TEST(ChatLoopAndHardeningTest, OnlineChatLifecycleSelfRecallMaintenanceAndRateLi
 
   // 5. Online invite + kick Carol -> rotates epoch to 2 and pushes TrackAEpochRotate to Bob!
   {
+    const std::vector<uint8_t> opaque_bundle = {0x05, 0x06, 0x07, 0x08};
     teleneko::proto::track_a::InviteMemberRequest inv;
     inv.set_chat_id(created_chat_id);
     inv.set_target_principal_id(carol_id);
     inv.set_role("member");
+    for (const auto& pid : {alice_id, bob_id, carol_id}) {
+      auto* kw = inv.add_client_wrapped_epoch_keys();
+      kw->set_principal_id(pid);
+      kw->set_wrapped_epoch_key_for_devices(opaque_bundle.data(), opaque_bundle.size());
+    }
     std::string iwire;
     ASSERT_TRUE(inv.SerializeToString(&iwire));
     ASSERT_TRUE(alice_cli.send_frame(
@@ -832,6 +862,11 @@ TEST(ChatLoopAndHardeningTest, OnlineChatLifecycleSelfRecallMaintenanceAndRateLi
     teleneko::proto::track_a::KickMemberRequest kick;
     kick.set_chat_id(created_chat_id);
     kick.set_target_principal_id(carol_id);
+    for (const auto& pid : {alice_id, bob_id}) {
+      auto* kw = kick.add_client_wrapped_epoch_keys();
+      kw->set_principal_id(pid);
+      kw->set_wrapped_epoch_key_for_devices(opaque_bundle.data(), opaque_bundle.size());
+    }
     std::string kwire;
     ASSERT_TRUE(kick.SerializeToString(&kwire));
     ASSERT_TRUE(alice_cli.send_frame(

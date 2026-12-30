@@ -43,6 +43,7 @@
 #include "teleneko/shared/crypto/secure_byte_buffer.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include "teleneko/shared/protocol/frame_track_and_type.hpp"
+#include "teleneko/shared/crypto/encrypted_announcement.hpp"
 #include "teleneko/shared/protocol/message_content_codec.hpp"
 #include "teleneko/shared/protocol/protocol_error_code.hpp"
 
@@ -97,10 +98,12 @@ struct ChatSummaryView {
   std::vector<std::string> pinned_message_ids;
   std::string latest_announcement_id;
   std::vector<uint8_t> latest_announcement_blob;
+  std::vector<uint8_t> latest_announcement_sig;
   int64_t notifications_muted_until_ms = 0;
   int64_t my_muted_until_ms = 0;
   uint32_t slow_mode_max_msgs_per_min = 0;
   bool has_epoch_key = false;  ///< True if this device holds the decrypted key for `current_epoch`.
+  bool needs_epoch_rotation = false; ///< True when private chat awaits client-sealed epoch keys.
 };
 
 /**
@@ -546,6 +549,22 @@ class ClientAppEngine {
                                          const std::vector<uint8_t>& announcement_blob,
                                          const std::vector<uint8_t>& announcement_sig = {},
                                          std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Encrypts @p plaintext_body under the active chat Epoch key, signs with this device's
+   *        Ed25519 key (and optional GPG key), and publishes via `TrackAAnnouncementSet` (`ST-6`).
+   */
+  EngineResult<EmptyOk> set_encrypted_announcement(
+      const std::string& chat_id,
+      std::string_view plaintext_body,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Verifies Ed25519 signature and decrypts the latest announcement of @p chat_id (`ST-6`).
+   */
+  EngineResult<shared::crypto::OpenedAnnouncement> decrypt_chat_announcement(
+      const std::string& chat_id,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
 
   /**
    * @brief Forwards a cached decrypted Track A message into @p to_chat_id with sanitized provenance.

@@ -372,6 +372,23 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     if (!revoking_self && device_disconnect_fn_) {
       device_disconnect_fn_(principal.principal_id, req.target_device_id());
     }
+    // BD-3: Immediately rotate current_epoch across all active chats and broadcast TrackAEpochRotate.
+    const auto rotated = track_a_.rotate_epochs_after_device_revocation(
+        principal.principal_id, req.target_device_id(), now_ms);
+    if (rotated.ok() && track_a_push_fanout_) {
+      for (const auto& [chat_id, new_epoch] : *rotated.value) {
+        teleneko::proto::track_a::EpochRotateEvent ev;
+        ev.set_chat_id(chat_id);
+        ev.set_new_epoch(new_epoch);
+        ev.set_rotated_at_ms(now_ms);
+        std::string push_wire;
+        if (ev.SerializeToString(&push_wire)) {
+          track_a_push_fanout_(chat_id, principal.principal_id, principal.device_id,
+                               FrameMsgType::TrackAEpochRotate,
+                               std::vector<uint8_t>(push_wire.begin(), push_wire.end()));
+        }
+      }
+    }
     return RoutedFrameResponse{
         FrameTrack::Control,
         FrameMsgType::ControlAck,

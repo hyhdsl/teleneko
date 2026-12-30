@@ -255,7 +255,7 @@ TEST(M3EpochKeyRedistributionTest, KickRotatesEpochAndSealsFreshKeyToRemainingAc
   ASSERT_TRUE(env.store.revoke_device(alice_revoked_dev, now + 1).ok());
   ASSERT_TRUE(env.store.register_device(DeviceRecord{bob_dev, bob_id, "bob-pc", {}, bob_dh.public_key, std::nullopt, now, now}).ok());
 
-  ASSERT_TRUE(env.store.create_chat(ChatRecord{chat_id, "group", "EpochGroup", 1, std::nullopt, std::nullopt, {}, {}, now}).ok());
+  ASSERT_TRUE(env.store.create_chat(ChatRecord{chat_id, "public_channel", "EpochGroup", 1, std::nullopt, std::nullopt, {}, {}, now}).ok());
   ASSERT_TRUE(env.store.upsert_chat_member(ChatMemberRecord{chat_id, admin_id, ChatRole::Owner, default_permission_mask(ChatRole::Owner), 1, "active", {}, now}).ok());
   ASSERT_TRUE(env.store.upsert_chat_member(ChatMemberRecord{chat_id, alice_id, ChatRole::Member, default_permission_mask(ChatRole::Member), 1, "active", {}, now}).ok());
   ASSERT_TRUE(env.store.upsert_chat_member(ChatMemberRecord{chat_id, bob_id, ChatRole::Member, default_permission_mask(ChatRole::Member), 1, "active", {1, 2, 3}, now}).ok());

@@ -80,6 +80,11 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
       return storage::StorageResult<uint64_t>::failure(
           ProtocolErrorCode::Forbidden, "chat is archived and read-only");
     }
+    if (cached_chat_meta.has_value() && cached_chat_meta->needs_epoch_rotation) {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::Forbidden,
+          "chat awaits client-sealed epoch key rotation via distribute_epoch_keys");
+    }
     if (cached_chat_meta.has_value() && msg.epoch != cached_chat_meta->current_epoch) {
       return storage::StorageResult<uint64_t>::failure(
           ProtocolErrorCode::Forbidden,

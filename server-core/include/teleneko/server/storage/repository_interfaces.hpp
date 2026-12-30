@@ -20,6 +20,7 @@
 #include <string_view>
 #include <vector>
 
+#include "teleneko/shared/crypto/checkpoint_key_rotation.hpp"
 #include "teleneko/shared/crypto/dual_key_envelope.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
 #include "teleneko/shared/identity/rbac_permission_mask.hpp"
@@ -250,6 +251,7 @@ struct ChatRecord {
   std::string extra_policy_json = "{}";         ///< Forward-compatible L2 JSON extension object (`<= 4 KiB`).
   std::string status = "active";                ///< Chat lifecycle state: `"active"` or `"archived"` (soft-archived; never hard-deleted).
   std::optional<int64_t> archived_at_ms = std::nullopt; ///< UTC epoch ms when soft-archived (`std::nullopt` while active).
+  bool needs_epoch_rotation = false;            ///< True when a private chat awaits client-sealed epoch keys (`BD-4`).
 
   /** @brief Projects the L2 policy columns of this `ChatRecord` into a unified `ChatPolicyRecord`. */
   ChatPolicyRecord policy() const {
@@ -578,6 +580,9 @@ class ITrackAStore {
   virtual StorageStatus set_chat_status(std::string_view chat_id,
                                         std::string_view status,
                                         std::optional<int64_t> archived_at_ms) = 0;
+  /// @brief Sets or clears the `needs_epoch_rotation` barrier on a Track A chat (`BD-4`).
+  virtual StorageStatus set_chat_needs_epoch_rotation(std::string_view chat_id,
+                                                      bool needs_rotation) = 0;
   /// @brief Hard-purges a Track A chat and all dependent rows in FK-safe order (CLI-only physical destruction).
   virtual StorageStatus purge_chat_hard_atomic(std::string_view chat_id) = 0;
   /// @brief Lists discoverable `public_channel` Track A chats matching optional title substring @p query.
@@ -745,6 +750,13 @@ class ITrackAStore {
       std::string_view chat_id) = 0;
   /// @brief Appends a newly signed `MerkleCheckpointRecord` for a Track A chat.
   virtual StorageStatus append_checkpoint(const MerkleCheckpointRecord& ckpt) = 0;
+  /// @brief Persists a signed `CheckpointKeyRotationCert` delegating `checkpoint_ed25519.key` (`KEY-4`).
+  virtual StorageStatus append_checkpoint_key_rotation(
+      const shared::crypto::CheckpointKeyRotationCert& cert,
+      int64_t created_at_ms) = 0;
+  /// @brief Lists all persisted `CheckpointKeyRotationCert` records ordered by `key_version ASC`.
+  virtual StorageResult<std::vector<shared::crypto::CheckpointKeyRotationCert>>
+  list_checkpoint_key_rotations() = 0;
   /// @brief Atomically links `prev_log_hash` to the chain tip and appends a tamper-evident `AuditLogRecord`.
   virtual StorageStatus append_audit_log(const AuditLogRecord& entry) = 0;
   /// @brief Lists up to @p limit recent audit log entries in reverse chronological order.

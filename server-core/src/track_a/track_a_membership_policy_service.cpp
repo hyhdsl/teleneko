@@ -371,6 +371,16 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
     }
   }
 
+  // BD-4: Private chats (direct/group/private_room) enforce strict zero-plaintext server
+  // epoch key distribution. Missing client_wrapped_keys MUST fail closed rather than silently
+  // generating plaintext K_epoch on the server.
+  if (is_private_chat_type(chat_type) &&
+      (client_wrapped_keys == nullptr || client_wrapped_keys->empty())) {
+    return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+        ProtocolErrorCode::BadFrameHeader,
+        "private chats require client_wrapped_epoch_keys (server never generates plaintext K_epoch)");
+  }
+
   storage::ChatRecord chat;
   if (!client_chat_id.empty()) {
     const auto parsed_cid = PrefixedUuidV7::parse_expecting(client_chat_id, EntityPrefix::ChatA);
@@ -418,13 +428,13 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
     (void)store_.upsert_chat_member(m);
   }
 
-  // Prefer client-sealed opaque epoch 1 bundles (server never sees plaintext epoch key);
-  // fall back to server-side sealing only for legacy callers/CLI that omit client bundles.
+  // BD-4: Private chats strictly install client-sealed opaque bundles; only public_channel
+  // permits server-assisted epoch key sealing.
   if (client_wrapped_keys != nullptr && !client_wrapped_keys->empty()) {
     (void)apply_client_wrapped_epoch_keys(
         chat.chat_id, now_ms, *client_wrapped_keys, creator_user_id,
         &owner.wrapped_epoch_key_for_devices);
-  } else {
+  } else if (!is_private_chat_type(chat.chat_type)) {
     (void)seal_fresh_epoch_key_for_active_members(
         chat.chat_id, 1, now_ms, creator_user_id, &owner.wrapped_epoch_key_for_devices);
   }
@@ -512,10 +522,16 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
           ProtocolErrorCode::Forbidden, "target user has blocked the inviter");
     }
   }
+  if (is_private_chat_type(chat.value->chat_type) &&
+      (client_wrapped_keys == nullptr || client_wrapped_keys->empty())) {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::BadFrameHeader,
+        "private chat invites require client_wrapped_epoch_keys (zero-plaintext server)");
+  }
 
   // Rotate to a fresh epoch BEFORE persisting membership so DB `joined_epoch` equals the
   // new epoch (enforcing strict pre-join history/media cutoff), then install client-sealed
-  // opaque bundles (zero-plaintext server) or fall back to server-side sealing.
+  // opaque bundles (zero-plaintext server) or server-seal for public_channel only.
   uint64_t active_epoch = chat.value->current_epoch;
   const auto new_epoch = store_.increment_chat_epoch(chat_id);
   if (new_epoch.ok()) {
@@ -538,7 +554,10 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
       (void)apply_client_wrapped_epoch_keys(
           chat_id, now_ms, *client_wrapped_keys, target_principal_id,
           &rec.wrapped_epoch_key_for_devices);
-    } else {
+      if (chat.value->needs_epoch_rotation) {
+        (void)store_.set_chat_needs_epoch_rotation(chat_id, false);
+      }
+    } else if (!is_private_chat_type(chat.value->chat_type)) {
       (void)seal_fresh_epoch_key_for_active_members(
           chat_id, active_epoch, now_ms, target_principal_id, &rec.wrapped_epoch_key_for_devices);
     }
@@ -580,7 +599,8 @@ storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch
     std::string_view actor_user_id,
     std::string_view target_principal_id,
     int64_t now_ms,
-    const ClientWrappedEpochKeyMap* client_wrapped_keys) {
+    const ClientWrappedEpochKeyMap* client_wrapped_keys,
+    bool allow_lazy_rotation_for_offline_cli) {
   const auto chat = store_.find_chat(chat_id);
   if (!chat.ok()) {
     return storage::StorageResult<uint64_t>::failure(ProtocolErrorCode::NotFound, "chat not found");
@@ -610,6 +630,16 @@ storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch
     return storage::StorageResult<uint64_t>::failure(
         ProtocolErrorCode::Forbidden, "insufficient role hierarchy to kick target member");
   }
+
+  const bool is_private = is_private_chat_type(chat.value->chat_type);
+  const bool has_client_keys =
+      (client_wrapped_keys != nullptr && !client_wrapped_keys->empty());
+  if (is_private && !has_client_keys && !allow_lazy_rotation_for_offline_cli) {
+    return storage::StorageResult<uint64_t>::failure(
+        ProtocolErrorCode::BadFrameHeader,
+        "private chat kick requires client_wrapped_epoch_keys (server never generates plaintext K_epoch)");
+  }
+
   target.value->join_state = "kicked";
   target.value->wrapped_epoch_key_for_devices.clear();
   target.value->updated_at_ms = now_ms;
@@ -622,11 +652,18 @@ storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch
     return new_epoch;
   }
 
-  // Install client-sealed opaque bundles (zero-plaintext server) or fall back to server sealing.
-  const size_t sealed_device_count =
-      (client_wrapped_keys != nullptr && !client_wrapped_keys->empty())
-          ? apply_client_wrapped_epoch_keys(chat_id, now_ms, *client_wrapped_keys)
-          : seal_fresh_epoch_key_for_active_members(chat_id, *new_epoch.value, now_ms);
+  size_t sealed_device_count = 0;
+  if (has_client_keys) {
+    sealed_device_count = apply_client_wrapped_epoch_keys(chat_id, now_ms, *client_wrapped_keys);
+    if (chat.value->needs_epoch_rotation) {
+      (void)store_.set_chat_needs_epoch_rotation(chat_id, false);
+    }
+  } else if (!is_private) {
+    sealed_device_count = seal_fresh_epoch_key_for_active_members(chat_id, *new_epoch.value, now_ms);
+  } else {
+    // Offline CLI kick on private chat: enforce lazy client rotation with zero server plaintext.
+    (void)store_.set_chat_needs_epoch_rotation(chat_id, true);
+  }
 
   (void)record_audit_event(
       actor_user_id, "admin", "TRACK_A_MEMBER_KICK_EPOCH_ROTATE",
@@ -661,7 +698,10 @@ storage::StorageResult<uint32_t> TrackAChatService::distribute_epoch_keys(
     return storage::StorageResult<uint32_t>::failure(
         ProtocolErrorCode::Forbidden, "caller is not an active chat member");
   }
+  // When `needs_epoch_rotation` is set on a private chat (e.g. after member leave or device revoke),
+  // ANY active registered member may submit the client-sealed replacement epoch bundle for all active members.
   const bool can_distribute_others =
+      chat.value->needs_epoch_rotation ||
       has_permission(actor.value->permission_mask, PermissionBit::InviteMembers) ||
       has_permission(actor.value->permission_mask, PermissionBit::KickMembers);
   if (member_keys.empty()) {
@@ -693,6 +733,23 @@ storage::StorageResult<uint32_t> TrackAChatService::distribute_epoch_keys(
     }
     ++updated;
   }
+
+  // Clear `needs_epoch_rotation` once all active registered members have received keys in this batch.
+  if (chat.value->needs_epoch_rotation) {
+    const auto active_members = store_.list_active_chat_members(chat_id);
+    bool all_covered = active_members.ok();
+    if (all_covered) {
+      for (const auto& m : *active_members.value) {
+        if (member_keys.find(m.principal_id) == member_keys.end()) {
+          all_covered = false;
+          break;
+        }
+      }
+    }
+    if (all_covered) {
+      (void)store_.set_chat_needs_epoch_rotation(chat_id, false);
+    }
+  }
   return storage::StorageResult<uint32_t>::success(updated);
 }
 
@@ -704,6 +761,10 @@ storage::StorageResult<uint64_t> TrackAChatService::leave_chat_and_rotate_epoch(
   if (!parsed_chat.has_value() || !parsed_chat->is_track_a_chat()) {
     return storage::StorageResult<uint64_t>::failure(
         ProtocolErrorCode::TrackViolation, "leave chat requires c_<uuidv7>");
+  }
+  const auto chat = store_.find_chat(chat_id);
+  if (!chat.ok()) {
+    return storage::StorageResult<uint64_t>::failure(ProtocolErrorCode::NotFound, "chat not found");
   }
   auto member = store_.find_chat_member(chat_id, principal_id);
   if (!member.ok() || member.value->join_state != "active") {
@@ -741,9 +802,15 @@ storage::StorageResult<uint64_t> TrackAChatService::leave_chat_and_rotate_epoch(
     return new_epoch;
   }
 
-  // Rotate group epoch key for all remaining active registered members.
-  const size_t sealed_device_count =
-      seal_fresh_epoch_key_for_active_members(chat_id, *new_epoch.value, now_ms);
+  // BD-4: Private chats NEVER generate plaintext K_epoch on the server; mark lazy client
+  // rotation barrier (`needs_epoch_rotation = true`) until an active member submits new keys.
+  size_t sealed_device_count = 0;
+  if (is_private_chat_type(chat.value->chat_type)) {
+    (void)store_.set_chat_needs_epoch_rotation(chat_id, true);
+  } else {
+    sealed_device_count =
+        seal_fresh_epoch_key_for_active_members(chat_id, *new_epoch.value, now_ms);
+  }
 
   (void)record_audit_event(
       principal_id, "user", "TRACK_A_MEMBER_LEAVE_EPOCH_ROTATE",
@@ -752,6 +819,46 @@ storage::StorageResult<uint64_t> TrackAChatService::leave_chat_and_rotate_epoch(
           ",\"sealed_devices\":" + std::to_string(sealed_device_count) + "}",
       now_ms);
   return new_epoch;
+}
+
+storage::StorageResult<std::vector<std::pair<std::string, uint64_t>>>
+TrackAChatService::rotate_epochs_after_device_revocation(std::string_view user_id,
+                                                         std::string_view revoked_device_id,
+                                                         int64_t now_ms) {
+  const auto chats_res = store_.list_chats_for_principal(user_id);
+  if (!chats_res.ok()) {
+    return storage::StorageResult<std::vector<std::pair<std::string, uint64_t>>>::failure(
+        chats_res.status.code, chats_res.status.message);
+  }
+
+  std::vector<std::pair<std::string, uint64_t>> rotated;
+  for (const auto& summary : *chats_res.value) {
+    if (summary.chat.status == "archived") {
+      continue;
+    }
+    const auto new_epoch = store_.increment_chat_epoch(summary.chat.chat_id);
+    if (!new_epoch.ok()) {
+      continue;
+    }
+    if (is_private_chat_type(summary.chat.chat_type)) {
+      // Clear stale wrapped epoch bundle containing revoked_device_id and enforce lazy client rotation.
+      auto mem = summary.membership;
+      mem.wrapped_epoch_key_for_devices.clear();
+      mem.updated_at_ms = now_ms;
+      (void)store_.upsert_chat_member(mem);
+      (void)store_.set_chat_needs_epoch_rotation(summary.chat.chat_id, true);
+    } else {
+      // Public channel: re-seal immediately excluding the now-revoked device.
+      (void)seal_fresh_epoch_key_for_active_members(summary.chat.chat_id, *new_epoch.value, now_ms);
+    }
+    (void)record_audit_event(
+        user_id, "user", "TRACK_A_DEVICE_REVOKE_EPOCH_ROTATE",
+        summary.chat.chat_id, std::string(revoked_device_id),
+        "{\"new_epoch\":" + std::to_string(*new_epoch.value) + "}", now_ms);
+    rotated.emplace_back(summary.chat.chat_id, *new_epoch.value);
+  }
+  return storage::StorageResult<std::vector<std::pair<std::string, uint64_t>>>::success(
+      std::move(rotated));
 }
 
 storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::set_member_role(

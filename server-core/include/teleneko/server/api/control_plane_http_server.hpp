@@ -32,15 +32,19 @@ namespace teleneko::server::api {
 struct ControlPlaneHttpConfig {
   std::string bind_address = "127.0.0.1";  ///< Local interface IP to bind (defaults to loopback).
   uint16_t port = 0;                       ///< TCP listening port; `0` requests an ephemeral OS-assigned port.
-  std::string bearer_token;                ///< Optional legacy shared Bearer token fallback for `/v1/review/*` and `/mcp`.
+  std::string bearer_token;                ///< Optional legacy shared Bearer token fallback for `/v1/review/*`, `/v1/admin/*`, and `/mcp`.
   std::string review_bearer_token;         ///< Optional least-privilege Bearer token scoped exclusively to `/v1/review/*`.
   std::string mcp_bearer_token;            ///< Optional least-privilege Bearer token scoped exclusively to `/mcp`.
+  std::string admin_bearer_token;          ///< Optional least-privilege Bearer token scoped exclusively to `/v1/admin/*`.
   std::string tls_cert_pem_path;           ///< Optional PEM certificate chain to enable HTTPS (TLS 1.3) on control plane.
   std::string tls_key_pem_path;            ///< Optional PEM private key paired with `tls_cert_pem_path`.
   std::string tls_client_ca_pem_path;      ///< Optional PEM CA bundle enabling mandatory mTLS client certificate auth.
   uint32_t request_timeout_sec = 15;       ///< Max seconds to receive & respond to an HTTP/HTTPS request (anti-Slowloris).
   uint32_t max_connections = 128;          ///< Max simultaneous active control-plane connections (`0` = unlimited).
   std::function<std::string()> extra_metrics_provider; ///< Optional callback appending Prometheus text metrics on `GET /metrics`.
+  /// Optional callback invoked by `POST /v1/admin/sessions/invalidate` to disconnect live sessions (`BD-1`).
+  std::function<size_t(std::string_view user_id, std::string_view device_id)>
+      session_invalidate_callback;
 };
 
 /**
@@ -142,11 +146,14 @@ class ControlPlaneHttpServer {
   std::string bearer_token_;                    ///< Optional legacy shared Bearer token fallback.
   std::string review_bearer_token_;             ///< Optional Bearer token scoped exclusively to `/v1/review/*`.
   std::string mcp_bearer_token_;                ///< Optional Bearer token scoped exclusively to `/mcp`.
+  std::string admin_bearer_token_;              ///< Optional Bearer token scoped exclusively to `/v1/admin/*`.
   std::unique_ptr<asio::ssl::context> ssl_ctx_; ///< Optional TLS 1.3 (or mTLS) context when HTTPS is configured.
   uint32_t request_timeout_sec_ = 15;           ///< Per-connection HTTP request timeout in seconds.
   uint32_t max_connections_ = 128;              ///< Max concurrent control-plane connections (`0` = unlimited).
   std::shared_ptr<std::atomic<size_t>> active_connections_; ///< Active connection counter for cap enforcement.
   std::function<std::string()> extra_metrics_provider_; ///< Optional Prometheus metrics exporter callback.
+  std::function<size_t(std::string_view user_id, std::string_view device_id)>
+      session_invalidate_callback_;             ///< Live session invalidation callback (`BD-1`).
   std::atomic<uint64_t> requests_total_{0};     ///< Total control-plane HTTP requests served.
   std::atomic<uint64_t> auth_failures_total_{0};///< Total 401 Bearer authentication failures.
   bool running_ = false;                        ///< True while `accept_loop()` is active.

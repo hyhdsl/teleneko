@@ -27,6 +27,15 @@ message AuditorPublicKeyInfo {
   bytes tak_x25519_pub = 2;      // 32-byte X25519 public key
 }
 
+// Signed delegation certificate for smooth checkpoint_ed25519.key rotation (KEY-4).
+message CheckpointKeyRotationCertPayload {
+  uint32 key_version = 1;
+  bytes old_ed25519_pub = 2;
+  bytes new_ed25519_pub = 3;
+  int64 valid_from_ms = 4;
+  bytes signed_by_old_key = 5;
+}
+
 message LoginResponse {
   string user_id = 1;            // u_<uuidv7>
   string device_id = 2;          // d_<uuidv7>
@@ -37,6 +46,7 @@ message LoginResponse {
   string audit_policy_mode = 7;  // "single" | "any_of_n" | "all_of_n"
   repeated AuditorPublicKeyInfo active_audit_auditors = 8;
   string session_resume_token = 9; // Single-use rotating RAM-only reconnect token (24h TTL)
+  repeated CheckpointKeyRotationCertPayload checkpoint_key_rotations = 10;
 }
 
 // Guest lease request (Track A only, gated by server_policies.guest_enabled).
@@ -120,6 +130,7 @@ message RegisterWithInviteResponse {
   string audit_policy_mode = 6;  // "single" | "any_of_n" | "all_of_n"
   repeated AuditorPublicKeyInfo active_audit_auditors = 7;
   string session_resume_token = 8; // Single-use rotating RAM-only reconnect token (24h TTL)
+  repeated CheckpointKeyRotationCertPayload checkpoint_key_rotations = 9;
 }
 
 // Public user profile update request (registered users only).

@@ -285,8 +285,10 @@ TEST(TrackARetentionAndEpochTest, Enforces410GoneAndPrunesExpiredMediaSafely) {
   ASSERT_TRUE(pruned_blobs.ok());
   EXPECT_EQ(*pruned_blobs.value, 1U);
 
-  // Kicking member rotates chat epoch 1 -> 2.
-  const auto new_epoch = env.track_a.kick_member_and_rotate_epoch(chat_id, user_id, member2_id, t0 + 100);
+  // Kicking member rotates chat epoch 1 -> 2 (client-sealed keys under BD-4).
+  const TrackAChatService::ClientWrappedEpochKeyMap kick_keys = {{user_id, {0x01, 0x02, 0x03}}};
+  const auto new_epoch =
+      env.track_a.kick_member_and_rotate_epoch(chat_id, user_id, member2_id, t0 + 100, &kick_keys);
   ASSERT_TRUE(new_epoch.ok());
   EXPECT_EQ(*new_epoch.value, 2U);
 }

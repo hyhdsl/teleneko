@@ -128,6 +128,8 @@ class MysqlTrackAStore final : public ITrackAStore {
   StorageStatus set_chat_status(std::string_view chat_id,
                                 std::string_view status,
                                 std::optional<int64_t> archived_at_ms) override;
+  StorageStatus set_chat_needs_epoch_rotation(std::string_view chat_id,
+                                              bool needs_rotation) override;
   StorageStatus purge_chat_hard_atomic(std::string_view chat_id) override;
   StorageResult<std::vector<PublicChatSummaryRecord>> list_public_chats(
       std::string_view query,
@@ -212,6 +214,11 @@ class MysqlTrackAStore final : public ITrackAStore {
   StorageResult<std::optional<MerkleCheckpointRecord>> latest_checkpoint(
       std::string_view chat_id) override;
   StorageStatus append_checkpoint(const MerkleCheckpointRecord& ckpt) override;
+  StorageStatus append_checkpoint_key_rotation(
+      const shared::crypto::CheckpointKeyRotationCert& cert,
+      int64_t created_at_ms) override;
+  StorageResult<std::vector<shared::crypto::CheckpointKeyRotationCert>>
+  list_checkpoint_key_rotations() override;
   StorageStatus append_audit_log(const AuditLogRecord& entry) override;
   StorageResult<std::vector<AuditLogRecord>> list_audit_logs(uint32_t limit) override;
 

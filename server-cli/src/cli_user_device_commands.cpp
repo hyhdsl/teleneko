@@ -638,17 +638,29 @@ CliExitCode run_cmd_device_revoke(const DeviceRevokeOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  const int64_t now = current_utc_ms();
   server::auth::AuthenticationService auth(*store);
-  const auto st = auth.revoke_user_device(opts.user_id, opts.device_id, current_utc_ms());
+  const auto st = auth.revoke_user_device(opts.user_id, opts.device_id, now);
   if (!st.ok()) {
     err << style.err_tag() << "revoke device failed: " << st.message << "\n";
     return CliExitCode::RuntimeError;
   }
 
+  // BD-3: Immediately rotate current_epoch on all active Track A chats for this user.
+  server::track_a::TrackAChatService track_a(*store, Ed25519KeyPair::generate());
+  const auto rot = track_a.rotate_epochs_after_device_revocation(opts.user_id, opts.device_id, now);
+  const size_t rotated_chats = rot.ok() ? rot.value->size() : 0U;
+
   if (style.json_output) {
-    out << nlohmann::json{{"user_id", opts.user_id}, {"device_id", opts.device_id}, {"revoked", true}}.dump(2) << "\n";
+    out << nlohmann::json{{"user_id", opts.user_id},
+                          {"device_id", opts.device_id},
+                          {"revoked", true},
+                          {"rotated_chats", rotated_chats}}
+               .dump(2)
+        << "\n";
   } else {
-    out << style.ok_tag() << "Revoked device " << opts.device_id << " for user " << opts.user_id << "\n";
+    out << style.ok_tag() << "Revoked device " << opts.device_id << " for user " << opts.user_id
+        << " (rotated " << rotated_chats << " active chat(s))\n";
   }
   return CliExitCode::Ok;
 }

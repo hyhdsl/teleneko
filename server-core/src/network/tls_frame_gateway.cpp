@@ -657,6 +657,16 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       }
       const auto& ckpt_pub = track_a_.checkpoint_public_key();
       resp.set_server_checkpoint_ed25519_pub(ckpt_pub.data(), ckpt_pub.size());
+      if (const auto rots = store_.list_checkpoint_key_rotations(); rots.ok()) {
+        for (const auto& cert : *rots.value) {
+          auto* rpb = resp.add_checkpoint_key_rotations();
+          rpb->set_key_version(cert.key_version);
+          rpb->set_old_ed25519_pub(cert.old_ed25519_pub.data(), cert.old_ed25519_pub.size());
+          rpb->set_new_ed25519_pub(cert.new_ed25519_pub.data(), cert.new_ed25519_pub.size());
+          rpb->set_valid_from_ms(cert.valid_from_ms);
+          rpb->set_signed_by_old_key(cert.signed_by_old_key.data(), cert.signed_by_old_key.size());
+        }
+      }
       resp.set_session_resume_token(
           auth_svc_.issue_resume_token(principal_.principal_id, principal_.device_id, now));
       std::string wire;
@@ -876,6 +886,16 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       }
       const auto& ckpt_pub = track_a_.checkpoint_public_key();
       resp.set_server_checkpoint_ed25519_pub(ckpt_pub.data(), ckpt_pub.size());
+      if (const auto rots = store_.list_checkpoint_key_rotations(); rots.ok()) {
+        for (const auto& cert : *rots.value) {
+          auto* rpb = resp.add_checkpoint_key_rotations();
+          rpb->set_key_version(cert.key_version);
+          rpb->set_old_ed25519_pub(cert.old_ed25519_pub.data(), cert.old_ed25519_pub.size());
+          rpb->set_new_ed25519_pub(cert.new_ed25519_pub.data(), cert.new_ed25519_pub.size());
+          rpb->set_valid_from_ms(cert.valid_from_ms);
+          rpb->set_signed_by_old_key(cert.signed_by_old_key.data(), cert.signed_by_old_key.size());
+        }
+      }
       resp.set_session_resume_token(
           auth_svc_.issue_resume_token(principal_.principal_id, principal_.device_id, now));
       std::string wire;
@@ -939,6 +959,41 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
           queue_write_on_strand(
               pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
           break;
+        }
+        // BD-1: Re-verify active user status & unrevoked device on every dispatched frame so
+        // offline CLI `user set-status --status disabled` or `device revoke` takes effect immediately.
+        if (!principal_.is_guest && !principal_.principal_id.empty()) {
+          const auto user_chk = store_.find_user_by_id(principal_.principal_id);
+          if (!user_chk.ok() || user_chk.value->status != "active") {
+            auth_svc_.revoke_resume_tokens_for_user(principal_.principal_id);
+            const auto err = TrackIsolationRouter::make_error(
+                ProtocolErrorCode::Forbidden, "user account disabled or locked", true,
+                hdr.request_id);
+            queue_write_on_strand(
+                pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
+            break;
+          }
+          if (!principal_.device_id.empty()) {
+            const auto active_devs = store_.list_active_devices(principal_.principal_id);
+            bool dev_still_active = false;
+            if (active_devs.ok()) {
+              for (const auto& d : *active_devs.value) {
+                if (d.device_id == principal_.device_id) {
+                  dev_still_active = true;
+                  break;
+                }
+              }
+            }
+            if (!dev_still_active) {
+              auth_svc_.revoke_resume_tokens_for_device(principal_.device_id);
+              const auto err = TrackIsolationRouter::make_error(
+                  ProtocolErrorCode::DeviceRevoked, "device has been revoked", true,
+                  hdr.request_id);
+              queue_write_on_strand(
+                  pack_wire_frame(err.track, err.msg_type, 0, err.payload, hdr.request_id));
+              break;
+            }
+          }
         }
         // Enforce per-principal burst rate limit on Track A message sends and emoji reactions.
         if (msg_rate_limiter_ &&
@@ -1248,6 +1303,36 @@ uint16_t TlsFrameGateway::bound_port() const { return acceptor_.local_endpoint()
 
 size_t TlsFrameGateway::active_connection_count() const noexcept {
   return active_connections_ ? active_connections_->load(std::memory_order_relaxed) : 0;
+}
+
+size_t TlsFrameGateway::invalidate_sessions(std::string_view user_id, std::string_view device_id) {
+  if (!device_id.empty()) {
+    auth_svc_.revoke_resume_tokens_for_device(device_id);
+  } else if (!user_id.empty()) {
+    auth_svc_.revoke_resume_tokens_for_user(user_id);
+  }
+  auto reg = std::static_pointer_cast<OnlineSessionRegistry>(session_registry_);
+  if (!reg) {
+    return 0U;
+  }
+  std::vector<std::shared_ptr<TlsClientSession>> targets;
+  if (!device_id.empty() && !user_id.empty()) {
+    targets = reg->collect_for_device(user_id, device_id);
+  } else if (!user_id.empty()) {
+    targets = reg->collect_for_user_excluding(user_id, nullptr);
+  } else if (!device_id.empty()) {
+    const auto all_users = store_.list_users(10000U);
+    if (all_users.ok()) {
+      for (const auto& u : *all_users.value) {
+        auto matched = reg->collect_for_device(u.user_id, device_id);
+        targets.insert(targets.end(), matched.begin(), matched.end());
+      }
+    }
+  }
+  for (const auto& sess : targets) {
+    sess->force_disconnect();
+  }
+  return targets.size();
 }
 
 asio::awaitable<void> TlsFrameGateway::accept_loop() {

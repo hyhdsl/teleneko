@@ -15,6 +15,8 @@ add_library(teleneko_shared STATIC
   src/crypto/merkle_hash_tree.cpp
   src/crypto/totp_authenticator.cpp
   src/crypto/gpg_detached_signer.cpp
+  src/crypto/encrypted_announcement.cpp
+  src/crypto/checkpoint_key_rotation.cpp
 )
 
 target_include_directories(teleneko_shared PUBLIC
