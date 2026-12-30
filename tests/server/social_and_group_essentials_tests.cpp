@@ -29,6 +29,7 @@
 #include "teleneko/server/network/tls_frame_gateway.hpp"
 #include "teleneko/server/network/track_isolation_router.hpp"
 #include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
+#include "teleneko/server/track_a/cas_media_storage.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 #include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
@@ -1030,6 +1031,406 @@ TEST(GatewayLimitsAndMessageRateLimitE2E, EnforcesConnectionCapAndReactionBurstL
   }
 
   c1.stop();
+}
+
+TEST(Batch1BoundaryTests, BD10AndBD7FiveTierRbacMatrixSingleOwnerAndRecallCleanup) {
+  TempDirGuard tmp("teleneko_bd10_bd7");
+  SqliteTrackAStore store((tmp.dir / "track_a.db").string());
+  ASSERT_TRUE(store.apply_migrations(load_sqlite_schema()).ok());
+
+  const auto tak_kp = X25519KeyPair::generate();
+  const int64_t t0 = 1'760'500'000'000LL;
+  ServerPolicyRecord pol;
+  pol.guest_enabled = true;
+  pol.guest_ttl_sec = 3600;
+  pol.default_retention_days = 90;
+  pol.max_retention_days = 365;
+  pol.active_audit_key_version = 1;
+  pol.active_tak_pub = tak_kp.public_key;
+  pol.updated_at_ms = t0;
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+
+  AuthenticationService auth(store);
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+
+  auto make_user = [&](const std::string& uname) {
+    auto kp = Ed25519KeyPair::generate();
+    const auto dh = X25519KeyPair::generate();
+    UserRecord u;
+    u.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+    u.username = uname;
+    u.password_hash = *TotpAuthenticator::hash_secret_argon2id("Pass#2026");
+    u.identity_ed25519_pub = kp.public_key;
+    u.status = "active";
+    u.created_at_ms = t0;
+    EXPECT_TRUE(store.create_user(u).ok());
+    const auto res = auth.authenticate_user(uname, "Pass#2026", "", "", "dev",
+                                            kp.public_key, dh.public_key, t0);
+    EXPECT_TRUE(res.ok());
+    return std::tuple<std::string, std::string, Ed25519KeyPair>(
+        u.user_id, res.value->device_id, std::move(kp));
+  };
+
+  const auto [owner_id, owner_dev, owner_kp] = make_user("b1_owner");
+  const auto [admin1_id, admin1_dev, admin1_kp] = make_user("b1_admin1");
+  const auto [admin2_id, admin2_dev, admin2_kp] = make_user("b1_admin2");
+  const auto [mod1_id, mod1_dev, mod1_kp] = make_user("b1_mod1");
+  const auto [mod2_id, mod2_dev, mod2_kp] = make_user("b1_mod2");
+  const auto [mem_id, mem_dev, mem_kp] = make_user("b1_member");
+  const auto [custom_id, custom_dev, custom_kp] = make_user("b1_custom");
+
+  const auto grp = track_a.create_chat_online(
+      owner_id, "group", "RBAC Matrix Room",
+      {admin1_id, admin2_id, mod1_id, mod2_id, mem_id, custom_id}, t0);
+  ASSERT_TRUE(grp.ok());
+  const std::string cid = grp.value->chat.chat_id;
+
+  ASSERT_TRUE(track_a.set_member_role(cid, owner_id, admin1_id, ChatRole::Admin, t0).ok());
+  ASSERT_TRUE(track_a.set_member_role(cid, owner_id, admin2_id, ChatRole::Admin, t0).ok());
+  ASSERT_TRUE(track_a.set_member_role(cid, owner_id, mod1_id, ChatRole::Moderator, t0).ok());
+  ASSERT_TRUE(track_a.set_member_role(cid, owner_id, mod2_id, ChatRole::Moderator, t0).ok());
+
+  // 1. Single-Owner invariant: set_member_role & invite_member NEVER create a 2nd Owner.
+  EXPECT_EQ(track_a.set_member_role(cid, owner_id, admin1_id, ChatRole::Owner, t0).status.code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.invite_member(cid, owner_id, mem_id, ChatRole::Owner, t0).status.code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.leave_chat_and_rotate_epoch(cid, owner_id, t0).status.code,
+            ProtocolErrorCode::Forbidden);
+
+  // 2. Dedicated permission bits (zero cross-borrowing):
+  // 2a. Custom member holding ONLY UpdateAnnouncement cannot rename or change slow_mode/retention.
+  {
+    ChatMemberRecord cm;
+    cm.chat_id = cid;
+    cm.principal_id = custom_id;
+    cm.role = ChatRole::Member;
+    cm.permission_mask =
+        to_mask(PermissionBit::SendMessage) | to_mask(PermissionBit::UpdateAnnouncement);
+    cm.joined_epoch = 1;
+    cm.join_state = "active";
+    cm.updated_at_ms = t0;
+    ASSERT_TRUE(store.upsert_chat_member(cm).ok());
+
+    EXPECT_TRUE(track_a.set_announcement(cid, custom_id, "", {1, 2, 3}, {}, t0).ok());
+    EXPECT_EQ(track_a.rename_chat(cid, custom_id, "Hijacked Title", t0).code,
+              ProtocolErrorCode::Forbidden);
+    EXPECT_EQ(track_a.set_chat_slow_mode(cid, custom_id, 5, t0).code,
+              ProtocolErrorCode::Forbidden);
+    ChatPolicyPatch p_slow;
+    p_slow.slow_mode_max_msgs_per_min = 5;
+    EXPECT_EQ(track_a.update_chat_policy(cid, custom_id, p_slow, t0).status.code,
+              ProtocolErrorCode::Forbidden);
+    ChatPolicyPatch p_ret;
+    p_ret.retention_days_override = 30;
+    EXPECT_EQ(track_a.update_chat_policy(cid, custom_id, p_ret, t0).status.code,
+              ProtocolErrorCode::Forbidden);
+    // Missing UploadMedia bit blocks media upload authorization.
+    EXPECT_EQ(track_a.authorize_media_upload(cid, custom_id, t0).status.code,
+              ProtocolErrorCode::Forbidden);
+  }
+  // 2b. Custom member holding ONLY ManageRetentionOverride can edit retention but NOT slow_mode.
+  {
+    ChatMemberRecord cm;
+    cm.chat_id = cid;
+    cm.principal_id = custom_id;
+    cm.role = ChatRole::Member;
+    cm.permission_mask =
+        to_mask(PermissionBit::SendMessage) | to_mask(PermissionBit::ManageRetentionOverride);
+    cm.joined_epoch = 1;
+    cm.join_state = "active";
+    cm.updated_at_ms = t0;
+    ASSERT_TRUE(store.upsert_chat_member(cm).ok());
+
+    ChatPolicyPatch p_ret;
+    p_ret.retention_days_override = 30;
+    EXPECT_TRUE(track_a.update_chat_policy(cid, custom_id, p_ret, t0).ok());
+    ChatPolicyPatch p_slow;
+    p_slow.slow_mode_max_msgs_per_min = 5;
+    EXPECT_EQ(track_a.update_chat_policy(cid, custom_id, p_slow, t0).status.code,
+              ProtocolErrorCode::Forbidden);
+  }
+  // 2c. Custom member holding ONLY MuteMembers (no KickMembers) can mute lower-rank but NOT kick.
+  {
+    ChatMemberRecord cm;
+    cm.chat_id = cid;
+    cm.principal_id = custom_id;
+    cm.role = ChatRole::Moderator;
+    cm.permission_mask =
+        to_mask(PermissionBit::SendMessage) | to_mask(PermissionBit::MuteMembers);
+    cm.joined_epoch = 1;
+    cm.join_state = "active";
+    cm.updated_at_ms = t0;
+    ASSERT_TRUE(store.upsert_chat_member(cm).ok());
+
+    EXPECT_TRUE(track_a.mute_member(cid, custom_id, mem_id, t0 + 5000, t0).ok());
+    EXPECT_TRUE(track_a.mute_member(cid, custom_id, mem_id, 0, t0 + 1).ok());
+    EXPECT_EQ(track_a.kick_member_and_rotate_epoch(cid, custom_id, mem_id, t0 + 2).status.code,
+              ProtocolErrorCode::Forbidden);
+  }
+
+  // 3. Moderator vs Admin vs Owner matrix & strict role-rank hierarchy (BD-7 & BD-10).
+  EXPECT_EQ(track_a.set_announcement(cid, mod1_id, "", {9}, {}, t0).code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.rename_chat(cid, mod1_id, "ModTitle", t0).code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.invite_member(cid, mod1_id, mem_id, ChatRole::Member, t0).status.code,
+            ProtocolErrorCode::Forbidden);
+  ChatPolicyPatch p_mod;
+  p_mod.slow_mode_max_msgs_per_min = 2;
+  EXPECT_EQ(track_a.update_chat_policy(cid, mod1_id, p_mod, t0).status.code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.set_member_role(cid, mod1_id, mem_id, ChatRole::Moderator, t0).status.code,
+            ProtocolErrorCode::Forbidden);
+
+  // Admin cannot manage roles or transfer ownership.
+  EXPECT_EQ(track_a.set_member_role(cid, admin1_id, mem_id, ChatRole::Moderator, t0).status.code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.transfer_ownership(cid, admin1_id, mem_id, t0).code,
+            ProtocolErrorCode::Forbidden);
+
+  // Helper to send a signed Track A message on the current epoch.
+  const auto cur_chat = store.find_chat(cid);
+  ASSERT_TRUE(cur_chat.ok());
+  const uint64_t ep = cur_chat.value->current_epoch;
+  auto send_signed = [&](const std::string& sid, const std::string& sdev,
+                         const Ed25519KeyPair& kp, const std::string& body, int64_t ts) {
+    StructuredMessageContent sc;
+    sc.body = body;
+    const auto pt = *MessageContentCodec::encode(sc);
+    TrackAMessageRecord m;
+    m.message_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+    m.chat_id = cid;
+    m.sender_id = sid;
+    m.sender_device_id = sdev;
+    m.epoch = ep;
+    m.created_at_ms = ts;
+    m.ciphertext = pt;
+    m.content_nonce.assign(24, 0x01);
+    m.wrapped_dek_group.assign(48, 0x02);
+    m.group_wrap_nonce.assign(24, 0x03);
+    m.wrapped_dek_audit.assign(92, 0x04);
+    m.audit_key_version = 1;
+    const auto pre = canonical_track_a_message_payload(
+        m.chat_id, m.message_id, m.sender_id, m.sender_device_id, m.epoch, m.created_at_ms,
+        m.ciphertext, m.content_nonce, m.wrapped_dek_group, m.group_wrap_nonce,
+        m.wrapped_dek_audit, 1, {});
+    m.sig_sender = *ed25519_sign(pre, kp.secret_key);
+    const auto st = track_a.send_message(m, ts);
+    EXPECT_TRUE(st.ok()) << st.status.message;
+    return m.message_id;
+  };
+
+  const std::string owner_msg = send_signed(owner_id, owner_dev, owner_kp, "owner msg", t0 + 10);
+  const std::string admin1_msg = send_signed(admin1_id, admin1_dev, admin1_kp, "admin1 msg", t0 + 20);
+  const std::string mod1_msg = send_signed(mod1_id, mod1_dev, mod1_kp, "mod1 msg", t0 + 30);
+  const std::string mem_msg = send_signed(mem_id, mem_dev, mem_kp, "member msg", t0 + 40);
+
+  // Moderator cannot mute/kick/recall peer Moderator, Admin, or Owner.
+  EXPECT_EQ(track_a.mute_member(cid, mod1_id, mod2_id, t0 + 5000, t0 + 50).code, ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.mute_member(cid, mod1_id, admin1_id, t0 + 5000, t0 + 50).code, ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.mute_member(cid, mod1_id, owner_id, t0 + 5000, t0 + 50).code, ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.recall_message(cid, mod2_id.empty() ? mod1_msg : admin1_msg, mod1_id, 1, t0 + 50).status.code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.recall_message(cid, owner_msg, mod1_id, 1, t0 + 50).status.code,
+            ProtocolErrorCode::Forbidden);
+  // Moderator CAN recall Member's message.
+  ASSERT_TRUE(track_a.toggle_pin(cid, owner_id, mem_msg, true, t0 + 45).ok());
+  const auto pins_before = store.list_pinned_message_ids(cid);
+  ASSERT_TRUE(pins_before.ok());
+  ASSERT_EQ(pins_before.value->size(), 1U);
+  EXPECT_EQ((*pins_before.value)[0], mem_msg);
+
+  ASSERT_TRUE(track_a.recall_message(cid, mem_msg, mod1_id, 1, t0 + 55).ok());
+  // BD-7: Recall atomically unpins and freezes further pin/reaction attempts as Forbidden.
+  const auto pins_after = store.list_pinned_message_ids(cid);
+  ASSERT_TRUE(pins_after.ok());
+  EXPECT_TRUE(pins_after.value->empty());
+  EXPECT_EQ(track_a.toggle_pin(cid, owner_id, mem_msg, true, t0 + 60).code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.toggle_reaction(cid, mem_msg, owner_id, "👍", true, t0 + 61).code,
+            ProtocolErrorCode::Forbidden);
+
+  // Admin cannot mute/kick/recall peer Admin or Owner, CAN recall Moderator.
+  EXPECT_EQ(track_a.mute_member(cid, admin1_id, admin2_id, t0 + 5000, t0 + 70).code, ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.recall_message(cid, owner_msg, admin1_id, 1, t0 + 70).status.code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.recall_message(cid, admin1_msg, admin2_id, 1, t0 + 70).status.code,
+            ProtocolErrorCode::Forbidden);
+  ASSERT_TRUE(track_a.recall_message(cid, mod1_msg, admin1_id, 1, t0 + 75).ok());
+
+  // Owner CAN mute/recall Admin.
+  ASSERT_TRUE(track_a.mute_member(cid, owner_id, admin1_id, t0 + 60000, t0 + 80).ok());
+  ASSERT_TRUE(track_a.recall_message(cid, admin1_msg, owner_id, 1, t0 + 85).ok());
+
+  // Transfer ownership -> exactly 1 Owner (admin2), old owner becomes Admin and CAN now leave.
+  ASSERT_TRUE(track_a.transfer_ownership(cid, owner_id, admin2_id, t0 + 90).ok());
+  const auto members_after_tx = store.list_active_chat_members(cid);
+  ASSERT_TRUE(members_after_tx.ok());
+  size_t owner_count = 0;
+  for (const auto& m : *members_after_tx.value) {
+    if (m.role == ChatRole::Owner) {
+      ++owner_count;
+    }
+    if (m.principal_id == owner_id) {
+      EXPECT_EQ(m.role, ChatRole::Admin);
+    }
+    if (m.principal_id == admin2_id) {
+      EXPECT_EQ(m.role, ChatRole::Owner);
+    }
+  }
+  EXPECT_EQ(owner_count, 1U);
+  EXPECT_TRUE(track_a.leave_chat_and_rotate_epoch(cid, owner_id, t0 + 95).ok());
+}
+
+TEST(Batch1BoundaryTests, BD5JoinedEpochHistoryMediaCutoffAndPendingRejection) {
+  TempDirGuard tmp("teleneko_bd5");
+  SqliteTrackAStore store((tmp.dir / "track_a.db").string());
+  ASSERT_TRUE(store.apply_migrations(load_sqlite_schema()).ok());
+
+  const auto tak_kp = X25519KeyPair::generate();
+  const int64_t t0 = 1'760'600'000'000LL;
+  ServerPolicyRecord pol;
+  pol.guest_enabled = true;
+  pol.guest_ttl_sec = 3600;
+  pol.default_retention_days = 90;
+  pol.max_retention_days = 365;
+  pol.active_audit_key_version = 1;
+  pol.active_tak_pub = tak_kp.public_key;
+  pol.updated_at_ms = t0;
+  ASSERT_TRUE(store.upsert_policy(pol).ok());
+
+  AuthenticationService auth(store);
+  TrackAChatService track_a(store, Ed25519KeyPair::generate());
+  CasMediaStorage cas(tmp.dir / "media", store);
+
+  auto make_user = [&](const std::string& uname) {
+    auto kp = Ed25519KeyPair::generate();
+    const auto dh = X25519KeyPair::generate();
+    UserRecord u;
+    u.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+    u.username = uname;
+    u.password_hash = *TotpAuthenticator::hash_secret_argon2id("Pass#2026");
+    u.identity_ed25519_pub = kp.public_key;
+    u.status = "active";
+    u.created_at_ms = t0;
+    EXPECT_TRUE(store.create_user(u).ok());
+    const auto res = auth.authenticate_user(uname, "Pass#2026", "", "", "dev",
+                                            kp.public_key, dh.public_key, t0);
+    EXPECT_TRUE(res.ok());
+    return std::tuple<std::string, std::string, Ed25519KeyPair>(
+        u.user_id, res.value->device_id, std::move(kp));
+  };
+
+  const auto [alice_id, alice_dev, alice_kp] = make_user("bd5_alice");
+  const auto [bob_id, bob_dev, bob_kp] = make_user("bd5_bob");
+  const auto [carol_id, carol_dev, carol_kp] = make_user("bd5_carol");
+
+  const auto grp = track_a.create_chat_online(alice_id, "group", "Epoch Cutoff Room", {}, t0);
+  ASSERT_TRUE(grp.ok());
+  const std::string cid = grp.value->chat.chat_id;
+
+  // 1. Dead `pending` join_state MUST be rejected at storage layer.
+  {
+    ChatMemberRecord pending_rec;
+    pending_rec.chat_id = cid;
+    pending_rec.principal_id = bob_id;
+    pending_rec.role = ChatRole::Member;
+    pending_rec.permission_mask = default_permission_mask(ChatRole::Member);
+    pending_rec.joined_epoch = 1;
+    pending_rec.join_state = "pending";
+    pending_rec.updated_at_ms = t0;
+    EXPECT_EQ(store.upsert_chat_member(pending_rec).code, ProtocolErrorCode::InvalidIdentifier);
+  }
+
+  auto post_msg = [&](const std::string& target_cid, uint64_t epoch, int64_t ts,
+                      const std::vector<std::string>& media_refs) {
+    TrackAMessageRecord m;
+    m.message_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+    m.chat_id = target_cid;
+    m.sender_id = alice_id;
+    m.sender_device_id = alice_dev;
+    m.epoch = epoch;
+    m.created_at_ms = ts;
+    m.ciphertext = {'m', 's', 'g'};
+    m.content_nonce.assign(24, 0x01);
+    m.wrapped_dek_group.assign(48, 0x02);
+    m.group_wrap_nonce.assign(24, 0x03);
+    m.wrapped_dek_audit.assign(92, 0x04);
+    m.audit_key_version = 1;
+    m.media_sha256_refs = media_refs;
+    const auto pre = canonical_track_a_message_payload(
+        m.chat_id, m.message_id, m.sender_id, m.sender_device_id, m.epoch, m.created_at_ms,
+        m.ciphertext, m.content_nonce, m.wrapped_dek_group, m.group_wrap_nonce,
+        m.wrapped_dek_audit, 1, media_refs);
+    m.sig_sender = *ed25519_sign(pre, alice_kp.secret_key);
+    ASSERT_TRUE(track_a.send_message(m, ts).ok());
+  };
+
+  // 2. Epoch 1: Alice sends 5 messages, including one with CAS media blob sha_e1.
+  const std::vector<uint8_t> blob1{'e', 'p', 'o', 'c', 'h', '1', 'b', 'l', 'o', 'b'};
+  const auto b1 = cas.store_encrypted_blob(blob1, "application/octet-stream", t0 + 10);
+  ASSERT_TRUE(b1.ok());
+  post_msg(cid, 1, t0 + 10, {b1.value->sha256_hex});
+  for (int i = 1; i < 5; ++i) {
+    post_msg(cid, 1, t0 + 10 + i, {});
+  }
+
+  // 3. Invite Bob -> epoch rotates to 2, Bob's DB joined_epoch == 2.
+  const auto inv = track_a.invite_member(cid, alice_id, bob_id, ChatRole::Member, t0 + 100);
+  ASSERT_TRUE(inv.ok());
+  const auto bob_rec = store.find_chat_member(cid, bob_id);
+  ASSERT_TRUE(bob_rec.ok());
+  EXPECT_EQ(bob_rec.value->joined_epoch, 2U);
+
+  // 4. Epoch 2: Alice sends 3 messages, including one with CAS media blob sha_e2.
+  const std::vector<uint8_t> blob2{'e', 'p', 'o', 'c', 'h', '2', 'b', 'l', 'o', 'b'};
+  const auto b2 = cas.store_encrypted_blob(blob2, "application/octet-stream", t0 + 200);
+  ASSERT_TRUE(b2.ok());
+  post_msg(cid, 2, t0 + 200, {b2.value->sha256_hex});
+  post_msg(cid, 2, t0 + 201, {});
+  post_msg(cid, 2, t0 + 202, {});
+
+  // 5. Bob syncs forward (after=0) & reverse (before=UINT64_MAX): strictly sees ONLY the 3 epoch-2 msgs.
+  const auto fwd = track_a.sync_messages(cid, bob_id, 0, 50, t0 + 300);
+  ASSERT_TRUE(fwd.ok());
+  ASSERT_EQ(fwd.value->items.size(), 3U);
+  for (const auto& item : fwd.value->items) {
+    EXPECT_GE(item.message.epoch, 2U);
+  }
+  const auto rev = track_a.sync_messages(
+      cid, bob_id, 0, 50, t0 + 300, std::numeric_limits<uint64_t>::max());
+  ASSERT_TRUE(rev.ok());
+  ASSERT_EQ(rev.value->items.size(), 3U);
+  for (const auto& item : rev.value->items) {
+    EXPECT_GE(item.message.epoch, 2U);
+  }
+
+  // 6. Bob CANNOT download epoch-1 media (Forbidden), CAN download epoch-2 media (Ok).
+  uint64_t bob_min_ep = 0;
+  const auto bob_cutoff = track_a.authorize_active_member_and_cutoff(
+      cid, bob_id, t0 + 300, &bob_min_ep);
+  ASSERT_TRUE(bob_cutoff.ok());
+  EXPECT_EQ(bob_min_ep, 2U);
+  EXPECT_EQ(cas.load_authorized_blob(cid, b1.value->sha256_hex, *bob_cutoff.value, bob_min_ep)
+                .status.code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_TRUE(
+      cas.load_authorized_blob(cid, b2.value->sha256_hex, *bob_cutoff.value, bob_min_ep).ok());
+
+  // 7. Public channel with explicit allow_history_for_new_members=true allows epoch-1 sync.
+  const auto pub = track_a.create_chat_online(alice_id, "public_channel", "Open Archive", {}, t0 + 400);
+  ASSERT_TRUE(pub.ok());
+  const std::string pub_id = pub.value->chat.chat_id;
+  ChatPolicyPatch allow_hist;
+  allow_hist.extra_policy_json = R"({"allow_history_for_new_members":true})";
+  ASSERT_TRUE(track_a.update_chat_policy(pub_id, alice_id, allow_hist, t0 + 410).ok());
+  post_msg(pub_id, 1, t0 + 420, {});
+  ASSERT_TRUE(track_a.join_public_chat(pub_id, carol_id, false, t0 + 430).ok());
+  const auto carol_sync = track_a.sync_messages(pub_id, carol_id, 0, 50, t0 + 440);
+  ASSERT_TRUE(carol_sync.ok());
+  ASSERT_EQ(carol_sync.value->items.size(), 1U);
+  EXPECT_EQ(carol_sync.value->items[0].message.epoch, 1U);
 }
 
 }  // namespace

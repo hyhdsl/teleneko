@@ -54,15 +54,60 @@ TEST(PrefixedUuidV7Test, RejectsMalformedAndWrongVersionIds) {
 
 TEST(RbacTest, GuestsCannotObtainAdminRolesOrPermissions) {
   EXPECT_TRUE(is_role_allowed_for_principal(EntityPrefix::Guest, ChatRole::Guest));
+  EXPECT_FALSE(is_role_allowed_for_principal(EntityPrefix::Guest, ChatRole::Member));
   EXPECT_FALSE(is_role_allowed_for_principal(EntityPrefix::Guest, ChatRole::Moderator));
   EXPECT_FALSE(is_role_allowed_for_principal(EntityPrefix::Guest, ChatRole::Admin));
   EXPECT_FALSE(is_role_allowed_for_principal(EntityPrefix::Guest, ChatRole::Owner));
 
+  // Strict BD-10 guest permission ceiling: Guest retains SendMessage ONLY (never UploadMedia).
+  EXPECT_EQ(sanitize_permissions_for_principal(EntityPrefix::Guest, ~0ULL),
+            to_mask(PermissionBit::SendMessage));
   const uint64_t sanitized = sanitize_permissions_for_principal(
       EntityPrefix::Guest, default_permission_mask(ChatRole::Owner));
+  EXPECT_FALSE(has_permission(sanitized, PermissionBit::UploadMedia));
   EXPECT_FALSE(has_permission(sanitized, PermissionBit::RecallAnyMessage));
   EXPECT_FALSE(has_permission(sanitized, PermissionBit::ManageRoles));
+  EXPECT_FALSE(has_permission(sanitized, PermissionBit::ArchiveChat));
   EXPECT_TRUE(has_permission(sanitized, PermissionBit::SendMessage));
+
+  // Verify strict 5-tier rank ordering and dedicated permission bit assignments.
+  EXPECT_LT(role_rank(ChatRole::Guest), role_rank(ChatRole::Member));
+  EXPECT_LT(role_rank(ChatRole::Member), role_rank(ChatRole::Moderator));
+  EXPECT_LT(role_rank(ChatRole::Moderator), role_rank(ChatRole::Admin));
+  EXPECT_LT(role_rank(ChatRole::Admin), role_rank(ChatRole::Owner));
+
+  const uint64_t m_guest = default_permission_mask(ChatRole::Guest);
+  const uint64_t m_member = default_permission_mask(ChatRole::Member);
+  const uint64_t m_mod = default_permission_mask(ChatRole::Moderator);
+  const uint64_t m_admin = default_permission_mask(ChatRole::Admin);
+  const uint64_t m_owner = default_permission_mask(ChatRole::Owner);
+
+  EXPECT_FALSE(has_permission(m_guest, PermissionBit::UploadMedia));
+  EXPECT_TRUE(has_permission(m_member, PermissionBit::UploadMedia));
+  EXPECT_FALSE(has_permission(m_member, PermissionBit::MuteMembers));
+
+  EXPECT_TRUE(has_permission(m_mod, PermissionBit::MuteMembers));
+  EXPECT_TRUE(has_permission(m_mod, PermissionBit::KickMembers));
+  EXPECT_TRUE(has_permission(m_mod, PermissionBit::RecallAnyMessage));
+  EXPECT_TRUE(has_permission(m_mod, PermissionBit::PinMessage));
+  EXPECT_FALSE(has_permission(m_mod, PermissionBit::UpdateAnnouncement));
+  EXPECT_FALSE(has_permission(m_mod, PermissionBit::ManageChatProfile));
+  EXPECT_FALSE(has_permission(m_mod, PermissionBit::ManageChatPolicy));
+  EXPECT_FALSE(has_permission(m_mod, PermissionBit::ManageRetentionOverride));
+  EXPECT_FALSE(has_permission(m_mod, PermissionBit::InviteMembers));
+  EXPECT_FALSE(has_permission(m_mod, PermissionBit::TriggerAuditReview));
+
+  EXPECT_TRUE(has_permission(m_admin, PermissionBit::UpdateAnnouncement));
+  EXPECT_TRUE(has_permission(m_admin, PermissionBit::ManageChatProfile));
+  EXPECT_TRUE(has_permission(m_admin, PermissionBit::ManageChatPolicy));
+  EXPECT_TRUE(has_permission(m_admin, PermissionBit::ManageRetentionOverride));
+  EXPECT_TRUE(has_permission(m_admin, PermissionBit::InviteMembers));
+  EXPECT_TRUE(has_permission(m_admin, PermissionBit::TriggerAuditReview));
+  EXPECT_FALSE(has_permission(m_admin, PermissionBit::ManageRoles));
+  EXPECT_FALSE(has_permission(m_admin, PermissionBit::ArchiveChat));
+
+  EXPECT_TRUE(has_permission(m_owner, PermissionBit::ManageRoles));
+  EXPECT_TRUE(has_permission(m_owner, PermissionBit::ArchiveChat));
 }
 
 TEST(BinaryFrameHeaderTest, EncodeDecodeAndCrossTrackIsolation) {

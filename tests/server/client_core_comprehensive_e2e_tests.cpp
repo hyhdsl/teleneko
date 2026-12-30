@@ -31,6 +31,7 @@
 #include "teleneko/server/network/track_isolation_router.hpp"
 #include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
 #include "teleneko/server/track_a/cas_media_storage.hpp"
+#include "teleneko/server/track_a/maintenance_runner.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 #include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
@@ -825,10 +826,11 @@ TEST(ClientCoreComprehensiveE2E, SecurityHardeningDirectBypassInviteEpochKickHie
   ASSERT_TRUE(alice.send_track_a_message(gid, post_msg).ok);
   ASSERT_TRUE(bob.sync_chat_incremental(gid, 0).ok);
   const auto bob_msgs = bob.get_chat_messages(gid);
-  ASSERT_EQ(bob_msgs.size(), 2U);
-  EXPECT_FALSE(bob_msgs[0].decrypted_ok);  // Backward secrecy: epoch 1 not decryptable by Bob.
-  EXPECT_TRUE(bob_msgs[1].decrypted_ok);   // Invited Bob immediately decrypts epoch 2!
-  EXPECT_EQ(bob_msgs[1].content.body, "hello bob on epoch 2");
+  // BD-5: Strict pre-join epoch cutoff hides epoch-1 messages so Bob receives ONLY epoch 2.
+  ASSERT_EQ(bob_msgs.size(), 1U);
+  EXPECT_EQ(bob_msgs[0].epoch, 2U);
+  EXPECT_TRUE(bob_msgs[0].decrypted_ok);   // Invited Bob immediately decrypts epoch 2!
+  EXPECT_EQ(bob_msgs[0].content.body, "hello bob on epoch 2");
 
   // Bob can also immediately send a message in the group he was just invited to.
   StructuredMessageContent bob_reply;
@@ -1146,6 +1148,143 @@ TEST(ClientCoreComprehensiveE2E, ClientDrivenEpochKeySealingMultiDeviceSyncAndGu
   bad_pin_cfg.auto_reconnect = false;
   ClientAppEngine bad_pin_client(bad_pin_cfg);
   EXPECT_FALSE(bad_pin_client.connect(std::chrono::milliseconds(1500)).ok);
+}
+
+TEST(ClientCoreComprehensiveE2E, BD8BlockPresenceDeviceMaskingAndMerkleParity) {
+  LiveTestServer srv("teleneko_bd8_block_presence");
+  const std::string alice_id = srv.seed_user("bd8_alice", "Pass#1234");
+  const std::string bob_id = srv.seed_user("bd8_bob", "Pass#1234");
+
+  ClientAppEngine alice(srv.make_client_cfg());
+  ClientAppEngine bob(srv.make_client_cfg());
+  ASSERT_TRUE(alice.connect().ok);
+  ASSERT_TRUE(bob.connect().ok);
+  ASSERT_TRUE(alice.login("bd8_alice", "Pass#1234", "", "alice-pc").ok);
+  const auto bob_auth = bob.login("bd8_bob", "Pass#1234", "", "bob-pc");
+  ASSERT_TRUE(bob_auth.ok);
+
+  // Create shared group and seal a checkpoint so Merkle parity can be verified after blocking.
+  const auto grp = alice.create_chat("group", "SharedMerkleGroup", {bob_id});
+  ASSERT_TRUE(grp.ok);
+  const std::string gid = *grp.value;
+  ASSERT_TRUE(bob.refresh_chats().ok);
+
+  StructuredMessageContent m1;
+  m1.body = "hello shared group";
+  const auto s1 = alice.send_track_a_message(gid, m1);
+  ASSERT_TRUE(s1.ok);
+  TrackAMaintenanceRunner maint(srv.store, srv.track_a, srv.cas);
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+  const auto rep = maint.run_once(now_ms);
+  EXPECT_GE(rep.checkpoints_created, 1U);
+
+  // Before block: Bob sees Alice online and non-zero last_seen_ms.
+  const auto pres_before = bob.query_presence({alice_id});
+  ASSERT_TRUE(pres_before.ok);
+  ASSERT_EQ(pres_before.value->count(alice_id), 1U);
+  EXPECT_EQ(pres_before.value->at(alice_id), "online");
+  const auto devs_before = bob.lookup_user_devices(alice_id, "");
+  ASSERT_TRUE(devs_before.ok);
+  ASSERT_FALSE(devs_before.value->devices.empty());
+  EXPECT_TRUE(devs_before.value->devices[0].is_online);
+  EXPECT_GT(devs_before.value->devices[0].last_seen_ms, 0);
+
+  // Alice blocks Bob -> Bob MUST see Presence="offline", device is_online=false & last_seen_ms=0.
+  ASSERT_TRUE(alice.block_user("block", bob_id).ok);
+  const auto pres_after = bob.query_presence({alice_id});
+  ASSERT_TRUE(pres_after.ok);
+  ASSERT_EQ(pres_after.value->count(alice_id), 1U);
+  EXPECT_EQ(pres_after.value->at(alice_id), "offline");
+
+  const auto devs_after = bob.lookup_user_devices(alice_id, "");
+  ASSERT_TRUE(devs_after.ok);
+  ASSERT_FALSE(devs_after.value->devices.empty());
+  EXPECT_FALSE(devs_after.value->devices[0].is_online);
+  EXPECT_EQ(devs_after.value->devices[0].last_seen_ms, 0);
+
+  // Blocked peer cannot initiate Track A DM, Track B session, or invite Alice into a new group.
+  EXPECT_EQ(bob.create_chat("direct", "BlockedDM", {alice_id}).code, ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(bob.initiate_track_b_session(alice_id, devs_after.value->devices[0].device_id).code,
+            ProtocolErrorCode::Forbidden);
+  const auto bob_grp = bob.create_chat("group", "BobPrivate", {});
+  ASSERT_TRUE(bob_grp.ok);
+  EXPECT_EQ(bob.invite_member(*bob_grp.value, alice_id, "member").code,
+            ProtocolErrorCode::Forbidden);
+
+  // Shared group Merkle checkpoint verification MUST still succeed for both Alice and Bob.
+  const auto a_ckpt = alice.verify_chat_checkpoint(gid);
+  const auto b_ckpt = bob.verify_chat_checkpoint(gid);
+  ASSERT_TRUE(a_ckpt.ok) << a_ckpt.error;
+  ASSERT_TRUE(b_ckpt.ok) << b_ckpt.error;
+  EXPECT_EQ(a_ckpt.value->checkpoint_seq, b_ckpt.value->checkpoint_seq);
+  EXPECT_EQ(a_ckpt.value->merkle_root, b_ckpt.value->merkle_root);
+}
+
+TEST(ClientCoreComprehensiveE2E, BD2GuestLeaseHardExpiryZeroGraceAndMaintenancePrune) {
+  LiveTestServer srv("teleneko_bd2_guest_expiry");
+  // Enable guests with a strict 1-second TTL.
+  auto pol = srv.store.get_policy();
+  ASSERT_TRUE(pol.ok());
+  pol.value->guest_enabled = true;
+  pol.value->guest_ttl_sec = 1;
+  ASSERT_TRUE(srv.store.upsert_policy(*pol.value).ok());
+
+  const std::string alice_id = srv.seed_user("bd2_alice", "Pass#1234");
+  ClientAppEngine alice(srv.make_client_cfg());
+  ASSERT_TRUE(alice.connect().ok);
+  ASSERT_TRUE(alice.login("bd2_alice", "Pass#1234", "", "alice-pc").ok);
+
+  const auto pub = alice.create_chat("public_channel", "GuestExpiryLobby", {});
+  ASSERT_TRUE(pub.ok);
+  const std::string pub_id = *pub.value;
+
+  auto guest_cfg = srv.make_client_cfg();
+  guest_cfg.auto_reconnect = false;
+  ClientAppEngine guest(guest_cfg);
+  ASSERT_TRUE(guest.connect().ok);
+  const auto lease = guest.login_as_guest("short-lived-guest");
+  ASSERT_TRUE(lease.ok) << lease.error;
+  const std::string guest_id = lease.value->user_id;
+
+  // Before expiry (~0.1s): guest joins public channel and sends a message -> MUST succeed.
+  ASSERT_TRUE(guest.join_public_chat(pub_id).ok);
+  StructuredMessageContent pre_exp;
+  pre_exp.body = "guest message before expiry";
+  ASSERT_TRUE(guest.send_track_a_message(pub_id, pre_exp).ok);
+  const size_t guest_msgs_before_expiry = guest.get_chat_messages(pub_id).size();
+
+  // Wait past the 1-second TTL -> server MUST hard-evict guest immediately (zero grace period).
+  std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+
+  // Alice sends a message after guest lease expired -> guest MUST receive 0 pushes.
+  StructuredMessageContent after_exp_alice;
+  after_exp_alice.body = "alice broadcast after guest expiry";
+  ASSERT_TRUE(alice.send_track_a_message(pub_id, after_exp_alice).ok);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_EQ(guest.get_chat_messages(pub_id).size(), guest_msgs_before_expiry);
+
+  // Guest attempts to send a frame on the same session -> MUST fail and be disconnected.
+  StructuredMessageContent post_exp_guest;
+  post_exp_guest.body = "should be rejected after expiry";
+  const auto post_res =
+      guest.send_track_a_message(pub_id, post_exp_guest, std::chrono::milliseconds(1000));
+  EXPECT_FALSE(post_res.ok);
+  EXPECT_FALSE(guest.snapshot().connected);
+
+  // Maintenance runner purges expired guest leases and transitions active membership to `left`.
+  TrackAMaintenanceRunner maint(srv.store, srv.track_a, srv.cas);
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+  const auto rep = maint.run_once(now_ms + 2000LL);
+  EXPECT_GE(rep.pruned_guest_leases, 1U);
+  EXPECT_EQ(srv.store.find_valid_guest(guest_id, now_ms + 2000LL).status.code,
+            ProtocolErrorCode::GuestLeaseExpired);
+  const auto gm = srv.store.find_chat_member(pub_id, guest_id);
+  ASSERT_TRUE(gm.ok());
+  EXPECT_EQ(gm.value->join_state, "left");
 }
 
 }  // namespace
