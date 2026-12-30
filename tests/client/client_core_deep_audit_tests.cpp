@@ -364,6 +364,10 @@ TEST(ClientCoreDeepAudit, LocalMessageSearchIndexExhaustiveAndIsolation) {
   EXPECT_EQ(listed.front().chat_seq, 2U);
   EXPECT_EQ(listed.back().chat_seq, 4U);
 
+  // Evicted seq 1 must also be removed from the O(1) message_id index.
+  EXPECT_FALSE(idx.find_message(cid1, mids[0]).has_value());
+  EXPECT_TRUE(idx.find_message(cid1, mids[1]).has_value());
+
   // Search matches body, attachment filename, and forward_origin hint case-insensitively.
   EXPECT_EQ(idx.search("quarterly_report").size(), 1U);
   EXPECT_EQ(idx.search("captainneko").size(), 1U);
@@ -383,8 +387,10 @@ TEST(ClientCoreDeepAudit, LocalMessageSearchIndexExhaustiveAndIsolation) {
   ASSERT_TRUE(f2.has_value());
   EXPECT_TRUE(f2->reactions.empty());
 
-  // Recall seq 2 -> wipes seq 2 content/reactions AND masks reply_quote on seq 4.
+  // Recall seq 2 -> wipes seq 2 content/reactions/search blob AND masks reply_quote on seq 4.
   EXPECT_TRUE(idx.mark_recalled(cid1, mids[1]));
+  EXPECT_TRUE(idx.search("number 2").empty());
+  EXPECT_EQ(idx.search("quarterly_report").size(), 1U);
   f2 = idx.find_message(cid1, mids[1]);
   ASSERT_TRUE(f2.has_value());
   EXPECT_TRUE(f2->is_recalled);

@@ -145,7 +145,8 @@ std::vector<shared::crypto::AuditorPublicKey> deserialize_auditors_json(std::str
 
 SqliteTrackAStore::SqliteTrackAStore(const std::string& db_path) {
   // Open with FULLMUTEX for defensive thread safety alongside mutex_, then enable
-  // foreign keys, WAL concurrency, and a 5s busy timeout.
+  // foreign keys, WAL concurrency, NORMAL synchronous durability (recommended for WAL),
+  // a 32 MiB page cache, a 64 MiB WAL size cap, and a 5s busy timeout.
   if (sqlite3_open_v2(db_path.c_str(),
                       &db_,
                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
@@ -156,12 +157,20 @@ SqliteTrackAStore::SqliteTrackAStore(const std::string& db_path) {
     }
     return;
   }
-  (void)exec_sql_unlocked("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+  (void)exec_sql_unlocked(
+      "PRAGMA foreign_keys = ON;"
+      "PRAGMA journal_mode = WAL;"
+      "PRAGMA synchronous = NORMAL;"
+      "PRAGMA temp_store = MEMORY;"
+      "PRAGMA cache_size = -32000;"
+      "PRAGMA journal_size_limit = 67108864;"
+      "PRAGMA busy_timeout = 5000;");
 }
 
 SqliteTrackAStore::~SqliteTrackAStore() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (db_ != nullptr) {
+    (void)exec_sql_unlocked("PRAGMA optimize;");
     sqlite3_close(db_);
     db_ = nullptr;
   }

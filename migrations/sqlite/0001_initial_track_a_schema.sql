@@ -3,6 +3,7 @@
 
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
 
 CREATE TABLE IF NOT EXISTS server_policies (
   policy_id INTEGER PRIMARY KEY CHECK (policy_id = 1),
@@ -125,8 +126,9 @@ CREATE TABLE IF NOT EXISTS mention_all_daily_usage (
   updated_at_ms INTEGER NOT NULL,
   PRIMARY KEY (chat_id, sender_id, utc_day_index)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS idx_messages_chat_seq ON messages(chat_id, chat_seq);
 CREATE INDEX IF NOT EXISTS idx_messages_chat_created ON messages(chat_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_created ON messages(chat_id, sender_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_messages_reply_target ON messages(reply_to_message_id) WHERE reply_to_message_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS recall_events (
   recall_event_id TEXT PRIMARY KEY CHECK (recall_event_id LIKE 'r_%'),
@@ -158,6 +160,7 @@ CREATE TABLE IF NOT EXISTS messages_retained (
   merkle_leaf_hash BLOB NOT NULL,
   retained_at_ms INTEGER NOT NULL
 ) STRICT;
+CREATE INDEX IF NOT EXISTS idx_messages_retained_chat_time ON messages_retained(chat_id, retained_at_ms);
 
 CREATE TABLE IF NOT EXISTS pinned_messages (
   chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
@@ -216,6 +219,8 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at_ms INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_chat_created ON audit_logs(target_chat_id, created_at_ms) WHERE target_chat_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_created ON audit_logs(actor_id, created_at_ms);
 
 CREATE TABLE IF NOT EXISTS invite_tokens (
   invite_id TEXT PRIMARY KEY CHECK (invite_id LIKE 'i_%'),

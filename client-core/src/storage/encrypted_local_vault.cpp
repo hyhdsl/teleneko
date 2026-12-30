@@ -7,12 +7,16 @@
 
 #include <sodium.h>
 
+#include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <limits>
 
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "teleneko/shared/crypto/aead_cipher.hpp"
@@ -360,9 +364,34 @@ bool EncryptedLocalVault::save_to_file(const std::filesystem::path& path,
   if (path.has_parent_path()) {
     std::filesystem::create_directories(path.parent_path(), ec);
   }
+  static std::atomic<uint64_t> g_vault_tmp_seq{0};
   auto tmp_path = path;
-  tmp_path += ".tmp";
+#if !defined(_WIN32)
+  tmp_path += ".tmp." + std::to_string(static_cast<unsigned long long>(::getpid())) + "." +
+              std::to_string(g_vault_tmp_seq.fetch_add(1, std::memory_order_relaxed));
 
+  // Atomically create the staging file with 0600 permissions to avoid any umask/chmod race window.
+  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+  if (fd < 0) {
+    return set_err(error_out, "failed to open temporary vault file for writing");
+  }
+  size_t offset = 0;
+  while (offset < sealed->size()) {
+    const ssize_t written = ::write(fd, sealed->data() + offset, sealed->size() - offset);
+    if (written < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      std::filesystem::remove(tmp_path, ec);
+      return set_err(error_out, "failed to write encrypted vault bytes");
+    }
+    offset += static_cast<size_t>(written);
+  }
+  if (::fsync(fd) != 0 || ::close(fd) != 0) {
+    std::filesystem::remove(tmp_path, ec);
+    return set_err(error_out, "failed to fsync encrypted vault file");
+  }
+#else
+  tmp_path += ".tmp." + std::to_string(g_vault_tmp_seq.fetch_add(1, std::memory_order_relaxed));
   {
     std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
     if (!ofs) {
@@ -372,12 +401,10 @@ bool EncryptedLocalVault::save_to_file(const std::filesystem::path& path,
               static_cast<std::streamsize>(sealed->size()));
     ofs.flush();
     if (!ofs.good()) {
+      std::filesystem::remove(tmp_path, ec);
       return set_err(error_out, "failed to write encrypted vault bytes");
     }
   }
-
-#if !defined(_WIN32)
-  (void)::chmod(tmp_path.c_str(), 0600);
 #endif
 
   std::filesystem::rename(tmp_path, path, ec);
@@ -385,6 +412,15 @@ bool EncryptedLocalVault::save_to_file(const std::filesystem::path& path,
     std::filesystem::remove(tmp_path, ec);
     return set_err(error_out, "failed to atomically replace vault file");
   }
+#if !defined(_WIN32)
+  if (path.has_parent_path()) {
+    const int dfd = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+      (void)::fsync(dfd);
+      ::close(dfd);
+    }
+  }
+#endif
   return true;
 }
 

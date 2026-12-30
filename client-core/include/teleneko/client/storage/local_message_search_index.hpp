@@ -141,10 +141,21 @@ class LocalMessageSearchIndex {
   void clear_all();
 
  private:
+  struct IndexedMessageEntry {
+    CachedTrackAMessage msg;
+    std::string lower_search_blob;  ///< Pre-lowercased body/filename/forward blob for zero-alloc search.
+  };
+
+  struct ChatIndexBucket {
+    std::map<uint64_t, IndexedMessageEntry> by_seq;
+    std::unordered_map<std::string, uint64_t> id_to_seq;
+    std::unordered_map<std::string, std::vector<uint64_t>> reply_dependents;
+  };
+
   size_t max_messages_per_chat_ = kDefaultMaxMessagesPerChat;
   mutable std::mutex mutex_;
-  // chat_id -> (chat_seq -> CachedTrackAMessage)
-  std::unordered_map<std::string, std::map<uint64_t, CachedTrackAMessage>> chats_;
+  // chat_id -> per-chat ordered sequence map + O(1) message_id & reply-dependent indices
+  std::unordered_map<std::string, ChatIndexBucket> chats_;
   // chat_id -> unsent draft text
   std::unordered_map<std::string, std::string> drafts_;
 };

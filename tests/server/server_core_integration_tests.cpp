@@ -941,4 +941,72 @@ TEST(TrackAMultiAuditorEnvelopeTest, PersistsPolicyAndSupportsAnyOfNAndAllOfNJoi
   EXPECT_EQ(std::string(reinterpret_cast<const char*>(dec_and->data()), dec_and->size()), pt_and);
 }
 
+TEST(StorageP0HardeningTest, SqliteIndexesAndCasOrphanStagingSweep) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("teleneko_p0_storage_" + PrefixedUuidV7::generate(EntityPrefix::ChatA).str());
+  std::filesystem::create_directories(tmp_dir);
+  const auto db_path = tmp_dir / "track_a.sqlite3";
+
+  {
+    SqliteTrackAStore store(db_path.string());
+    ASSERT_TRUE(store.apply_migrations(read_sqlite_migration()).ok());
+
+    // Store one real CAS blob and plant two orphan staging files under the shard tree.
+    CasMediaStorage cas(tmp_dir / "media", store);
+    const std::vector<uint8_t> blob_bytes = {0xDE, 0xAD, 0xBE, 0xEF, 0x42};
+    const auto stored = cas.store_encrypted_blob(blob_bytes, "application/octet-stream", 1'780'000'000'000LL);
+    ASSERT_TRUE(stored.ok());
+
+    const auto shard_dir = tmp_dir / "media" / "blobs" / stored.value->sha256_hex.substr(0, 2) /
+                           stored.value->sha256_hex.substr(2, 2);
+    const auto orphan_a = shard_dir / (stored.value->sha256_hex + ".tmp.99999.0");
+    const auto orphan_b = shard_dir / (stored.value->sha256_hex + ".tmp.99999.1");
+    {
+      std::ofstream f1(orphan_a, std::ios::binary);
+      f1 << "partial";
+      std::ofstream f2(orphan_b, std::ios::binary);
+      f2 << "partial2";
+    }
+    ASSERT_TRUE(std::filesystem::exists(orphan_a));
+    ASSERT_TRUE(std::filesystem::exists(orphan_b));
+
+    // Fresh staging files (<1h old) must NOT be deleted by default 1h threshold.
+    EXPECT_EQ(cas.sweep_orphan_staging_files(std::chrono::hours(1)), 0U);
+    EXPECT_TRUE(std::filesystem::exists(orphan_a));
+
+    // With 0s threshold, both orphan staging files are swept while the committed blob survives.
+    EXPECT_EQ(cas.sweep_orphan_staging_files(std::chrono::seconds(0)), 2U);
+    EXPECT_FALSE(std::filesystem::exists(orphan_a));
+    EXPECT_FALSE(std::filesystem::exists(orphan_b));
+    EXPECT_TRUE(std::filesystem::exists(shard_dir / stored.value->sha256_hex));
+  }
+
+  // Verify SQLite schema indexes: 5 new indexes exist, redundant idx_messages_chat_seq is absent.
+  sqlite3* raw_db = nullptr;
+  ASSERT_EQ(sqlite3_open_v2(db_path.string().c_str(), &raw_db, SQLITE_OPEN_READONLY, nullptr),
+            SQLITE_OK);
+  std::set<std::string> index_names;
+  sqlite3_stmt* stmt = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(
+                raw_db, "SELECT name FROM sqlite_master WHERE type = 'index'", -1, &stmt, nullptr),
+            SQLITE_OK);
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+    if (txt != nullptr) index_names.insert(txt);
+  }
+  sqlite3_finalize(stmt);
+  sqlite3_close(raw_db);
+
+  EXPECT_EQ(index_names.count("idx_messages_chat_seq"), 0U);
+  EXPECT_EQ(index_names.count("idx_messages_chat_sender_created"), 1U);
+  EXPECT_EQ(index_names.count("idx_messages_reply_target"), 1U);
+  EXPECT_EQ(index_names.count("idx_messages_retained_chat_time"), 1U);
+  EXPECT_EQ(index_names.count("idx_audit_logs_chat_created"), 1U);
+  EXPECT_EQ(index_names.count("idx_audit_logs_actor_created"), 1U);
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
 }  // namespace

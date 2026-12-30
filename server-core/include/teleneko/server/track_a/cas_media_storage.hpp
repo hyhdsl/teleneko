@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -77,10 +78,20 @@ class CasMediaStorage {
   /**
    * @brief Deletes unreferenced `media_blobs` rows and unlinks their physical files from disk.
    *
+   * Also sweeps stale orphan `.tmp.*` staging files left behind by interrupted uploads.
+   *
    * @param batch_limit  Maximum number of unreferenced blobs to collect in a single GC pass.
-   * @return Number of physical blobs reclaimed on success.
+   * @return Number of physical DB-tracked blobs reclaimed on success.
    */
   storage::StorageResult<uint64_t> prune_unreferenced_blobs(uint32_t batch_limit = 256);
+
+  /**
+   * @brief Sweeps orphaned `.tmp.*` staging files under `<media_root>/blobs/` older than @p min_age.
+   *
+   * @param min_age  Minimum file age before a staging file is considered orphaned (default: 1 hour).
+   * @return Number of orphan staging files removed from disk.
+   */
+  uint64_t sweep_orphan_staging_files(std::chrono::seconds min_age = std::chrono::hours(1));
 
  private:
   std::filesystem::path media_root_;  ///< Base filesystem directory for sharded CAS blobs.
