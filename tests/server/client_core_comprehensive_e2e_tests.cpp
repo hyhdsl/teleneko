@@ -697,4 +697,81 @@ TEST(ClientCoreComprehensiveE2E, RealTimeGovernancePushesAndTrackBEphemeralMedia
   }));
 }
 
+TEST(ClientCoreComprehensiveE2E, UserDmPolicyEnforcementTrackAAndTrackB) {
+  LiveTestServer srv("teleneko_dm_policy_e2e");
+  const std::string alice_id = srv.seed_user("dm_alice", "alice-pw-99");
+  const std::string bob_id = srv.seed_user("dm_bob", "bob-pw-99");
+  (void)alice_id;
+
+  const auto cfg = srv.make_client_cfg();
+  ClientAppEngine alice(cfg);
+  ClientAppEngine bob(cfg);
+  ASSERT_TRUE(alice.connect().ok);
+  ASSERT_TRUE(bob.connect().ok);
+  ASSERT_TRUE(alice.login("dm_alice", "alice-pw-99", "", "Alice-Dev").ok);
+  ASSERT_TRUE(bob.login("dm_bob", "bob-pw-99", "", "Bob-Dev").ok);
+
+  const std::string bob_dev = bob.snapshot().device_id;
+
+  // 1. Default dm_policy is "everyone"; update profile display_name + bio first.
+  const auto p0 = bob.update_profile("BotBob", "", "Group helper bot");
+  ASSERT_TRUE(p0.ok) << p0.error;
+  EXPECT_EQ(p0.value->dm_policy, "everyone");
+
+  // 2. Reject invalid dm_policy values.
+  const auto bad_pol = bob.set_dm_policy("friends_only");
+  EXPECT_FALSE(bad_pol.ok);
+  EXPECT_EQ(bad_pol.code, ProtocolErrorCode::InvalidIdentifier);
+
+  // 3. Set dm_policy = "nobody" -> preserves profile fields, blocks new Track A DM and Track B.
+  const auto p_nobody = bob.set_dm_policy("nobody");
+  ASSERT_TRUE(p_nobody.ok) << p_nobody.error;
+  EXPECT_EQ(p_nobody.value->dm_policy, "nobody");
+  EXPECT_EQ(p_nobody.value->display_name, "BotBob");
+  EXPECT_EQ(p_nobody.value->bio, "Group helper bot");
+
+  const auto dm_denied_nobody = alice.create_chat("direct", "DM with BotBob", {bob_id});
+  EXPECT_FALSE(dm_denied_nobody.ok);
+  EXPECT_EQ(dm_denied_nobody.code, ProtocolErrorCode::Forbidden);
+
+  const auto tb_denied_nobody = alice.initiate_track_b_session(bob_id, bob_dev);
+  EXPECT_FALSE(tb_denied_nobody.ok);
+  EXPECT_EQ(tb_denied_nobody.code, ProtocolErrorCode::Forbidden);
+
+  // 4. Set dm_policy = "shared_chat_only" -> denied without shared group, allowed once sharing one.
+  const auto p_shared = bob.set_dm_policy("shared_chat_only");
+  ASSERT_TRUE(p_shared.ok) << p_shared.error;
+  EXPECT_EQ(p_shared.value->dm_policy, "shared_chat_only");
+
+  const auto dm_denied_unshared = alice.create_chat("direct", "DM with BotBob", {bob_id});
+  EXPECT_FALSE(dm_denied_unshared.ok);
+  EXPECT_EQ(dm_denied_unshared.code, ProtocolErrorCode::Forbidden);
+
+  const auto tb_denied_unshared = alice.initiate_track_b_session(bob_id, bob_dev);
+  EXPECT_FALSE(tb_denied_unshared.ok);
+  EXPECT_EQ(tb_denied_unshared.code, ProtocolErrorCode::Forbidden);
+
+  // Create a shared group containing Alice and Bob.
+  const auto grp = alice.create_chat("group", "SharedBotRoom", {bob_id});
+  ASSERT_TRUE(grp.ok) << grp.error;
+
+  const auto dm_allowed = alice.create_chat("direct", "DM with BotBob", {bob_id});
+  ASSERT_TRUE(dm_allowed.ok) << dm_allowed.error;
+  const std::string existing_dm_id = *dm_allowed.value;
+
+  const auto tb_allowed = alice.initiate_track_b_session(bob_id, bob_dev);
+  ASSERT_TRUE(tb_allowed.ok) << tb_allowed.error;
+
+  // 5. Switching back to "nobody" still allows reusing the already-existing Track A DM.
+  ASSERT_TRUE(bob.set_dm_policy("nobody").ok);
+  const auto dm_reused = alice.create_chat("direct", "DM with BotBob", {bob_id});
+  ASSERT_TRUE(dm_reused.ok) << dm_reused.error;
+  EXPECT_EQ(*dm_reused.value, existing_dm_id);
+
+  // Verify get_profile reports updated dm_policy accurately.
+  const auto fetched = alice.get_profile(bob_id);
+  ASSERT_TRUE(fetched.ok) << fetched.error;
+  EXPECT_EQ(fetched.value->dm_policy, "nobody");
+}
+
 }  // namespace
