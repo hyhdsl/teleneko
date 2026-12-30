@@ -814,8 +814,7 @@ class ClientAppEngine {
 
   struct StoredCredentials {
     std::string username;
-    std::string password;
-    std::string totp_code;
+    std::string resume_token;  ///< Single-use rotating reconnect token (never retains plaintext password/TOTP).
     std::string device_name;
     bool valid = false;
   };
@@ -881,6 +880,11 @@ class ClientAppEngine {
   EngineResult<EvtResponseFrame> send_command_rpc(ClientCommand cmd,
                                                   std::chrono::milliseconds timeout);
   void fail_all_pending_rpcs(shared::protocol::ProtocolErrorCode code, const std::string& reason);
+  EngineResult<AuthSessionInfo> login_with_resume_token(
+      const std::string& username,
+      const std::string& resume_token,
+      const std::string& device_name,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
 
   config::ClientRuntimeConfig cfg_;
   std::unique_ptr<AsyncClientSession> session_;

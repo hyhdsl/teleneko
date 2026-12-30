@@ -108,6 +108,7 @@ uint16_t AsyncClientSession::submit(ClientCommand cmd) {
     req.set_username(login->username);
     req.set_password_proof(login->password);
     req.set_totp_code(login->totp_code);
+    req.set_session_resume_token(login->session_resume_token);
     req.set_device_id(login->device_id);
     req.set_device_name(login->device_name);
     req.set_device_sign_ed25519_pub(login->device_sign_pub.data(), login->device_sign_pub.size());

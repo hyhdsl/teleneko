@@ -814,6 +814,17 @@ TEST(ChatLoopAndHardeningTest, OnlineChatLifecycleSelfRecallMaintenanceAndRateLi
         FrameTrack::TrackA, FrameMsgType::TrackAInviteMember,
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(iwire.data()), iwire.size())));
     ASSERT_EQ(alice_cli.read_frame()->header.msg_type, FrameMsgType::TrackAInviteMember);
+    // Invite rotates epoch 1 -> 2 (backward secrecy + epoch key sealing) and pushes TrackAEpochRotate.
+    {
+      const auto bob_inv_rot = bob_cli.read_frame();
+      ASSERT_TRUE(bob_inv_rot.has_value());
+      ASSERT_EQ(bob_inv_rot->header.msg_type, FrameMsgType::TrackAEpochRotate);
+      teleneko::proto::track_a::EpochRotateEvent inv_ev;
+      ASSERT_TRUE(inv_ev.ParseFromArray(bob_inv_rot->payload.data(),
+                                        static_cast<int>(bob_inv_rot->payload.size())));
+      EXPECT_EQ(inv_ev.new_epoch(), 2U);
+      EXPECT_TRUE(inv_ev.kicked_principal_id().empty());
+    }
 
     teleneko::proto::track_a::KickMemberRequest kick;
     kick.set_chat_id(created_chat_id);
@@ -829,7 +840,7 @@ TEST(ChatLoopAndHardeningTest, OnlineChatLifecycleSelfRecallMaintenanceAndRateLi
     ASSERT_EQ(bob_rot->header.msg_type, FrameMsgType::TrackAEpochRotate);
     teleneko::proto::track_a::EpochRotateEvent ev;
     ASSERT_TRUE(ev.ParseFromArray(bob_rot->payload.data(), static_cast<int>(bob_rot->payload.size())));
-    EXPECT_EQ(ev.new_epoch(), 2U);
+    EXPECT_EQ(ev.new_epoch(), 3U);
     EXPECT_EQ(ev.kicked_principal_id(), carol_id);
   }
 

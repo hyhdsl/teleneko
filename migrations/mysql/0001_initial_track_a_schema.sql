@@ -1,6 +1,12 @@
 -- teleneko Track A initial schema (MySQL 8.0+ InnoDB dialect)
 -- Track B (s_<uuidv7>) intentionally has ZERO tables in this database.
 
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version VARCHAR(64) PRIMARY KEY,
+  checksum_sha256 CHAR(64) NOT NULL,
+  applied_at_ms BIGINT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
 CREATE TABLE IF NOT EXISTS server_policies (
   policy_id TINYINT UNSIGNED PRIMARY KEY CHECK (policy_id = 1),
   guest_enabled TINYINT(1) NOT NULL DEFAULT 0,

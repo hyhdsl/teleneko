@@ -453,11 +453,15 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         co_return false;
       }
 
-      // Offload CPU-heavy Argon2id password verification off the I/O event loop thread.
+      // Fast-path: single-use rotating session resume token (no Argon2id/TOTP replay needed).
+      // Otherwise offload CPU-heavy Argon2id password verification off the I/O event loop thread.
       storage::StorageResult<auth::AuthenticatedPrincipal> auth_res =
           storage::StorageResult<auth::AuthenticatedPrincipal>::failure(
               ProtocolErrorCode::InternalError, "uninitialized");
-      if (auth_worker_pool_) {
+      if (!req.session_resume_token().empty()) {
+        auth_res = auth_svc_.authenticate_with_resume_token(
+            req.username(), req.device_id(), req.session_resume_token(), now);
+      } else if (auth_worker_pool_) {
         struct LoginWork {
           auth::AuthenticationService* svc;
           std::string username;
@@ -520,6 +524,8 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       }
       const auto& ckpt_pub = track_a_.checkpoint_public_key();
       resp.set_server_checkpoint_ed25519_pub(ckpt_pub.data(), ckpt_pub.size());
+      resp.set_session_resume_token(
+          auth_svc_.issue_resume_token(principal_.principal_id, principal_.device_id, now));
       std::string wire;
       resp.SerializeToString(&wire);
       queue_write_on_strand(pack_wire_frame(FrameTrack::Control, FrameMsgType::ControlLoginResponse,
@@ -709,6 +715,8 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       }
       const auto& ckpt_pub = track_a_.checkpoint_public_key();
       resp.set_server_checkpoint_ed25519_pub(ckpt_pub.data(), ckpt_pub.size());
+      resp.set_session_resume_token(
+          auth_svc_.issue_resume_token(principal_.principal_id, principal_.device_id, now));
       std::string wire;
       resp.SerializeToString(&wire);
       queue_write_on_strand(pack_wire_frame(

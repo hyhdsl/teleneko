@@ -178,7 +178,11 @@ storage::StorageStatus AuthenticationService::revoke_user_device(std::string_vie
   }
   for (const auto& d : *devs.value) {
     if (d.device_id == target_device_id) {
-      return store_.revoke_device(target_device_id, now_ms);
+      const auto st = store_.revoke_device(target_device_id, now_ms);
+      if (st.ok()) {
+        revoke_resume_tokens_for_device(target_device_id);
+      }
+      return st;
     }
   }
   return storage::StorageStatus::error(ProtocolErrorCode::NotFound, "active device not found for user");
@@ -264,7 +268,120 @@ storage::StorageStatus AuthenticationService::change_user_password(
     return storage::StorageStatus::error(
         ProtocolErrorCode::InternalError, "failed to hash replacement password");
   }
-  return store_.update_user_password_hash(user.user_id, *new_hash);
+  const auto st = store_.update_user_password_hash(user.user_id, *new_hash);
+  if (st.ok()) {
+    revoke_resume_tokens_for_user(user.user_id);
+  }
+  return st;
+}
+
+std::string AuthenticationService::issue_resume_token(std::string_view user_id,
+                                                      std::string_view device_id,
+                                                      int64_t now_ms,
+                                                      int64_t ttl_ms) {
+  auto raw = shared::crypto::SecureByteBuffer::random(32);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string token;
+  token.reserve(64U);
+  for (uint8_t b : raw.span()) {
+    token.push_back(kHex[(b >> 4U) & 0x0FU]);
+    token.push_back(kHex[b & 0x0FU]);
+  }
+  std::lock_guard<std::mutex> lock(resume_tokens_mutex_);
+  if (resume_tokens_.size() >= 4096U) {
+    for (auto it = resume_tokens_.begin(); it != resume_tokens_.end();) {
+      if (it->second.expires_at_ms <= now_ms) {
+        it = resume_tokens_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  resume_tokens_[token] = ResumeTokenEntry{
+      std::string(user_id), std::string(device_id), now_ms + std::max<int64_t>(1000LL, ttl_ms)};
+  return token;
+}
+
+storage::StorageResult<AuthenticatedPrincipal>
+AuthenticationService::authenticate_with_resume_token(std::string_view username,
+                                                      std::string_view device_id,
+                                                      std::string_view resume_token,
+                                                      int64_t now_ms) {
+  if (resume_token.size() != 64U || device_id.empty()) {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(
+        ProtocolErrorCode::AuthenticationFailed, "invalid session resume token");
+  }
+
+  ResumeTokenEntry entry;
+  {
+    std::lock_guard<std::mutex> lock(resume_tokens_mutex_);
+    const auto it = resume_tokens_.find(std::string(resume_token));
+    if (it == resume_tokens_.end()) {
+      return storage::StorageResult<AuthenticatedPrincipal>::failure(
+          ProtocolErrorCode::AuthenticationFailed, "unknown or already-consumed session resume token");
+    }
+    entry = std::move(it->second);
+    resume_tokens_.erase(it);  // Single-use rotation: consume unconditionally on first attempt.
+  }
+
+  if (entry.expires_at_ms <= now_ms) {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(
+        ProtocolErrorCode::AuthenticationFailed, "session resume token expired");
+  }
+  if (entry.device_id != device_id) {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(
+        ProtocolErrorCode::AuthenticationFailed, "session resume token device mismatch");
+  }
+
+  const auto user_res = store_.find_user_by_id(entry.user_id);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(
+        ProtocolErrorCode::AuthenticationFailed, "user account is not active");
+  }
+  if (!username.empty() && user_res.value->username != username) {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(
+        ProtocolErrorCode::AuthenticationFailed, "session resume token username mismatch");
+  }
+
+  const auto devs = store_.list_active_devices(entry.user_id);
+  bool device_active = false;
+  if (devs.ok()) {
+    for (const auto& d : *devs.value) {
+      if (d.device_id == entry.device_id) {
+        device_active = true;
+        break;
+      }
+    }
+  }
+  if (!device_active) {
+    return storage::StorageResult<AuthenticatedPrincipal>::failure(
+        ProtocolErrorCode::DeviceRevoked, "device has been revoked");
+  }
+
+  return storage::StorageResult<AuthenticatedPrincipal>::success(
+      AuthenticatedPrincipal{std::move(entry.user_id), std::move(entry.device_id), false});
+}
+
+void AuthenticationService::revoke_resume_tokens_for_device(std::string_view device_id) {
+  std::lock_guard<std::mutex> lock(resume_tokens_mutex_);
+  for (auto it = resume_tokens_.begin(); it != resume_tokens_.end();) {
+    if (it->second.device_id == device_id) {
+      it = resume_tokens_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void AuthenticationService::revoke_resume_tokens_for_user(std::string_view user_id) {
+  std::lock_guard<std::mutex> lock(resume_tokens_mutex_);
+  for (auto it = resume_tokens_.begin(); it != resume_tokens_.end();) {
+    if (it->second.user_id == user_id) {
+      it = resume_tokens_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 namespace {

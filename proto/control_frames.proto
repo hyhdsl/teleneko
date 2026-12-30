@@ -18,6 +18,7 @@ message LoginRequest {
   bytes device_sign_ed25519_pub = 5;
   bytes device_dh_x25519_pub = 6;
   string totp_code = 7;          // 6-digit TOTP or recovery code when 2FA enabled
+  string session_resume_token = 8; // Optional single-use rotating token for reconnect without replaying TOTP/password
 }
 
 // Public key descriptor for one independent offline Track A auditor.
@@ -35,6 +36,7 @@ message LoginResponse {
   bytes server_checkpoint_ed25519_pub = 6;
   string audit_policy_mode = 7;  // "single" | "any_of_n" | "all_of_n"
   repeated AuditorPublicKeyInfo active_audit_auditors = 8;
+  string session_resume_token = 9; // Single-use rotating RAM-only reconnect token (24h TTL)
 }
 
 // Guest lease request (Track A only, gated by server_policies.guest_enabled).
@@ -114,6 +116,7 @@ message RegisterWithInviteResponse {
   bytes server_checkpoint_ed25519_pub = 5;
   string audit_policy_mode = 6;  // "single" | "any_of_n" | "all_of_n"
   repeated AuditorPublicKeyInfo active_audit_auditors = 7;
+  string session_resume_token = 8; // Single-use rotating RAM-only reconnect token (24h TTL)
 }
 
 // Public user profile update request (registered users only).

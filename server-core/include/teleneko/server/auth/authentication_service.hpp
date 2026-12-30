@@ -10,9 +10,11 @@
 
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "teleneko/server/storage/repository_interfaces.hpp"
@@ -172,9 +174,46 @@ class AuthenticationService {
       int64_t now_ms,
       std::string* out_invite_id = nullptr);
 
+  /**
+   * @brief Mints a single-use RAM-only session resume token bound to `(user_id, device_id)`.
+   *
+   * Allows TOTP-enabled clients to auto-reconnect after transient network drops without
+   * caching plaintext passwords or replaying expired/used 6-digit TOTP codes.
+   */
+  std::string issue_resume_token(std::string_view user_id,
+                                 std::string_view device_id,
+                                 int64_t now_ms,
+                                 int64_t ttl_ms = 86'400'000LL);
+
+  /**
+   * @brief Atomically verifies and consumes a single-use session resume token.
+   *
+   * Re-checks that the user account is still `active` and that @p device_id is still enrolled
+   * and unrevoked before returning the authenticated principal.
+   */
+  storage::StorageResult<AuthenticatedPrincipal> authenticate_with_resume_token(
+      std::string_view username,
+      std::string_view device_id,
+      std::string_view resume_token,
+      int64_t now_ms);
+
+  /// @brief Immediately purges all RAM-only resume tokens bound to @p device_id.
+  void revoke_resume_tokens_for_device(std::string_view device_id);
+
+  /// @brief Immediately purges all RAM-only resume tokens bound to @p user_id.
+  void revoke_resume_tokens_for_user(std::string_view user_id);
+
  private:
+  struct ResumeTokenEntry {
+    std::string user_id;
+    std::string device_id;
+    int64_t expires_at_ms = 0;
+  };
+
   storage::ITrackAStore& store_;                     ///< Track A repository for user, device, recovery code, and lease persistence.
   std::optional<std::array<uint8_t, 32>> totp_kek_;  ///< Optional 256-bit KEK for decrypting at-rest TOTP secrets.
+  std::mutex resume_tokens_mutex_;                   ///< Protects RAM-only single-use reconnect tokens.
+  std::unordered_map<std::string, ResumeTokenEntry> resume_tokens_;
 };
 
 }  // namespace teleneko::server::auth

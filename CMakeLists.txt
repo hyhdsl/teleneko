@@ -18,6 +18,7 @@ option(TELENEKO_BUILD_TESTS "Build unit and integration tests" ON)
 option(TELENEKO_ENABLE_VIDEO_PREVIEW "Enable optional LGPL FFmpeg in-memory video frame preview" OFF)
 option(TELENEKO_WERROR "Treat compiler warnings as errors on teleneko targets" OFF)
 option(TELENEKO_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
+option(TELENEKO_ENABLE_TSAN "Enable ThreadSanitizer (GCC/Clang; mutually exclusive with ASan/UBSan)" OFF)
 
 if(TELENEKO_BUILD_SERVER AND NOT TELENEKO_IS_LINUX)
   message(FATAL_ERROR "server-core and server-cli are supported on x86-64 Linux only.")
@@ -46,11 +47,20 @@ else()
   if(TELENEKO_WERROR)
     target_compile_options(teleneko_project_options INTERFACE -Werror)
   endif()
+  if(TELENEKO_ENABLE_SANITIZERS AND TELENEKO_ENABLE_TSAN)
+    message(FATAL_ERROR "TELENEKO_ENABLE_SANITIZERS and TELENEKO_ENABLE_TSAN are mutually exclusive.")
+  endif()
   if(TELENEKO_ENABLE_SANITIZERS)
     target_compile_options(teleneko_project_options INTERFACE
       -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(teleneko_project_options INTERFACE
       -fsanitize=address,undefined -fno-omit-frame-pointer)
+  elseif(TELENEKO_ENABLE_TSAN)
+    target_compile_definitions(teleneko_project_options INTERFACE ASIO_DISABLE_FENCED_BLOCK)
+    target_compile_options(teleneko_project_options INTERFACE
+      -fsanitize=thread -fno-omit-frame-pointer -Wno-tsan -Wno-mismatched-new-delete)
+    target_link_options(teleneko_project_options INTERFACE
+      -fsanitize=thread -fno-omit-frame-pointer)
   endif()
 endif()
 

@@ -40,6 +40,20 @@
       }
     },
     {
+      "name": "linux-gcc-tsan",
+      "displayName": "Linux x86-64 GCC ThreadSanitizer (Server + Client)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-gcc-tsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "TELENEKO_BUILD_SERVER": "ON",
+        "TELENEKO_BUILD_CLIENT": "ON",
+        "TELENEKO_BUILD_TESTS": "ON",
+        "TELENEKO_ENABLE_TSAN": "ON",
+        "TELENEKO_WERROR": "ON"
+      }
+    },
+    {
       "name": "win-ucrt64-debug",
       "displayName": "Windows x86-64 MSYS2 UCRT64 Debug (Client + Shared)",
       "generator": "Ninja",
@@ -78,6 +92,10 @@
       "configurePreset": "linux-gcc-asan"
     },
     {
+      "name": "linux-gcc-tsan",
+      "configurePreset": "linux-gcc-tsan"
+    },
+    {
       "name": "win-ucrt64-debug",
       "configurePreset": "win-ucrt64-debug"
     },
@@ -100,6 +118,11 @@
     {
       "name": "linux-gcc-asan",
       "configurePreset": "linux-gcc-asan",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-gcc-tsan",
+      "configurePreset": "linux-gcc-tsan",
       "output": { "outputOnFailure": true }
     },
     {

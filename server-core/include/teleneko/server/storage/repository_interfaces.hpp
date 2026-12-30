@@ -441,6 +441,17 @@ class ITrackAStore {
    */
   virtual StorageStatus apply_migrations(std::string_view migration_sql) = 0;
 
+  /**
+   * @brief Applies a versioned schema migration idempotently and records its SHA-256 checksum
+   *        in `schema_migrations`.
+   *
+   * If @p version was already applied with an identical SHA-256 checksum, returns success without
+   * re-executing DDL. If @p version was applied with a different checksum, fails with `InvalidSignature`.
+   */
+  virtual StorageStatus apply_versioned_migration(std::string_view version,
+                                                  std::string_view migration_sql,
+                                                  int64_t applied_at_ms) = 0;
+
   // ---------------------------------------------------------------------------
   // Policy
   // ---------------------------------------------------------------------------

@@ -68,8 +68,7 @@ ClientAppEngine::~ClientAppEngine() {
   std::lock_guard<std::mutex> lock(state_mutex_);
   sodium_memzero(device_sign_seed_.data(), device_sign_seed_.size());
   sodium_memzero(device_dh_secret_.data(), device_dh_secret_.size());
-  wipe_string(stored_creds_.password);
-  wipe_string(stored_creds_.totp_code);
+  wipe_string(stored_creds_.resume_token);
 }
 
 void ClientAppEngine::set_state_change_callback(StateChangeCallback cb) {
@@ -136,8 +135,7 @@ void ClientAppEngine::disconnect() {
     is_guest_ = false;
     has_authenticated_once_ = false;
     stored_creds_.valid = false;
-    wipe_string(stored_creds_.password);
-    wipe_string(stored_creds_.totp_code);
+    wipe_string(stored_creds_.resume_token);
   }
   fail_all_pending_rpcs(ProtocolErrorCode::InternalError, "client disconnected");
   if (session_) {
@@ -446,10 +444,78 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login(const std::string& username
       std::memcpy(server_checkpoint_pub_.data(), resp.server_checkpoint_ed25519_pub().data(), 32U);
     }
     stored_creds_.username = username;
-    stored_creds_.password = password;
-    stored_creds_.totp_code = totp_code;
+    wipe_string(stored_creds_.resume_token);
+    stored_creds_.resume_token = resp.session_resume_token();
     stored_creds_.device_name = device_name_;
-    stored_creds_.valid = true;
+    stored_creds_.valid = !stored_creds_.resume_token.empty();
+    last_status_message_ = "authenticated";
+
+    info.user_id = user_id_;
+    info.username = username_;
+    info.device_id = device_id_;
+    info.device_name = device_name_;
+    info.active_audit_key_version = active_audit_key_version_;
+    info.audit_policy_mode = active_audit_policy_.mode;
+    info.auditor_count = active_audit_policy_.auditors.size();
+  }
+  notify_ui();
+  return EngineResult<AuthSessionInfo>::success(std::move(info));
+}
+
+EngineResult<AuthSessionInfo> ClientAppEngine::login_with_resume_token(
+    const std::string& username,
+    const std::string& resume_token,
+    const std::string& device_name,
+    std::chrono::milliseconds timeout) {
+  CmdAuthenticateLogin cmd;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    ensure_device_keys_locked();
+    cmd.username = username;
+    cmd.session_resume_token = resume_token;
+    cmd.device_id = device_id_;
+    cmd.device_name = device_name.empty() ? "teleneko-tui" : device_name;
+    cmd.device_sign_pub = device_sign_pub_;
+    cmd.device_dh_pub = device_dh_pub_;
+  }
+
+  const auto rpc = send_command_rpc(std::move(cmd), timeout);
+  if (!rpc.ok) {
+    return EngineResult<AuthSessionInfo>::failure(rpc.code, rpc.error);
+  }
+  teleneko::proto::control::LoginResponse resp;
+  if (!parse_proto(rpc.value->payload, resp)) {
+    return EngineResult<AuthSessionInfo>::failure(ProtocolErrorCode::BadFrameHeader,
+                                                  "malformed LoginResponse payload");
+  }
+
+  AuditPolicyConfig policy;
+  uint32_t key_ver = 1;
+  if (!parse_audit_policy_from_auth_resp(resp, policy, key_ver)) {
+    return EngineResult<AuthSessionInfo>::failure(ProtocolErrorCode::InternalError,
+                                                  "server returned invalid audit policy config");
+  }
+
+  AuthSessionInfo info;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    authenticated_ = true;
+    is_guest_ = false;
+    has_authenticated_once_ = true;
+    user_id_ = resp.user_id();
+    username_ = username;
+    device_id_ = resp.device_id();
+    device_name_ = device_name.empty() ? "teleneko-tui" : device_name;
+    active_audit_key_version_ = key_ver;
+    active_audit_policy_ = std::move(policy);
+    if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
+      std::memcpy(server_checkpoint_pub_.data(), resp.server_checkpoint_ed25519_pub().data(), 32U);
+    }
+    stored_creds_.username = username;
+    wipe_string(stored_creds_.resume_token);
+    stored_creds_.resume_token = resp.session_resume_token();
+    stored_creds_.device_name = device_name_;
+    stored_creds_.valid = !stored_creds_.resume_token.empty();
     last_status_message_ = "authenticated";
 
     info.user_id = user_id_;
@@ -515,10 +581,10 @@ EngineResult<AuthSessionInfo> ClientAppEngine::register_with_invite(
       std::memcpy(server_checkpoint_pub_.data(), resp.server_checkpoint_ed25519_pub().data(), 32U);
     }
     stored_creds_.username = username;
-    stored_creds_.password = password;
-    stored_creds_.totp_code.clear();
+    wipe_string(stored_creds_.resume_token);
+    stored_creds_.resume_token = resp.session_resume_token();
     stored_creds_.device_name = device_name_;
-    stored_creds_.valid = true;
+    stored_creds_.valid = !stored_creds_.resume_token.empty();
     last_status_message_ = "registered";
 
     info.user_id = user_id_;
@@ -700,6 +766,7 @@ EngineResult<EmptyOk> ClientAppEngine::invite_member(const std::string& chat_id,
   const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAInviteMember,
                                   serialize_proto(req), timeout);
   if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  (void)refresh_chats(timeout);
   return EngineResult<EmptyOk>::success(EmptyOk{});
 }
 
@@ -1658,9 +1725,9 @@ void ClientAppEngine::trigger_reconnect_recovery() {
       }
     }
 
-    const auto auth = login(creds.username, creds.password, creds.totp_code, creds.device_name);
-    wipe_string(creds.password);
-    wipe_string(creds.totp_code);
+    const auto auth =
+        login_with_resume_token(creds.username, creds.resume_token, creds.device_name);
+    wipe_string(creds.resume_token);
     if (!auth.ok || shutting_down_.load(std::memory_order_acquire)) return;
 
     (void)refresh_chats();

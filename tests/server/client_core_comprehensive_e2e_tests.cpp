@@ -191,7 +191,7 @@ struct LiveTestServer {
   RamOnlyFrameForwarder track_b;
   CasMediaStorage cas;
   TrackIsolationRouter router;
-  asio::io_context io;
+  std::unique_ptr<asio::io_context> io;
   std::unique_ptr<TlsFrameGateway> gateway;
   std::thread th;
   uint16_t port = 0;
@@ -202,7 +202,8 @@ struct LiveTestServer {
         auth_svc(store),
         track_a(store, Ed25519KeyPair::generate()),
         cas(tmp.dir / "media", store),
-        router(track_a, track_b, &cas) {
+        router(track_a, track_b, &cas),
+        io(std::make_unique<asio::io_context>()) {
     EXPECT_TRUE(generate_ephemeral_pki(tmp.dir, pki));
     const std::filesystem::path mig =
         std::filesystem::path(TELENEKO_SOURCE_DIR) / "migrations/sqlite/0001_initial_track_a_schema.sql";
@@ -226,15 +227,15 @@ struct LiveTestServer {
     gw_cfg.port = 0;
     gw_cfg.cert_chain_pem_path = pki.server_cert_pem.string();
     gw_cfg.private_key_pem_path = pki.server_key_pem.string();
-    gateway = std::make_unique<TlsFrameGateway>(io, gw_cfg, store, auth_svc, track_a, track_b, router);
+    gateway = std::make_unique<TlsFrameGateway>(*io, gw_cfg, store, auth_svc, track_a, track_b, router);
     gateway->start();
     port = gateway->bound_port();
-    th = std::thread([this]() { io.run(); });
+    th = std::thread([this]() { io->run(); });
   }
 
   ~LiveTestServer() {
     if (gateway) gateway->stop();
-    io.stop();
+    if (io) io->stop();
     if (th.joinable()) th.join();
   }
 
@@ -772,6 +773,169 @@ TEST(ClientCoreComprehensiveE2E, UserDmPolicyEnforcementTrackAAndTrackB) {
   const auto fetched = alice.get_profile(bob_id);
   ASSERT_TRUE(fetched.ok) << fetched.error;
   EXPECT_EQ(fetched.value->dm_policy, "nobody");
+}
+
+TEST(ClientCoreComprehensiveE2E, SecurityHardeningDirectBypassInviteEpochKickHierarchyAndDisabledSend) {
+  LiveTestServer srv("teleneko_sec_hardening_e2e");
+  const std::string alice_id = srv.seed_user("sec_alice", "alice-pw-99");
+  const std::string bob_id = srv.seed_user("sec_bob", "bob-pw-99");
+  const std::string carol_id = srv.seed_user("sec_carol", "carol-pw-99");
+
+  const auto cfg = srv.make_client_cfg();
+  ClientAppEngine alice(cfg);
+  ClientAppEngine bob(cfg);
+  ClientAppEngine carol(cfg);
+  ASSERT_TRUE(alice.connect().ok);
+  ASSERT_TRUE(bob.connect().ok);
+  ASSERT_TRUE(carol.connect().ok);
+  ASSERT_TRUE(alice.login("sec_alice", "alice-pw-99", "", "Alice-1").ok);
+  ASSERT_TRUE(bob.login("sec_bob", "bob-pw-99", "", "Bob-1").ok);
+  ASSERT_TRUE(carol.login("sec_carol", "carol-pw-99", "", "Carol-1").ok);
+
+  // 1. Direct chat bypass attempts: 0 peers or >1 peers MUST be rejected.
+  ASSERT_TRUE(bob.set_dm_policy("nobody").ok);
+  EXPECT_EQ(alice.create_chat("direct", "EmptyDM", {}).code, ProtocolErrorCode::InvalidIdentifier);
+  EXPECT_EQ(alice.create_chat("direct", "Bypass3WayDM", {bob_id, carol_id}).code,
+            ProtocolErrorCode::InvalidIdentifier);
+
+  // 2. Inviting a 3rd user into an existing 1:1 direct chat MUST be rejected.
+  ASSERT_TRUE(bob.set_dm_policy("everyone").ok);
+  const auto dm = alice.create_chat("direct", "AliceBobDM", {bob_id});
+  ASSERT_TRUE(dm.ok) << dm.error;
+  EXPECT_EQ(alice.invite_member(*dm.value, carol_id, "member").code, ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(alice.kick_member(*dm.value, bob_id).code, ProtocolErrorCode::Forbidden);
+
+  // 3. Invite into solo group rotates epoch & immediately delivers epoch key to invitee
+  //    (with backward secrecy: Bob cannot decrypt Alice's pre-invite epoch-1 message).
+  const auto grp = alice.create_chat("group", "SoloThenInvite", {});
+  ASSERT_TRUE(grp.ok) << grp.error;
+  const std::string gid = *grp.value;
+
+  StructuredMessageContent pre_msg;
+  pre_msg.kind = MessageContentKind::Text;
+  pre_msg.body = "secret before bob joined";
+  ASSERT_TRUE(alice.send_track_a_message(gid, pre_msg).ok);
+
+  ASSERT_TRUE(alice.invite_member(gid, bob_id, "member").ok);
+  ASSERT_TRUE(bob.refresh_chats().ok);
+
+  StructuredMessageContent post_msg;
+  post_msg.kind = MessageContentKind::Text;
+  post_msg.body = "hello bob on epoch 2";
+  ASSERT_TRUE(alice.send_track_a_message(gid, post_msg).ok);
+  ASSERT_TRUE(bob.sync_chat_incremental(gid, 0).ok);
+  const auto bob_msgs = bob.get_chat_messages(gid);
+  ASSERT_EQ(bob_msgs.size(), 2U);
+  EXPECT_FALSE(bob_msgs[0].decrypted_ok);  // Backward secrecy: epoch 1 not decryptable by Bob.
+  EXPECT_TRUE(bob_msgs[1].decrypted_ok);   // Invited Bob immediately decrypts epoch 2!
+  EXPECT_EQ(bob_msgs[1].content.body, "hello bob on epoch 2");
+
+  // Bob can also immediately send a message in the group he was just invited to.
+  StructuredMessageContent bob_reply;
+  bob_reply.kind = MessageContentKind::Text;
+  bob_reply.body = "bob replies on epoch 2";
+  ASSERT_TRUE(bob.send_track_a_message(gid, bob_reply).ok);
+
+  // 4. Kick hierarchy & self-kick guard: Admin cannot kick Owner; Owner cannot self-kick.
+  ASSERT_TRUE(alice.set_member_role(gid, bob_id, "admin").ok);
+  EXPECT_EQ(bob.kick_member(gid, alice_id).code, ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(alice.kick_member(gid, alice_id).code, ProtocolErrorCode::Forbidden);
+
+  // 5. Disabled user MUST be blocked from sending even on an already-authenticated TLS session.
+  ASSERT_TRUE(srv.store.update_user_status(bob_id, "disabled").ok());
+  StructuredMessageContent blocked_send;
+  blocked_send.kind = MessageContentKind::Text;
+  blocked_send.body = "should fail after disable";
+  const auto disabled_res = bob.send_track_a_message(gid, blocked_send);
+  EXPECT_FALSE(disabled_res.ok);
+  EXPECT_EQ(disabled_res.code, ProtocolErrorCode::AuthenticationFailed);
+
+  // 6. Guest MUST NOT be allowed to upload Track A CAS media blobs.
+  ClientAppEngine guest(cfg);
+  ASSERT_TRUE(guest.connect().ok);
+  ASSERT_TRUE(guest.login_as_guest("TempVisitor").ok);
+  const std::vector<uint8_t> raw_bytes = {1, 2, 3, 4};
+  const auto guest_up = guest.upload_track_a_media(gid, raw_bytes, "application/octet-stream");
+  EXPECT_FALSE(guest_up.ok);
+  EXPECT_EQ(guest_up.code, ProtocolErrorCode::Forbidden);
+}
+
+TEST(ClientCoreComprehensiveE2E, Totp2FaAutoReconnectWithRotatingResumeToken) {
+  LiveTestServer srv("teleneko_totp_resume_e2e");
+
+  // Seed a TOTP-enabled user directly in Track A storage.
+  const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  const auto totp_sec = teleneko::shared::crypto::TotpAuthenticator::generate_secret();
+  const auto pw_hash = teleneko::shared::crypto::TotpAuthenticator::hash_secret_argon2id("TotpPass#2026");
+  ASSERT_TRUE(pw_hash.has_value());
+  UserRecord u;
+  u.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  u.username = "totp_reconnect_user";
+  u.password_hash = *pw_hash;
+  u.identity_ed25519_pub = Ed25519KeyPair::generate().public_key;
+  u.totp_secret_enc.assign(totp_sec.span().begin(), totp_sec.span().end());
+  u.totp_enabled = true;
+  u.status = "active";
+  u.created_at_ms = now_ms;
+  ASSERT_TRUE(srv.store.create_user(u).ok());
+
+  const auto code_opt = teleneko::shared::crypto::TotpAuthenticator::generate_code(
+      totp_sec.span(), now_ms / 1000LL);
+  ASSERT_TRUE(code_opt.has_value());
+
+  auto cfg = srv.make_client_cfg();
+  cfg.auto_reconnect = true;
+  cfg.reconnect_base_delay_ms = 50;
+  ClientAppEngine cli(cfg);
+  ASSERT_TRUE(cli.connect().ok);
+  const auto auth = cli.login("totp_reconnect_user", "TotpPass#2026", *code_opt, "2FA-Laptop");
+  ASSERT_TRUE(auth.ok) << auth.error;
+  const std::string dev_id = auth.value->device_id;
+
+  // Verify TOTP replay is strictly rejected on a second password login within the same step,
+  // proving that auto-reconnect MUST rely on the rotating session_resume_token.
+  {
+    ClientAppEngine replay_cli(srv.make_client_cfg());
+    ASSERT_TRUE(replay_cli.connect().ok);
+    const auto replay = replay_cli.login("totp_reconnect_user", "TotpPass#2026", *code_opt, "Replay");
+    EXPECT_FALSE(replay.ok);
+  }
+
+  // Bounce the TLS gateway + io_context (tearing down live TCP sockets) while keeping
+  // the same AuthenticationService alive: cli MUST auto-reconnect using its rotating
+  // session_resume_token without replaying TOTP!
+  const uint16_t port = srv.port;
+  srv.gateway->stop();
+  srv.io->stop();
+  if (srv.th.joinable()) srv.th.join();
+  srv.gateway.reset();
+  srv.io.reset();
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+  srv.io = std::make_unique<asio::io_context>();
+  TlsGatewayConfig gw_cfg;
+  gw_cfg.bind_address = "127.0.0.1";
+  gw_cfg.port = port;
+  gw_cfg.cert_chain_pem_path = srv.pki.server_cert_pem.string();
+  gw_cfg.private_key_pem_path = srv.pki.server_key_pem.string();
+  srv.gateway = std::make_unique<TlsFrameGateway>(
+      *srv.io, gw_cfg, srv.store, srv.auth_svc, srv.track_a, srv.track_b, srv.router);
+  srv.gateway->start();
+  srv.th = std::thread([&]() { srv.io->run(); });
+
+  ASSERT_TRUE(wait_until([&]() {
+    const auto s = cli.snapshot();
+    return s.connected && s.authenticated && s.reconnect_recovery_count >= 1U;
+  }, std::chrono::milliseconds(5000)));
+
+  // Verify revoking the device immediately invalidates any issued resume tokens.
+  const std::string tok = srv.auth_svc.issue_resume_token(u.user_id, dev_id, now_ms);
+  ASSERT_TRUE(srv.auth_svc.revoke_user_device(u.user_id, dev_id, now_ms + 1000).ok());
+  const auto after_revoke = srv.auth_svc.authenticate_with_resume_token(
+      u.username, dev_id, tok, now_ms + 2000);
+  EXPECT_FALSE(after_revoke.ok());
 }
 
 }  // namespace

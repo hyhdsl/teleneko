@@ -435,43 +435,58 @@ int main(int argc, char** argv) {
   teleneko::server::api::ControlPlaneHttpServer control_http(io_ctx, hcfg, review_api, mcp_adapter);
 
   // Optional periodic Track A background maintenance (retention prune + CAS GC + Merkle checkpoints).
+  // Offloaded onto a dedicated worker thread so DB/disk maintenance never stalls TLS/HTTP I/O.
   teleneko::server::track_a::TrackAMaintenanceRunner maintenance(*store, track_a, cas);
+  asio::thread_pool maint_pool(1);
+  std::atomic<bool> maint_in_flight{false};
   asio::steady_timer maint_timer(io_ctx);
-  bool maint_running = cfg.maintenance_enabled && cfg.maintenance_interval_sec > 0;
+  std::atomic<bool> maint_running{cfg.maintenance_enabled && cfg.maintenance_interval_sec > 0};
   std::function<void()> schedule_maintenance;
   schedule_maintenance = [&]() {
-    if (!maint_running) return;
+    if (!maint_running.load(std::memory_order_acquire)) return;
     maint_timer.expires_after(std::chrono::seconds(cfg.maintenance_interval_sec));
     maint_timer.async_wait([&](const asio::error_code& ec) {
-      if (ec || !maint_running) return;
-      const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::system_clock::now().time_since_epoch())
-                              .count();
-      const auto rep = maintenance.run_once(now);
-      maint_cycles_total.fetch_add(1, std::memory_order_relaxed);
-      maint_pruned_messages_total.fetch_add(rep.pruned_messages, std::memory_order_relaxed);
-      maint_pruned_media_total.fetch_add(rep.pruned_media_blobs, std::memory_order_relaxed);
-      logger.info("maintenance", "cycle_completed",
-                  {{"chats_scanned", rep.chats_scanned},
-                   {"pruned_messages", rep.pruned_messages},
-                   {"pruned_media_blobs", rep.pruned_media_blobs},
-                   {"checkpoints_created", rep.checkpoints_created}});
+      if (ec || !maint_running.load(std::memory_order_acquire)) return;
+      if (!maint_in_flight.exchange(true, std::memory_order_acq_rel)) {
+        asio::post(maint_pool, [&]() {
+          struct InFlightGuard {
+            std::atomic<bool>& flag;
+            ~InFlightGuard() { flag.store(false, std::memory_order_release); }
+          } guard{maint_in_flight};
+          if (!maint_running.load(std::memory_order_acquire)) return;
+          const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+          const auto rep = maintenance.run_once(now);
+          maint_cycles_total.fetch_add(1, std::memory_order_relaxed);
+          maint_pruned_messages_total.fetch_add(rep.pruned_messages, std::memory_order_relaxed);
+          maint_pruned_media_total.fetch_add(rep.pruned_media_blobs, std::memory_order_relaxed);
+          logger.info("maintenance", "cycle_completed",
+                      {{"chats_scanned", rep.chats_scanned},
+                       {"pruned_messages", rep.pruned_messages},
+                       {"pruned_media_blobs", rep.pruned_media_blobs},
+                       {"checkpoints_created", rep.checkpoints_created}});
+        });
+      }
       schedule_maintenance();
     });
   };
-  if (maint_running) {
+  if (maint_running.load(std::memory_order_acquire)) {
     schedule_maintenance();
   }
 
-  // Wire SIGINT/SIGTERM handler to trigger graceful Track B shutdown-wipe before stopping io_ctx.
+  // Wire SIGINT/SIGTERM handler to broadcast TrackBShutdownWipe and allow a brief async drain
+  // window (250 ms) so queued wipe frames flush over live TLS sockets before stopping io_ctx.
+  asio::steady_timer shutdown_drain_timer(io_ctx);
   asio::signal_set signals(io_ctx, SIGINT, SIGTERM);
   signals.async_wait([&](const asio::error_code&, int signo) {
     logger.info("daemon", "graceful_shutdown_started", {{"signal", signo}});
-    maint_running = false;
+    maint_running.store(false, std::memory_order_release);
     maint_timer.cancel();
     gateway.stop();  // Broadcasts TrackBShutdownWipe to all online Track B peers
     control_http.stop();
-    io_ctx.stop();
+    shutdown_drain_timer.expires_after(std::chrono::milliseconds(250));
+    shutdown_drain_timer.async_wait([&](const asio::error_code&) { io_ctx.stop(); });
   });
 
   gateway.start();
@@ -482,6 +497,7 @@ int main(int argc, char** argv) {
                {"control_bind", cfg.control_bind},
                {"control_port", control_http.bound_port()}});
   io_ctx.run();
+  maint_pool.join();
   logger.info("daemon", "server_stopped");
   return 0;
 }

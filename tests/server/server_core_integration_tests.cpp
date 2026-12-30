@@ -474,8 +474,19 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
   std::ifstream ifs(mig_path);
   std::ostringstream oss;
   oss << ifs.rdbuf();
-  const auto mig = store.apply_migrations(oss.str());
+  const auto mig = store.apply_versioned_migration("0001_initial_track_a_schema", oss.str(), 1'700'000'000'000LL);
   ASSERT_TRUE(mig.ok()) << mig.message;
+  // Re-applying identical SQL must succeed idempotently; tampered SQL must return InvalidSignature.
+  ASSERT_TRUE(store.apply_versioned_migration("0001_initial_track_a_schema", oss.str(), 1'700'000'000'001LL).ok());
+  EXPECT_EQ(store.apply_versioned_migration("0001_initial_track_a_schema", "-- tampered", 1'700'000'000'002LL).code,
+            ProtocolErrorCode::InvalidSignature);
+
+  // Verify MySQL NotFound parity on nonexistent user_id / chat_id updates (CLIENT_FOUND_ROWS).
+  const std::string ghost_user = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  const std::string ghost_chat = PrefixedUuidV7::generate(EntityPrefix::ChatA).str();
+  EXPECT_EQ(store.set_user_dm_policy(ghost_user, "nobody").code, ProtocolErrorCode::NotFound);
+  EXPECT_EQ(store.update_user_status(ghost_user, "disabled").code, ProtocolErrorCode::NotFound);
+  EXPECT_EQ(store.rename_chat(ghost_chat, "Nope").code, ProtocolErrorCode::NotFound);
 
   const int64_t now = 1'700'000'000'000LL;
   const auto tak_kp = X25519KeyPair::generate();
@@ -503,7 +514,15 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
   mysql_admin.password_hash = "unused";
   mysql_admin.identity_ed25519_pub = admin_sign_kp.public_key;
   mysql_admin.created_at_ms = now;
+  mysql_admin.dm_policy = "shared_chat_only";
   ASSERT_TRUE(store.create_user(mysql_admin).ok());
+  const auto loaded_admin = store.find_user_by_id(admin_id);
+  ASSERT_TRUE(loaded_admin.ok());
+  EXPECT_EQ(loaded_admin.value->dm_policy, "shared_chat_only");
+  ASSERT_TRUE(store.set_user_dm_policy(admin_id, "nobody").ok());
+  const auto reloaded_admin = store.find_user_by_id(admin_id);
+  ASSERT_TRUE(reloaded_admin.ok());
+  EXPECT_EQ(reloaded_admin.value->dm_policy, "nobody");
 
   ASSERT_TRUE(store.create_chat(ChatRecord{chat_id, "group", "MySQL-Test", 1, std::nullopt, std::nullopt, {}, {}, now}).ok());
   ASSERT_TRUE(store.upsert_chat_member(ChatMemberRecord{
@@ -1007,6 +1026,34 @@ TEST(StorageP0HardeningTest, SqliteIndexesAndCasOrphanStagingSweep) {
 
   std::error_code ec;
   std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST(StorageP0HardeningTest, VersionedMigrationIdempotencyAndTamperRejection) {
+  SqliteTrackAStore store(":memory:");
+  const std::string mig_sql = read_sqlite_migration();
+  ASSERT_TRUE(store.apply_versioned_migration("0001_initial_track_a_schema", mig_sql, 1000).ok());
+  // Re-running the exact same version + SQL must succeed idempotently.
+  ASSERT_TRUE(store.apply_versioned_migration("0001_initial_track_a_schema", mig_sql, 2000).ok());
+  // Modifying the SQL for an already-applied version MUST fail with InvalidSignature.
+  const auto tampered =
+      store.apply_versioned_migration("0001_initial_track_a_schema", mig_sql + "\n-- drift", 3000);
+  EXPECT_FALSE(tampered.ok());
+  EXPECT_EQ(tampered.code, ProtocolErrorCode::InvalidSignature);
+
+  // Verify create_user persists dm_policy and display_name cleanly.
+  UserRecord u;
+  u.user_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+  u.username = "bot_dm_check";
+  u.password_hash = "h";
+  u.identity_ed25519_pub = Ed25519KeyPair::generate().public_key;
+  u.created_at_ms = 4000;
+  u.display_name = "Helper Bot";
+  u.dm_policy = "nobody";
+  ASSERT_TRUE(store.create_user(u).ok());
+  const auto fetched = store.find_user_by_id(u.user_id);
+  ASSERT_TRUE(fetched.ok());
+  EXPECT_EQ(fetched.value->display_name, "Helper Bot");
+  EXPECT_EQ(fetched.value->dm_policy, "nobody");
 }
 
 }  // namespace

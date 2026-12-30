@@ -53,6 +53,9 @@ class SqliteTrackAStore final : public ITrackAStore {
   bool is_open() const noexcept { return db_ != nullptr; }
 
   StorageStatus apply_migrations(std::string_view migration_sql) override;
+  StorageStatus apply_versioned_migration(std::string_view version,
+                                          std::string_view migration_sql,
+                                          int64_t applied_at_ms) override;
 
   StorageResult<ServerPolicyRecord> get_policy() override;
   StorageStatus upsert_policy(const ServerPolicyRecord& policy) override;
