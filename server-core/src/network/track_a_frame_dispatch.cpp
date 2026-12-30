@@ -256,9 +256,30 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
     }
 
     if (header.msg_type == FrameMsgType::TrackAMediaUploadChunk && cas_media_ != nullptr) {
+      if (principal.is_guest) {
+        return make_error(ProtocolErrorCode::Forbidden, "guests cannot upload Track A media");
+      }
       teleneko::proto::media::MediaUploadChunkRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
         return make_error(ProtocolErrorCode::BadFrameHeader, "malformed MediaUploadChunkRequest");
+      }
+      if (!req.chat_id().empty()) {
+        // When a chat_id is supplied, enforce active membership and L2 allow_media_upload policy.
+        const auto cutoff_res = track_a_.authorize_active_member_and_cutoff(
+            req.chat_id(), principal.principal_id, now_ms);
+        if (!cutoff_res.ok()) {
+          return make_error(cutoff_res.status.code, cutoff_res.status.message,
+                            cutoff_res.status.code == ProtocolErrorCode::TrackViolation);
+        }
+      }
+      if (req.chunk_offset() != 0) {
+        return make_error(ProtocolErrorCode::InvalidIdentifier,
+                          "multi-chunk CAS upload offset > 0 is not supported");
+      }
+      constexpr size_t kMaxSingleUploadBytes = 8U * 1024U * 1024U;
+      if (req.chunk_data().size() > kMaxSingleUploadBytes) {
+        return make_error(ProtocolErrorCode::PayloadTooLarge,
+                          "CAS media blob exceeds maximum single-upload limit");
       }
       const std::span<const uint8_t> chunk(
           reinterpret_cast<const uint8_t*>(req.chunk_data().data()), req.chunk_data().size());
@@ -492,22 +513,44 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    auto parse_chat_role = [](std::string_view role_str,
+                              bool empty_defaults_member) -> std::optional<shared::identity::ChatRole> {
+      if (role_str.empty() && empty_defaults_member) return shared::identity::ChatRole::Member;
+      if (role_str == "guest") return shared::identity::ChatRole::Guest;
+      if (role_str == "member") return shared::identity::ChatRole::Member;
+      if (role_str == "moderator") return shared::identity::ChatRole::Moderator;
+      if (role_str == "admin") return shared::identity::ChatRole::Admin;
+      if (role_str == "owner") return shared::identity::ChatRole::Owner;
+      return std::nullopt;
+    };
+
     if (header.msg_type == FrameMsgType::TrackAInviteMember) {
       teleneko::proto::track_a::InviteMemberRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
         return make_error(ProtocolErrorCode::BadFrameHeader, "malformed InviteMemberRequest");
       }
-      shared::identity::ChatRole role = shared::identity::ChatRole::Member;
-      if (req.role() == "guest") role = shared::identity::ChatRole::Guest;
-      else if (req.role() == "moderator") role = shared::identity::ChatRole::Moderator;
-      else if (req.role() == "admin") role = shared::identity::ChatRole::Admin;
-      else if (req.role() == "owner") role = shared::identity::ChatRole::Owner;
+      const auto parsed_role = parse_chat_role(req.role(), true);
+      if (!parsed_role.has_value()) {
+        return make_error(ProtocolErrorCode::InvalidIdentifier, "unknown role name");
+      }
 
       const auto res = track_a_.invite_member(
-          req.chat_id(), principal.principal_id, req.target_principal_id(), role, now_ms);
+          req.chat_id(), principal.principal_id, req.target_principal_id(), *parsed_role, now_ms);
       if (!res.ok()) {
         return make_error(res.status.code, res.status.message,
                           res.status.code == ProtocolErrorCode::TrackViolation);
+      }
+      if (track_a_push_fanout_) {
+        teleneko::proto::track_a::EpochRotateEvent ev;
+        ev.set_chat_id(res.value->chat_id);
+        ev.set_new_epoch(res.value->joined_epoch);
+        ev.set_rotated_at_ms(now_ms);
+        std::string push_wire;
+        if (ev.SerializeToString(&push_wire)) {
+          track_a_push_fanout_(res.value->chat_id, principal.principal_id, principal.device_id,
+                               FrameMsgType::TrackAEpochRotate,
+                               std::vector<uint8_t>(push_wire.begin(), push_wire.end()));
+        }
       }
       teleneko::proto::track_a::InviteMemberResponse resp;
       resp.set_chat_id(res.value->chat_id);
@@ -675,18 +718,13 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
         return make_error(ProtocolErrorCode::BadFrameHeader, "malformed SetMemberRoleRequest",
                           false, header.request_id);
       }
-      shared::identity::ChatRole new_role = shared::identity::ChatRole::Member;
-      if (req.new_role() == "guest") new_role = shared::identity::ChatRole::Guest;
-      else if (req.new_role() == "member") new_role = shared::identity::ChatRole::Member;
-      else if (req.new_role() == "moderator") new_role = shared::identity::ChatRole::Moderator;
-      else if (req.new_role() == "admin") new_role = shared::identity::ChatRole::Admin;
-      else if (req.new_role() == "owner") new_role = shared::identity::ChatRole::Owner;
-      else {
+      const auto parsed_role = parse_chat_role(req.new_role(), false);
+      if (!parsed_role.has_value()) {
         return make_error(ProtocolErrorCode::InvalidIdentifier, "unknown role name",
                           false, header.request_id);
       }
       const auto res = track_a_.set_member_role(
-          req.chat_id(), principal.principal_id, req.target_principal_id(), new_role, now_ms);
+          req.chat_id(), principal.principal_id, req.target_principal_id(), *parsed_role, now_ms);
       if (!res.ok()) {
         return make_error(res.status.code, res.status.message,
                           res.status.code == ProtocolErrorCode::TrackViolation,

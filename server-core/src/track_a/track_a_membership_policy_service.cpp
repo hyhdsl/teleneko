@@ -30,6 +30,70 @@ using shared::identity::role_to_string;
 using shared::protocol::CanonicalSerializer;
 using shared::protocol::ProtocolErrorCode;
 
+namespace {
+
+int chat_role_rank(shared::identity::ChatRole role) noexcept {
+  switch (role) {
+    case shared::identity::ChatRole::Guest:
+      return 0;
+    case shared::identity::ChatRole::Member:
+      return 1;
+    case shared::identity::ChatRole::Moderator:
+      return 2;
+    case shared::identity::ChatRole::Admin:
+      return 3;
+    case shared::identity::ChatRole::Owner:
+      return 4;
+  }
+  return 0;
+}
+
+}  // namespace
+
+size_t TrackAChatService::seal_fresh_epoch_key_for_active_members(
+    std::string_view chat_id,
+    uint64_t epoch,
+    int64_t now_ms,
+    std::string_view capture_principal_id,
+    std::vector<uint8_t>* captured_bundle) {
+  const auto fresh_epoch_key = shared::crypto::SecureByteBuffer::random(
+      shared::crypto::EpochKeyDistributor::kEpochKeyBytes);
+  size_t sealed_device_count = 0;
+  const auto active_members = store_.list_active_chat_members(chat_id);
+  if (!active_members.ok()) {
+    return 0;
+  }
+  for (auto member : *active_members.value) {
+    const auto parsed = PrefixedUuidV7::parse(member.principal_id);
+    if (!parsed.has_value() || !parsed->is_registered_user()) {
+      continue;
+    }
+    const auto devs = store_.list_active_devices(member.principal_id);
+    if (!devs.ok()) {
+      continue;
+    }
+    std::vector<shared::crypto::DeviceWrappedEpochKey> wrapped;
+    wrapped.reserve(devs.value->size());
+    for (const auto& dev : *devs.value) {
+      const auto sealed = shared::crypto::EpochKeyDistributor::seal_for_device(
+          chat_id, epoch, dev.device_id, fresh_epoch_key.span(), dev.dh_x25519_pub);
+      if (sealed.has_value()) {
+        wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{dev.device_id, *sealed});
+        ++sealed_device_count;
+      }
+    }
+    member.wrapped_epoch_key_for_devices =
+        shared::crypto::EpochKeyDistributor::encode_device_key_bundle(wrapped);
+    member.updated_at_ms = now_ms;
+    if (captured_bundle != nullptr && !capture_principal_id.empty() &&
+        member.principal_id == capture_principal_id) {
+      *captured_bundle = member.wrapped_epoch_key_for_devices;
+    }
+    (void)store_.upsert_chat_member(member);
+  }
+  return sealed_device_count;
+}
+
 storage::StorageResult<std::vector<storage::ChatSummaryRecord>>
 TrackAChatService::list_chats_for_principal(std::string_view principal_id, int64_t now_ms) {
   auto res = store_.list_chats_for_principal(principal_id);
@@ -135,37 +199,8 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::join_publi
   if (new_epoch.ok()) {
     updated_chat.current_epoch = *new_epoch.value;
     m.joined_epoch = *new_epoch.value;
-    const auto fresh_epoch_key = shared::crypto::SecureByteBuffer::random(
-        shared::crypto::EpochKeyDistributor::kEpochKeyBytes);
-    const auto active_members = store_.list_active_chat_members(chat_id);
-    if (active_members.ok()) {
-      for (auto member : *active_members.value) {
-        const auto parsed = PrefixedUuidV7::parse(member.principal_id);
-        if (!parsed.has_value() || !parsed->is_registered_user()) {
-          continue;
-        }
-        const auto devs = store_.list_active_devices(member.principal_id);
-        if (!devs.ok()) {
-          continue;
-        }
-        std::vector<shared::crypto::DeviceWrappedEpochKey> wrapped;
-        wrapped.reserve(devs.value->size());
-        for (const auto& dev : *devs.value) {
-          const auto sealed = shared::crypto::EpochKeyDistributor::seal_for_device(
-              chat_id, *new_epoch.value, dev.device_id, fresh_epoch_key.span(), dev.dh_x25519_pub);
-          if (sealed.has_value()) {
-            wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{dev.device_id, *sealed});
-          }
-        }
-        member.wrapped_epoch_key_for_devices =
-            shared::crypto::EpochKeyDistributor::encode_device_key_bundle(wrapped);
-        member.updated_at_ms = now_ms;
-        if (member.principal_id == principal_id) {
-          m.wrapped_epoch_key_for_devices = member.wrapped_epoch_key_for_devices;
-        }
-        (void)store_.upsert_chat_member(member);
-      }
-    }
+    (void)seal_fresh_epoch_key_for_active_members(
+        chat_id, *new_epoch.value, now_ms, principal_id, &m.wrapped_epoch_key_for_devices);
   }
 
   if (auto audit_st = record_audit_event(
@@ -220,7 +255,8 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
         ProtocolErrorCode::InvalidIdentifier, "invalid chat_type or empty title");
   }
 
-  // Deduplicate 1:1 direct chats: reuse an existing active 2-member direct chat if present.
+  // Deduplicate 1:1 direct chats: strictly require exactly 1 registered user peer
+  // (preventing >1-peer or guest bypasses of user blocks and dm_policy).
   if (chat_type == "direct") {
     std::vector<std::string> peers;
     for (const auto& mid : initial_member_ids) {
@@ -229,39 +265,68 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
         peers.push_back(mid);
       }
     }
-    if (peers.size() == 1U) {
-      // Reject direct chat creation/reuse when either peer has blocked the other.
-      const auto blk1 = store_.is_user_blocked(peers[0], creator_user_id);
-      const auto blk2 = store_.is_user_blocked(creator_user_id, peers[0]);
-      if ((blk1.ok() && *blk1.value) || (blk2.ok() && *blk2.value)) {
-        return storage::StorageResult<storage::ChatSummaryRecord>::failure(
-            ProtocolErrorCode::Forbidden, "cannot open direct chat due to user block");
-      }
-      const auto existing_chats = store_.list_chats_for_principal(creator_user_id);
-      if (existing_chats.ok()) {
-        for (const auto& summary : *existing_chats.value) {
-          if (summary.chat.chat_type != "direct") continue;
-          const auto members = store_.list_active_chat_members(summary.chat.chat_id);
-          if (!members.ok() || members.value->size() != 2U) continue;
-          bool has_creator = false;
-          bool has_peer = false;
-          for (const auto& m : *members.value) {
-            if (m.principal_id == creator_user_id) has_creator = true;
-            if (m.principal_id == peers[0]) has_peer = true;
+    if (peers.size() != 1U) {
+      return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+          ProtocolErrorCode::InvalidIdentifier,
+          "direct chat requires exactly one peer registered user (u_<uuidv7>)");
+    }
+    const auto parsed_peer = PrefixedUuidV7::parse(peers[0]);
+    if (!parsed_peer.has_value() || !parsed_peer->is_registered_user()) {
+      return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+          ProtocolErrorCode::Forbidden,
+          "direct chat peer must be a registered user (u_<uuidv7>)");
+    }
+    // Reject direct chat creation/reuse when either peer has blocked the other.
+    const auto blk1 = store_.is_user_blocked(peers[0], creator_user_id);
+    const auto blk2 = store_.is_user_blocked(creator_user_id, peers[0]);
+    if ((blk1.ok() && *blk1.value) || (blk2.ok() && *blk2.value)) {
+      return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+          ProtocolErrorCode::Forbidden, "cannot open direct chat due to user block");
+    }
+    const auto existing_chats = store_.list_chats_for_principal(creator_user_id);
+    if (existing_chats.ok()) {
+      for (const auto& summary : *existing_chats.value) {
+        if (summary.chat.chat_type != "direct") continue;
+        const auto members = store_.list_active_chat_members(summary.chat.chat_id);
+        if (!members.ok() || members.value->size() != 2U) continue;
+        bool has_creator = false;
+        bool has_peer = false;
+        for (const auto& m : *members.value) {
+          if (m.principal_id == creator_user_id) has_creator = true;
+          if (m.principal_id == peers[0]) has_peer = true;
+        }
+        if (has_creator && has_peer) {
+          if (out_already_existed != nullptr) {
+            *out_already_existed = true;
           }
-          if (has_creator && has_peer) {
-            if (out_already_existed != nullptr) {
-              *out_already_existed = true;
-            }
-            return storage::StorageResult<storage::ChatSummaryRecord>::success(summary);
-          }
+          return storage::StorageResult<storage::ChatSummaryRecord>::success(summary);
         }
       }
-      // Creating a brand-new 1:1 direct chat must also satisfy the target's dm_policy.
-      const auto dm_st = check_direct_message_allowed(creator_user_id, peers[0]);
-      if (!dm_st.ok()) {
-        return storage::StorageResult<storage::ChatSummaryRecord>::failure(dm_st.code,
-                                                                           dm_st.message);
+    }
+    // Creating a brand-new 1:1 direct chat must also satisfy the target's dm_policy.
+    const auto dm_st = check_direct_message_allowed(creator_user_id, peers[0]);
+    if (!dm_st.ok()) {
+      return storage::StorageResult<storage::ChatSummaryRecord>::failure(dm_st.code,
+                                                                         dm_st.message);
+    }
+  } else if (!initial_member_ids.empty()) {
+    // Validate initial members on group/channel/room creation against L1 guest policy and user blocks.
+    const auto pol = store_.get_policy();
+    const bool l1_guests = pol.ok() && pol.value->guest_enabled;
+    for (const auto& mid : initial_member_ids) {
+      if (mid == creator_user_id) continue;
+      const auto pm = PrefixedUuidV7::parse(mid);
+      if (!pm.has_value() || (!pm->is_registered_user() && !pm->is_guest())) continue;
+      if (pm->is_guest() && !l1_guests) {
+        return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+            ProtocolErrorCode::Forbidden, "guests are disabled by server policy");
+      }
+      if (pm->is_registered_user()) {
+        const auto blk = store_.is_user_blocked(mid, creator_user_id);
+        if (blk.ok() && *blk.value) {
+          return storage::StorageResult<storage::ChatSummaryRecord>::failure(
+              ProtocolErrorCode::Forbidden, "target user has blocked the chat creator");
+        }
       }
     }
   }
@@ -276,25 +341,6 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
     return storage::StorageResult<storage::ChatSummaryRecord>::failure(st.code, st.message);
   }
 
-  // Generate epoch 1 symmetric group key and seal it to each active member's devices.
-  const auto epoch_key =
-      shared::crypto::SecureByteBuffer::random(shared::crypto::EpochKeyDistributor::kEpochKeyBytes);
-
-  auto seal_for_user = [&](std::string_view uid) -> std::vector<uint8_t> {
-    const auto devs = store_.list_active_devices(uid);
-    if (!devs.ok() || devs.value->empty()) return {};
-    std::vector<shared::crypto::DeviceWrappedEpochKey> wrapped;
-    wrapped.reserve(devs.value->size());
-    for (const auto& d : *devs.value) {
-      const auto sealed = shared::crypto::EpochKeyDistributor::seal_for_device(
-          chat.chat_id, 1, d.device_id, epoch_key.span(), d.dh_x25519_pub);
-      if (sealed.has_value()) {
-        wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{d.device_id, *sealed});
-      }
-    }
-    return shared::crypto::EpochKeyDistributor::encode_device_key_bundle(wrapped);
-  };
-
   storage::ChatMemberRecord owner;
   owner.chat_id = chat.chat_id;
   owner.principal_id = std::string(creator_user_id);
@@ -302,7 +348,6 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
   owner.permission_mask = shared::identity::default_permission_mask(owner.role);
   owner.joined_epoch = 1;
   owner.join_state = "active";
-  owner.wrapped_epoch_key_for_devices = seal_for_user(creator_user_id);
   owner.updated_at_ms = now_ms;
   if (auto st = store_.upsert_chat_member(owner); !st.ok()) {
     return storage::StorageResult<storage::ChatSummaryRecord>::failure(st.code, st.message);
@@ -320,12 +365,13 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
         pm->prefix(), shared::identity::default_permission_mask(m.role));
     m.joined_epoch = 1;
     m.join_state = "active";
-    if (pm->is_registered_user()) {
-      m.wrapped_epoch_key_for_devices = seal_for_user(mid);
-    }
     m.updated_at_ms = now_ms;
     (void)store_.upsert_chat_member(m);
   }
+
+  // Generate epoch 1 symmetric group key and seal it to every active registered member's devices.
+  (void)seal_fresh_epoch_key_for_active_members(
+      chat.chat_id, 1, now_ms, creator_user_id, &owner.wrapped_epoch_key_for_devices);
 
   (void)record_audit_event(creator_user_id, "user", "TRACK_A_CHAT_CREATED",
                            chat.chat_id, chat.chat_id,
@@ -353,6 +399,10 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
   if (!chat.ok()) {
     return storage::StorageResult<storage::ChatMemberRecord>::failure(
         ProtocolErrorCode::NotFound, "chat not found");
+  }
+  if (chat.value->chat_type == "direct") {
+    return storage::StorageResult<storage::ChatMemberRecord>::failure(
+        ProtocolErrorCode::Forbidden, "cannot invite members into a 1:1 direct chat");
   }
   const auto actor = store_.find_chat_member(chat_id, actor_user_id);
   const bool has_rbac_invite =
@@ -403,9 +453,21 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
   if (auto st = store_.upsert_chat_member(rec); !st.ok()) {
     return storage::StorageResult<storage::ChatMemberRecord>::failure(st.code, st.message);
   }
+  // Rotate to a fresh epoch and seal the new 256-bit epoch key to all active registered members
+  // (including the newly invited member) for immediate participation and backward secrecy.
+  uint64_t active_epoch = rec.joined_epoch;
+  const auto new_epoch = store_.increment_chat_epoch(chat_id);
+  if (new_epoch.ok()) {
+    active_epoch = *new_epoch.value;
+    rec.joined_epoch = active_epoch;
+    (void)seal_fresh_epoch_key_for_active_members(
+        chat_id, active_epoch, now_ms, target_principal_id, &rec.wrapped_epoch_key_for_devices);
+  }
   (void)record_audit_event(actor_user_id, "admin", "TRACK_A_MEMBER_INVITED",
                            std::string(chat_id), std::string(target_principal_id),
-                           "{\"role\":\"" + std::string(role_to_string(role)) + "\"}", now_ms);
+                           "{\"role\":\"" + std::string(role_to_string(role)) +
+                               "\",\"new_epoch\":" + std::to_string(active_epoch) + "}",
+                           now_ms);
   return storage::StorageResult<storage::ChatMemberRecord>::success(std::move(rec));
 }
 
@@ -435,6 +497,18 @@ storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch
     std::string_view actor_user_id,
     std::string_view target_principal_id,
     int64_t now_ms) {
+  const auto chat = store_.find_chat(chat_id);
+  if (!chat.ok()) {
+    return storage::StorageResult<uint64_t>::failure(ProtocolErrorCode::NotFound, "chat not found");
+  }
+  if (chat.value->chat_type == "direct") {
+    return storage::StorageResult<uint64_t>::failure(
+        ProtocolErrorCode::Forbidden, "cannot kick members from a 1:1 direct chat");
+  }
+  if (actor_user_id == target_principal_id) {
+    return storage::StorageResult<uint64_t>::failure(
+        ProtocolErrorCode::Forbidden, "cannot kick self; use leave_chat instead");
+  }
   const auto actor = store_.find_chat_member(chat_id, actor_user_id);
   if (!actor.ok() || actor.value->join_state != "active" ||
       !has_permission(actor.value->permission_mask, PermissionBit::KickMembers)) {
@@ -443,8 +517,14 @@ storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch
   }
 
   auto target = store_.find_chat_member(chat_id, target_principal_id);
-  if (!target.ok()) {
-    return storage::StorageResult<uint64_t>::failure(ProtocolErrorCode::NotFound, "target not in chat");
+  if (!target.ok() || target.value->join_state != "active") {
+    return storage::StorageResult<uint64_t>::failure(
+        ProtocolErrorCode::NotFound, "active target member not found in chat");
+  }
+  if (target.value->role == shared::identity::ChatRole::Owner ||
+      chat_role_rank(actor.value->role) <= chat_role_rank(target.value->role)) {
+    return storage::StorageResult<uint64_t>::failure(
+        ProtocolErrorCode::Forbidden, "insufficient role hierarchy to kick target member");
   }
   target.value->join_state = "kicked";
   target.value->wrapped_epoch_key_for_devices.clear();
@@ -459,36 +539,8 @@ storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch
   }
 
   // Generate fresh 256-bit epoch key and seal it via X25519 to each remaining active device.
-  const auto fresh_epoch_key =
-      shared::crypto::SecureByteBuffer::random(shared::crypto::EpochKeyDistributor::kEpochKeyBytes);
-  size_t sealed_device_count = 0;
-  const auto active_members = store_.list_active_chat_members(chat_id);
-  if (active_members.ok()) {
-    for (auto member : *active_members.value) {
-      const auto parsed = PrefixedUuidV7::parse(member.principal_id);
-      if (!parsed.has_value() || !parsed->is_registered_user()) {
-        continue;
-      }
-      const auto devs = store_.list_active_devices(member.principal_id);
-      if (!devs.ok()) {
-        continue;
-      }
-      std::vector<shared::crypto::DeviceWrappedEpochKey> wrapped;
-      wrapped.reserve(devs.value->size());
-      for (const auto& dev : *devs.value) {
-        const auto sealed = shared::crypto::EpochKeyDistributor::seal_for_device(
-            chat_id, *new_epoch.value, dev.device_id, fresh_epoch_key.span(), dev.dh_x25519_pub);
-        if (sealed.has_value()) {
-          wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{dev.device_id, *sealed});
-          ++sealed_device_count;
-        }
-      }
-      member.wrapped_epoch_key_for_devices =
-          shared::crypto::EpochKeyDistributor::encode_device_key_bundle(wrapped);
-      member.updated_at_ms = now_ms;
-      (void)store_.upsert_chat_member(member);
-    }
-  }
+  const size_t sealed_device_count =
+      seal_fresh_epoch_key_for_active_members(chat_id, *new_epoch.value, now_ms);
 
   (void)record_audit_event(
       actor_user_id, "admin", "TRACK_A_MEMBER_KICK_EPOCH_ROTATE",
@@ -545,32 +597,8 @@ storage::StorageResult<uint64_t> TrackAChatService::leave_chat_and_rotate_epoch(
   }
 
   // Rotate group epoch key for all remaining active registered members.
-  const auto fresh_epoch_key =
-      shared::crypto::SecureByteBuffer::random(shared::crypto::EpochKeyDistributor::kEpochKeyBytes);
-  size_t sealed_device_count = 0;
-  const auto active_after = store_.list_active_chat_members(chat_id);
-  if (active_after.ok()) {
-    for (auto rem : *active_after.value) {
-      const auto parsed = PrefixedUuidV7::parse(rem.principal_id);
-      if (!parsed.has_value() || !parsed->is_registered_user()) continue;
-      const auto devs = store_.list_active_devices(rem.principal_id);
-      if (!devs.ok()) continue;
-      std::vector<shared::crypto::DeviceWrappedEpochKey> wrapped;
-      wrapped.reserve(devs.value->size());
-      for (const auto& dev : *devs.value) {
-        const auto sealed = shared::crypto::EpochKeyDistributor::seal_for_device(
-            chat_id, *new_epoch.value, dev.device_id, fresh_epoch_key.span(), dev.dh_x25519_pub);
-        if (sealed.has_value()) {
-          wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{dev.device_id, *sealed});
-          ++sealed_device_count;
-        }
-      }
-      rem.wrapped_epoch_key_for_devices =
-          shared::crypto::EpochKeyDistributor::encode_device_key_bundle(wrapped);
-      rem.updated_at_ms = now_ms;
-      (void)store_.upsert_chat_member(rem);
-    }
-  }
+  const size_t sealed_device_count =
+      seal_fresh_epoch_key_for_active_members(chat_id, *new_epoch.value, now_ms);
 
   (void)record_audit_event(
       principal_id, "user", "TRACK_A_MEMBER_LEAVE_EPOCH_ROTATE",

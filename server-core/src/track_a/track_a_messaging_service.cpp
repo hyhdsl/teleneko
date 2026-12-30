@@ -122,6 +122,13 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
 
   std::array<uint8_t, 32> signer_pub{};
   if (parsed_sender->is_registered_user()) {
+    // Always verify the user account is still active (prevents disabled users from
+    // continuing to send over an already-authenticated TLS connection).
+    const auto user = store_.find_user_by_id(msg.sender_id);
+    if (!user.ok() || user.value->status != "active") {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::AuthenticationFailed, "sender user account not active");
+    }
     if (!msg.sender_device_id.empty()) {
       const auto devs = store_.list_active_devices(msg.sender_id);
       bool found = false;
@@ -139,11 +146,6 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
             ProtocolErrorCode::DeviceRevoked, "sender device is revoked or not registered");
       }
     } else {
-      const auto user = store_.find_user_by_id(msg.sender_id);
-      if (!user.ok() || user.value->status != "active") {
-        return storage::StorageResult<uint64_t>::failure(
-            ProtocolErrorCode::AuthenticationFailed, "sender user account not active");
-      }
       signer_pub = user.value->identity_ed25519_pub;
     }
   } else if (parsed_sender->is_guest()) {
@@ -192,11 +194,11 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
   // daily quota for @all.
   std::vector<std::string> dedup_mentions;
   if (!msg.mentioned_principal_ids.empty() || msg.mention_all) {
-    const auto chat_res = store_.find_chat(msg.chat_id);
-    if (!chat_res.ok()) {
-      return storage::StorageResult<uint64_t>::failure(chat_res.status.code, chat_res.status.message);
+    if (!cached_chat_meta.has_value()) {
+      return storage::StorageResult<uint64_t>::failure(
+          ProtocolErrorCode::NotFound, "chat not found");
     }
-    if (chat_res.value->chat_type == "direct") {
+    if (cached_chat_meta->chat_type == "direct") {
       return storage::StorageResult<uint64_t>::failure(
           ProtocolErrorCode::Forbidden, "mentions and @all are only allowed in group chats");
     }

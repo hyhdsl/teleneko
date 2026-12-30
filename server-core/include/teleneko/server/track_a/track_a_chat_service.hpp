@@ -474,6 +474,14 @@ class TrackAChatService {
   }
 
  private:
+  /// @brief Generates a fresh 256-bit epoch key and seals it to every active registered member's devices.
+  size_t seal_fresh_epoch_key_for_active_members(
+      std::string_view chat_id,
+      uint64_t epoch,
+      int64_t now_ms,
+      std::string_view capture_principal_id = {},
+      std::vector<uint8_t>* captured_bundle = nullptr);
+
   storage::ITrackAStore& store_;                         ///< Track A persistence store.
   shared::crypto::Ed25519KeyPair server_checkpoint_key_; ///< Server signing keypair for checkpoints/tombstones.
   mutable std::mutex audit_chain_mutex_;                 ///< Serializes `last_audit_hash_` chaining across threads.
