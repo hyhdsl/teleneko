@@ -138,12 +138,16 @@ std::vector<uint8_t> canonical_track_b_bind_offer_payload(
 
 /**
  * @brief Builds the canonical signing preimage for Track B SessionBindAccept
- *        (`"teleneko.v1.track_b.bind.accept"`).
+ *        (`"teleneko.v2.track_b.bind.accept"`).
  *
- * Authenticates the responder's ephemeral X25519 handshake public key and binds it to the
- * session ID and responder device identity.
+ * Authenticates the responder's ephemeral X25519 handshake public key and binds the
+ * complete handshake transcript (both user/device identities AND the initiator's
+ * ephemeral X25519 public key) to prevent server-side MitM key substitution.
  *
  * @param session_id Track B ephemeral session identifier (`s_<uuidv7>`).
+ * @param initiator_user_id Initiating registered user (`u_<uuidv7>`).
+ * @param initiator_device_id Initiating device (`d_<uuidv7>`).
+ * @param initiator_ephemeral_x25519_pub Initiator's 32-byte ephemeral X25519 public key.
  * @param peer_user_id Responding registered user (`u_<uuidv7>`).
  * @param peer_device_id Responding device (`d_<uuidv7>`).
  * @param ephemeral_x25519_pub Responder's 32-byte ephemeral X25519 public key.
@@ -152,9 +156,28 @@ std::vector<uint8_t> canonical_track_b_bind_offer_payload(
  */
 std::vector<uint8_t> canonical_track_b_bind_accept_payload(
     std::string_view session_id,
+    std::string_view initiator_user_id,
+    std::string_view initiator_device_id,
+    std::span<const uint8_t> initiator_ephemeral_x25519_pub,
     std::string_view peer_user_id,
     std::string_view peer_device_id,
     std::span<const uint8_t> ephemeral_x25519_pub,
     int64_t accepted_at_ms);
+
+/**
+ * @brief Computes a symmetric, out-of-band verifiable 60-digit Safety Number (12 groups of 5 digits)
+ *        for a 1:1 Track B device pair.
+ *
+ * Canonically orders both `(user_id, device_id, sign_ed25519_pub)` tuples so both endpoints
+ * independently derive the exact same Safety Number. Comparing this value out-of-band detects
+ * any server-side device directory key substitution (MitM).
+ */
+std::string compute_track_b_safety_number(
+    std::string_view user_a,
+    std::string_view device_a,
+    std::span<const uint8_t> sign_pub_a,
+    std::string_view user_b,
+    std::string_view device_b,
+    std::span<const uint8_t> sign_pub_b);
 
 }  // namespace teleneko::shared::crypto

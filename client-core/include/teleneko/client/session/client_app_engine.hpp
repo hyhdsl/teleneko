@@ -631,6 +631,21 @@ class ClientAppEngine {
       const std::string& stream_id);
 
   /**
+   * @brief Computes the symmetric 60-digit Safety Number for an active Track B session.
+   *
+   * Both participating devices independently derive the exact same Safety Number from their
+   * pinned Ed25519 signing public keys and user/device identifiers for out-of-band MitM detection.
+   */
+  EngineResult<std::string> get_track_b_safety_number(const std::string& session_id) const;
+
+  /**
+   * @brief Pins a trusted peer device's Ed25519 signing public key in the local TOFU cache.
+   */
+  void register_trusted_device_sign_key(const std::string& user_id,
+                                        const std::string& device_id,
+                                        const std::array<uint8_t, 32>& sign_ed25519_pub);
+
+  /**
    * @brief Sweeps and zeroes all expired Track B volatile messages across active sessions.
    */
   size_t sweep_expired_track_b_messages();
@@ -823,6 +838,7 @@ class ClientAppEngine {
     std::string session_id;
     std::string peer_user_id;
     std::string peer_device_id;
+    std::array<uint8_t, 32> peer_sign_ed25519_pub{};
     shared::crypto::X25519KeyPair own_ephemeral;
   };
 
@@ -830,12 +846,17 @@ class ClientAppEngine {
     std::string session_id;
     std::string initiator_user_id;
     std::string initiator_device_id;
+    std::string peer_user_id;
+    std::string peer_device_id;
     std::array<uint8_t, 32> initiator_ephemeral_pub{};
+    std::array<uint8_t, 64> bind_sig{};
     int64_t created_at_ms = 0;
   };
 
   struct PendingTrackBMediaStream {
     uint32_t next_chunk_index = 0;
+    uint32_t burn_after_read_sec = 30;
+    shared::crypto::SecureByteBuffer stream_key;
     std::vector<uint8_t> assembled;
     int64_t started_at_ms = 0;
   };
@@ -850,9 +871,9 @@ class ClientAppEngine {
     std::string session_id;
     std::string peer_user_id;
     std::string peer_device_id;
+    std::array<uint8_t, 32> peer_sign_ed25519_pub{};
     bool is_initiator = false;
     crypto::TrackBDoubleRatchetSession ratchet;
-    shared::crypto::SecureByteBuffer media_key;
     std::vector<TrackBVolatileNotice> unread_notices;
     std::vector<TrackBBurnAckNotice> burn_acks;
     std::unordered_map<std::string, PendingTrackBMediaStream> pending_media_streams;
@@ -918,6 +939,8 @@ class ClientAppEngine {
   std::unordered_map<std::string, ChatSummaryView> chats_;
   /// RAM-only typing users: `chat_id -> (sender_id -> expires_at_ms)`.
   std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> typing_state_;
+  /// TOFU cache of known device Ed25519 signing public keys: `"user_id:device_id" -> pubkey`.
+  std::unordered_map<std::string, std::array<uint8_t, 32>> known_device_sign_pubs_;
   /// Last verified Merkle checkpoint per Track A chat for hash-chain continuity.
   std::unordered_map<std::string, state::ClientCheckpointView> verified_checkpoints_;
   /// RAM-only Track B pending outgoing offers (wiped on disconnect/shutdown).

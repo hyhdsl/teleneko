@@ -10,8 +10,11 @@
 #include <openssl/kdf.h>
 #include <sodium.h>
 
+#include <algorithm>
 #include <memory>
 #include <stdexcept>
+
+#include "teleneko/shared/protocol/canonical_serializer.hpp"
 
 namespace teleneko::shared::crypto {
 
@@ -149,6 +152,34 @@ std::string sha256_hex(std::span<const uint8_t> data) {
     hex.push_back(kHexDigits[b & 0x0FU]);
   }
   return hex;
+}
+
+std::optional<SecureByteBuffer> derive_track_b_transcript_root_key(
+    std::span<const uint8_t> shared_dh_secret,
+    std::string_view session_id,
+    std::string_view initiator_user_id,
+    std::string_view initiator_device_id,
+    std::span<const uint8_t> initiator_ephemeral_pub,
+    std::string_view peer_user_id,
+    std::string_view peer_device_id,
+    std::span<const uint8_t> peer_ephemeral_pub) {
+  if (shared_dh_secret.size() != X25519KeyPair::kKeyBytes ||
+      initiator_ephemeral_pub.size() != X25519KeyPair::kKeyBytes ||
+      peer_ephemeral_pub.size() != X25519KeyPair::kKeyBytes ||
+      session_id.empty()) {
+    return std::nullopt;
+  }
+  std::array<uint8_t, 64> salt{};
+  std::copy(initiator_ephemeral_pub.begin(), initiator_ephemeral_pub.end(), salt.begin());
+  std::copy(peer_ephemeral_pub.begin(), peer_ephemeral_pub.end(), salt.begin() + 32);
+
+  protocol::CanonicalSerializer info("teleneko.v2.track_b.root");
+  info.write_string(session_id);
+  info.write_string(initiator_user_id);
+  info.write_string(initiator_device_id);
+  info.write_string(peer_user_id);
+  info.write_string(peer_device_id);
+  return hkdf_sha256(shared_dh_secret, salt, info.span(), 32U);
 }
 
 }  // namespace teleneko::shared::crypto

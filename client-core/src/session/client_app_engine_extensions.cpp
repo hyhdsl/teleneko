@@ -46,29 +46,27 @@ constexpr uint32_t kMediaDownloadChunkBytes = 256U * 1024U;
 constexpr size_t kTrackBMaxEphemeralMediaBytes = 8U * 1024U * 1024U;
 constexpr size_t kTrackBMediaChunkPlainBytes = 256U * 1024U;
 constexpr std::string_view kMediaFileAad = "teleneko.v1.media.file";
-constexpr std::string_view kTrackBRootSalt = "teleneko.v1.track_b.root";
-constexpr std::string_view kTrackBMediaSalt = "teleneko.v1.track_b.media";
 
-std::optional<SecureByteBuffer> derive_track_b_media_key(std::span<const uint8_t> root_key,
-                                                         std::string_view session_id) {
-  return shared::crypto::hkdf_sha256(
-      root_key,
-      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kTrackBMediaSalt.data()),
-                               kTrackBMediaSalt.size()),
-      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(session_id.data()),
-                               session_id.size()),
-      32U);
+std::string device_pub_cache_key(std::string_view user_id, std::string_view device_id) {
+  std::string k;
+  k.reserve(user_id.size() + 1U + device_id.size());
+  k.append(user_id);
+  k.push_back(':');
+  k.append(device_id);
+  return k;
 }
 
 std::vector<uint8_t> build_track_b_media_chunk_aad(std::string_view session_id,
                                                    std::string_view stream_id,
                                                    uint32_t chunk_index,
-                                                   bool is_final_chunk) {
-  shared::protocol::CanonicalSerializer ser("teleneko.v1.track_b.media_chunk");
+                                                   bool is_final_chunk,
+                                                   uint32_t burn_after_read_sec) {
+  shared::protocol::CanonicalSerializer ser("teleneko.v2.track_b.media_chunk");
   ser.write_string(session_id);
   ser.write_string(stream_id);
   ser.write_u32(chunk_index);
   ser.write_u32(is_final_chunk ? 1U : 0U);
+  ser.write_u32(burn_after_read_sec);
   return ser.bytes();
 }
 
@@ -191,6 +189,22 @@ EngineResult<UserDeviceDirectoryView> ClientAppEngine::lookup_user_devices(
     dv.last_seen_ms = d.last_seen_ms();
     dv.created_at_ms = d.created_at_ms();
     out.devices.push_back(std::move(dv));
+  }
+  {
+    // Populate local TOFU cache for Ed25519 device signing keys (reject silent key substitution).
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    for (const auto& dv : out.devices) {
+      const std::string key = device_pub_cache_key(out.user_id, dv.device_id);
+      const auto it = known_device_sign_pubs_.find(key);
+      if (it == known_device_sign_pubs_.end()) {
+        known_device_sign_pubs_.emplace(key, dv.sign_ed25519_pub);
+      } else if (it->second != dv.sign_ed25519_pub) {
+        return EngineResult<UserDeviceDirectoryView>::failure(
+            ProtocolErrorCode::InvalidSignature,
+            "TOFU violation: server returned changed Ed25519 signing key for pinned device " +
+                dv.device_id);
+      }
+    }
   }
   return EngineResult<UserDeviceDirectoryView>::success(std::move(out));
 }
@@ -624,14 +638,35 @@ EngineResult<crypto::GpgVerifyResult> ClientAppEngine::verify_message_gpg_signat
 // Track B (1:1 Online-Only, Device-Bound, RAM-Only Burn-After-Read)
 // ============================================================================
 
+void ClientAppEngine::register_trusted_device_sign_key(
+    const std::string& user_id,
+    const std::string& device_id,
+    const std::array<uint8_t, 32>& sign_ed25519_pub) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  known_device_sign_pubs_[device_pub_cache_key(user_id, device_id)] = sign_ed25519_pub;
+}
+
+EngineResult<std::string> ClientAppEngine::get_track_b_safety_number(
+    const std::string& session_id) const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  const auto it = track_b_sessions_.find(session_id);
+  if (it == track_b_sessions_.end()) {
+    return EngineResult<std::string>::failure(ProtocolErrorCode::NotFound,
+                                              "Track B session is not active");
+  }
+  return EngineResult<std::string>::success(shared::crypto::compute_track_b_safety_number(
+      user_id_, device_id_, device_sign_pub_, it->second.peer_user_id, it->second.peer_device_id,
+      it->second.peer_sign_ed25519_pub));
+}
+
 EngineResult<std::string> ClientAppEngine::initiate_track_b_session(
     const std::string& peer_user_id,
     const std::string& peer_device_id,
     std::chrono::milliseconds timeout) {
-  const std::string session_id = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
-  const int64_t created_at_ms = now_utc_ms();
-
-  teleneko::proto::track_b::SessionBindOffer offer;
+  // Resolve & pin the peer device's Ed25519 signing public key before initiating so the
+  // client can cryptographically authenticate the incoming SessionBindAccept (anti-MitM).
+  std::array<uint8_t, 32> peer_sign_pub{};
+  bool have_peer_key = false;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (!authenticated_ || is_guest_ || device_id_.empty()) {
@@ -639,6 +674,36 @@ EngineResult<std::string> ClientAppEngine::initiate_track_b_session(
           ProtocolErrorCode::TrackBGuestForbidden,
           "Track B requires an authenticated registered user device");
     }
+    const auto kit = known_device_sign_pubs_.find(device_pub_cache_key(peer_user_id, peer_device_id));
+    if (kit != known_device_sign_pubs_.end()) {
+      peer_sign_pub = kit->second;
+      have_peer_key = true;
+    }
+  }
+  if (!have_peer_key) {
+    const auto dir = lookup_user_devices(peer_user_id, "", timeout);
+    if (!dir.ok) {
+      return EngineResult<std::string>::failure(dir.code, dir.error);
+    }
+    for (const auto& d : dir.value->devices) {
+      if (d.device_id == peer_device_id) {
+        peer_sign_pub = d.sign_ed25519_pub;
+        have_peer_key = true;
+        break;
+      }
+    }
+    if (!have_peer_key) {
+      return EngineResult<std::string>::failure(
+          ProtocolErrorCode::NotFound, "target Track B peer device not found in user directory");
+    }
+  }
+
+  const std::string session_id = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
+  const int64_t created_at_ms = now_utc_ms();
+
+  teleneko::proto::track_b::SessionBindOffer offer;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     auto eph = X25519KeyPair::generate();
     std::array<uint8_t, 32> pk_tmp{};
     const auto ed_sk = derive_ed25519_sk(device_sign_seed_, pk_tmp);
@@ -661,7 +726,9 @@ EngineResult<std::string> ClientAppEngine::initiate_track_b_session(
     offer.set_bind_sig(sig->data(), sig->size());
 
     track_b_pending_offers_.emplace(
-        session_id, PendingTrackBOffer{session_id, peer_user_id, peer_device_id, std::move(eph)});
+        session_id,
+        PendingTrackBOffer{session_id, peer_user_id, peer_device_id, peer_sign_pub,
+                           std::move(eph)});
   }
 
   const auto rpc = send_rpc_frame(FrameTrack::TrackB, FrameMsgType::TrackBSessionOffer,
@@ -679,8 +746,12 @@ EngineResult<EmptyOk> ClientAppEngine::accept_track_b_session(
     const std::string& session_id,
     std::chrono::milliseconds timeout) {
   const int64_t accepted_at_ms = now_utc_ms();
-  teleneko::proto::track_b::SessionBindAccept accept;
 
+  IncomingTrackBOffer inc;
+  std::array<uint8_t, 32> initiator_sign_pub{};
+  bool have_init_key = false;
+  std::string local_uid;
+  std::string local_did;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (!authenticated_ || is_guest_ || device_id_.empty()) {
@@ -693,7 +764,63 @@ EngineResult<EmptyOk> ClientAppEngine::accept_track_b_session(
       return EngineResult<EmptyOk>::failure(ProtocolErrorCode::NotFound,
                                             "no pending incoming Track B offer for session_id");
     }
-    const IncomingTrackBOffer inc = it->second;
+    inc = it->second;
+    local_uid = user_id_;
+    local_did = device_id_;
+    const auto kit = known_device_sign_pubs_.find(
+        device_pub_cache_key(inc.initiator_user_id, inc.initiator_device_id));
+    if (kit != known_device_sign_pubs_.end()) {
+      initiator_sign_pub = kit->second;
+      have_init_key = true;
+    }
+  }
+
+  // Verify the offer is explicitly addressed to this exact (user_id, device_id) endpoint.
+  if (inc.peer_user_id != local_uid || inc.peer_device_id != local_did) {
+    return EngineResult<EmptyOk>::failure(
+        ProtocolErrorCode::InvalidSignature,
+        "Track B offer target endpoint mismatch (possible relay substitution)");
+  }
+
+  // Fetch & pin initiator's Ed25519 device signing key if not yet cached, then verify bind_sig.
+  if (!have_init_key) {
+    const auto dir = lookup_user_devices(inc.initiator_user_id, "", timeout);
+    if (!dir.ok) {
+      return EngineResult<EmptyOk>::failure(dir.code, dir.error);
+    }
+    for (const auto& d : dir.value->devices) {
+      if (d.device_id == inc.initiator_device_id) {
+        initiator_sign_pub = d.sign_ed25519_pub;
+        have_init_key = true;
+        break;
+      }
+    }
+    if (!have_init_key) {
+      return EngineResult<EmptyOk>::failure(
+          ProtocolErrorCode::InvalidSignature,
+          "Track B offer initiator device key not found");
+    }
+  }
+
+  const auto offer_pre = shared::crypto::canonical_track_b_bind_offer_payload(
+      inc.session_id, inc.initiator_user_id, inc.initiator_device_id,
+      inc.peer_user_id, inc.peer_device_id, inc.initiator_ephemeral_pub, inc.created_at_ms);
+  if (!shared::crypto::ed25519_verify(offer_pre, inc.bind_sig, initiator_sign_pub)) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    track_b_incoming_offers_.erase(session_id);
+    return EngineResult<EmptyOk>::failure(
+        ProtocolErrorCode::InvalidSignature,
+        "Track B offer Ed25519 signature verification failed (possible MitM)");
+  }
+
+  teleneko::proto::track_b::SessionBindAccept accept;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto it = track_b_incoming_offers_.find(session_id);
+    if (it == track_b_incoming_offers_.end()) {
+      return EngineResult<EmptyOk>::failure(ProtocolErrorCode::NotFound,
+                                            "pending incoming Track B offer disappeared");
+    }
 
     auto resp_eph = X25519KeyPair::generate();
     const auto shared_dh =
@@ -702,25 +829,15 @@ EngineResult<EmptyOk> ClientAppEngine::accept_track_b_session(
       return EngineResult<EmptyOk>::failure(ProtocolErrorCode::InvalidSignature,
                                             "Track B X25519 key agreement failed");
     }
-    const auto root_key = shared::crypto::hkdf_sha256(
-        shared_dh->span(),
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kTrackBRootSalt.data()),
-                                 kTrackBRootSalt.size()),
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(session_id.data()),
-                                 session_id.size()),
-        32U);
+    const auto resp_pub = resp_eph.public_key;
+    const auto root_key = shared::crypto::derive_track_b_transcript_root_key(
+        shared_dh->span(), session_id, inc.initiator_user_id, inc.initiator_device_id,
+        inc.initiator_ephemeral_pub, user_id_, device_id_, resp_pub);
     if (!root_key.has_value()) {
       return EngineResult<EmptyOk>::failure(ProtocolErrorCode::InternalError,
                                             "Track B root key derivation failed");
     }
 
-    auto media_key = derive_track_b_media_key(root_key->span(), session_id);
-    if (!media_key.has_value()) {
-      return EngineResult<EmptyOk>::failure(ProtocolErrorCode::InternalError,
-                                            "Track B media key derivation failed");
-    }
-
-    const auto resp_pub = resp_eph.public_key;
     auto ratchet = crypto::TrackBDoubleRatchetSession::create_responder(
         session_id, user_id_, device_id_, inc.initiator_user_id, inc.initiator_device_id,
         SecureByteBuffer(root_key->span()), std::move(resp_eph));
@@ -732,7 +849,8 @@ EngineResult<EmptyOk> ClientAppEngine::accept_track_b_session(
     std::array<uint8_t, 32> pk_tmp{};
     const auto ed_sk = derive_ed25519_sk(device_sign_seed_, pk_tmp);
     const auto pre = shared::crypto::canonical_track_b_bind_accept_payload(
-        session_id, user_id_, device_id_, resp_pub, accepted_at_ms);
+        session_id, inc.initiator_user_id, inc.initiator_device_id, inc.initiator_ephemeral_pub,
+        user_id_, device_id_, resp_pub, accepted_at_ms);
     const auto sig = shared::crypto::ed25519_sign(pre, ed_sk);
     if (!sig.has_value()) {
       return EngineResult<EmptyOk>::failure(ProtocolErrorCode::InternalError,
@@ -740,6 +858,10 @@ EngineResult<EmptyOk> ClientAppEngine::accept_track_b_session(
     }
 
     accept.set_session_id(session_id);
+    accept.set_initiator_user_id(inc.initiator_user_id);
+    accept.set_initiator_device_id(inc.initiator_device_id);
+    accept.set_initiator_ephemeral_x25519_pub(inc.initiator_ephemeral_pub.data(),
+                                              inc.initiator_ephemeral_pub.size());
     accept.set_peer_user_id(user_id_);
     accept.set_peer_device_id(device_id_);
     accept.set_ephemeral_x25519_pub(resp_pub.data(), resp_pub.size());
@@ -749,8 +871,8 @@ EngineResult<EmptyOk> ClientAppEngine::accept_track_b_session(
     track_b_incoming_offers_.erase(it);
     track_b_sessions_.emplace(
         session_id,
-        ActiveTrackBSessionEntry{session_id, inc.initiator_user_id, inc.initiator_device_id, false,
-                                 std::move(*ratchet), std::move(*media_key), {}, {}, {}, {}});
+        ActiveTrackBSessionEntry{session_id, inc.initiator_user_id, inc.initiator_device_id,
+                                 initiator_sign_pub, false, std::move(*ratchet), {}, {}, {}, {}});
   }
 
   const auto rpc = send_rpc_frame(FrameTrack::TrackB, FrameMsgType::TrackBSessionAccept,
@@ -786,7 +908,7 @@ EngineResult<uint32_t> ClientAppEngine::send_track_b_message(
     msg_num = pkt->msg_num;
     frame.set_session_id(pkt->session_id);
     frame.set_ratchet_dh_pub(pkt->dh_pub.data(), pkt->dh_pub.size());
-    frame.set_prev_chain_len(0);
+    frame.set_prev_chain_len(pkt->prev_chain_len);
     frame.set_msg_num(pkt->msg_num);
     frame.set_nonce(pkt->nonce.data(), pkt->nonce.size());
     frame.set_ciphertext(pkt->ciphertext.data(), pkt->ciphertext.size());
@@ -847,7 +969,6 @@ EngineResult<std::string> ClientAppEngine::send_track_b_ephemeral_media(
     std::span<const uint8_t> plaintext_bytes,
     uint32_t burn_after_read_sec,
     std::chrono::milliseconds timeout) {
-  (void)burn_after_read_sec;
   if (plaintext_bytes.empty()) {
     return EngineResult<std::string>::failure(ProtocolErrorCode::BadFrameHeader,
                                               "cannot send empty Track B ephemeral media");
@@ -856,17 +977,31 @@ EngineResult<std::string> ClientAppEngine::send_track_b_ephemeral_media(
     return EngineResult<std::string>::failure(ProtocolErrorCode::PayloadTooLarge,
                                               "Track B ephemeral media exceeds 8 MiB RAM limit");
   }
+  const uint32_t effective_ttl = (burn_after_read_sec == 0U) ? 30U : burn_after_read_sec;
 
-  SecureByteBuffer media_key_copy;
+  // Generate a fresh single-stream 256-bit key and seal it via the Double Ratchet so
+  // every ephemeral media stream inherits full Forward Secrecy and Post-Compromise Security.
+  SecureByteBuffer stream_key = SecureByteBuffer::random(32U);
+  teleneko::proto::track_b::RatchetMessageFrame key_env;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     auto it = track_b_sessions_.find(session_id);
-    if (it == track_b_sessions_.end() || it->second.ratchet.is_wiped() ||
-        it->second.media_key.size() != 32U) {
+    if (it == track_b_sessions_.end() || it->second.ratchet.is_wiped()) {
       return EngineResult<std::string>::failure(ProtocolErrorCode::NotFound,
                                                 "Track B session is not active");
     }
-    media_key_copy = SecureByteBuffer(it->second.media_key.span());
+    const auto pkt = it->second.ratchet.encrypt_message(stream_key.span(), effective_ttl);
+    if (!pkt.has_value()) {
+      return EngineResult<std::string>::failure(ProtocolErrorCode::InternalError,
+                                                "Track B Double Ratchet media key sealing failed");
+    }
+    key_env.set_session_id(pkt->session_id);
+    key_env.set_ratchet_dh_pub(pkt->dh_pub.data(), pkt->dh_pub.size());
+    key_env.set_prev_chain_len(pkt->prev_chain_len);
+    key_env.set_msg_num(pkt->msg_num);
+    key_env.set_nonce(pkt->nonce.data(), pkt->nonce.size());
+    key_env.set_ciphertext(pkt->ciphertext.data(), pkt->ciphertext.size());
+    key_env.set_burn_after_read_sec(effective_ttl);
   }
 
   const std::string stream_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
@@ -878,9 +1013,10 @@ EngineResult<std::string> ClientAppEngine::send_track_b_ephemeral_media(
         std::min<size_t>(kTrackBMediaChunkPlainBytes, plaintext_bytes.size() - offset);
     const bool is_final = (offset + chunk_len >= plaintext_bytes.size());
     const auto nonce = XChaCha20Poly1305Cipher::generate_nonce();
-    const auto aad = build_track_b_media_chunk_aad(session_id, stream_id, chunk_index, is_final);
+    const auto aad = build_track_b_media_chunk_aad(session_id, stream_id, chunk_index, is_final,
+                                                   effective_ttl);
     const auto ct = XChaCha20Poly1305Cipher::encrypt(
-        media_key_copy.span(), nonce, plaintext_bytes.subspan(offset, chunk_len), aad);
+        stream_key.span(), nonce, plaintext_bytes.subspan(offset, chunk_len), aad);
     if (!ct.has_value()) {
       return EngineResult<std::string>::failure(ProtocolErrorCode::InternalError,
                                                 "Track B ephemeral media encryption failed");
@@ -893,6 +1029,10 @@ EngineResult<std::string> ClientAppEngine::send_track_b_ephemeral_media(
     frame.set_is_final_chunk(is_final);
     frame.set_nonce(nonce.data(), nonce.size());
     frame.set_ciphertext(ct->data(), ct->size());
+    frame.set_burn_after_read_sec(effective_ttl);
+    if (chunk_index == 0U) {
+      *frame.mutable_key_envelope() = key_env;
+    }
 
     const auto rpc = send_rpc_frame(FrameTrack::TrackB, FrameMsgType::TrackBEphemeralMediaChunk,
                                     serialize_proto(frame), timeout);
@@ -979,6 +1119,7 @@ size_t ClientAppEngine::sweep_expired_track_b_messages() {
       for (auto pit = entry.pending_media_streams.begin();
            pit != entry.pending_media_streams.end();) {
         if (pit->second.started_at_ms + 60'000LL <= now_ms) {
+          pit->second.stream_key.wipe();
           if (!pit->second.assembled.empty()) {
             sodium_memzero(pit->second.assembled.data(), pit->second.assembled.size());
           }
@@ -998,10 +1139,10 @@ void ClientAppEngine::wipe_all_track_b_sessions() {
     std::lock_guard<std::mutex> lock(state_mutex_);
     for (auto& [sid, entry] : track_b_sessions_) {
       entry.ratchet.emergency_shutdown_wipe();
-      entry.media_key.wipe();
       entry.unread_notices.clear();
       entry.burn_acks.clear();
       for (auto& [mid, st] : entry.pending_media_streams) {
+        st.stream_key.wipe();
         if (!st.assembled.empty()) sodium_memzero(st.assembled.data(), st.assembled.size());
       }
       entry.pending_media_streams.clear();
@@ -1020,12 +1161,18 @@ void ClientAppEngine::wipe_all_track_b_sessions() {
 void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
   if (push.msg_type == FrameMsgType::TrackBSessionOffer) {
     teleneko::proto::track_b::SessionBindOffer offer;
-    if (!parse_proto(push.payload, offer) || offer.ephemeral_x25519_pub().size() != 32U) return;
+    if (!parse_proto(push.payload, offer) || offer.ephemeral_x25519_pub().size() != 32U ||
+        offer.bind_sig().size() != 64U) {
+      return;
+    }
     IncomingTrackBOffer inc;
     inc.session_id = offer.session_id();
     inc.initiator_user_id = offer.initiator_user_id();
     inc.initiator_device_id = offer.initiator_device_id();
+    inc.peer_user_id = offer.peer_user_id();
+    inc.peer_device_id = offer.peer_device_id();
     std::memcpy(inc.initiator_ephemeral_pub.data(), offer.ephemeral_x25519_pub().data(), 32U);
+    std::memcpy(inc.bind_sig.data(), offer.bind_sig().data(), 64U);
     inc.created_at_ms = offer.created_at_ms();
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1034,7 +1181,10 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
     notify_ui();
   } else if (push.msg_type == FrameMsgType::TrackBSessionAccept) {
     teleneko::proto::track_b::SessionBindAccept accept;
-    if (!parse_proto(push.payload, accept) || accept.ephemeral_x25519_pub().size() != 32U) return;
+    if (!parse_proto(push.payload, accept) || accept.ephemeral_x25519_pub().size() != 32U ||
+        accept.initiator_ephemeral_x25519_pub().size() != 32U || accept.bind_sig().size() != 64U) {
+      return;
+    }
     std::array<uint8_t, 32> peer_eph_pub{};
     std::memcpy(peer_eph_pub.data(), accept.ephemeral_x25519_pub().data(), 32U);
 
@@ -1043,20 +1193,38 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
       const auto it = track_b_pending_offers_.find(accept.session_id());
       if (it == track_b_pending_offers_.end()) return;
 
+      // Strict anti-MitM validation: verify responder identity, echoed initiator identity &
+      // ephemeral key, AND Ed25519 bind_sig against the peer device's pinned signing key.
+      if (accept.peer_user_id() != it->second.peer_user_id ||
+          accept.peer_device_id() != it->second.peer_device_id ||
+          accept.initiator_user_id() != user_id_ || accept.initiator_device_id() != device_id_) {
+        return;
+      }
+      if (!std::equal(it->second.own_ephemeral.public_key.begin(),
+                      it->second.own_ephemeral.public_key.end(),
+                      reinterpret_cast<const uint8_t*>(
+                          accept.initiator_ephemeral_x25519_pub().data()))) {
+        return;
+      }
+      const auto accept_pre = shared::crypto::canonical_track_b_bind_accept_payload(
+          accept.session_id(), user_id_, device_id_, it->second.own_ephemeral.public_key,
+          it->second.peer_user_id, it->second.peer_device_id, peer_eph_pub,
+          accept.accepted_at_ms());
+      const std::span<const uint8_t> sig_span(
+          reinterpret_cast<const uint8_t*>(accept.bind_sig().data()), accept.bind_sig().size());
+      if (!shared::crypto::ed25519_verify(accept_pre, sig_span,
+                                          it->second.peer_sign_ed25519_pub)) {
+        return;
+      }
+
       const auto shared_dh =
           shared::crypto::x25519_shared_secret(it->second.own_ephemeral.secret_key, peer_eph_pub);
       if (!shared_dh.has_value()) return;
-      const auto root_key = shared::crypto::hkdf_sha256(
-          shared_dh->span(),
-          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kTrackBRootSalt.data()),
-                                   kTrackBRootSalt.size()),
-          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(accept.session_id().data()),
-                                   accept.session_id().size()),
-          32U);
+      const auto root_key = shared::crypto::derive_track_b_transcript_root_key(
+          shared_dh->span(), accept.session_id(), user_id_, device_id_,
+          it->second.own_ephemeral.public_key, it->second.peer_user_id, it->second.peer_device_id,
+          peer_eph_pub);
       if (!root_key.has_value()) return;
-
-      auto media_key = derive_track_b_media_key(root_key->span(), accept.session_id());
-      if (!media_key.has_value()) return;
 
       auto ratchet = crypto::TrackBDoubleRatchetSession::create_initiator(
           accept.session_id(), user_id_, device_id_, it->second.peer_user_id,
@@ -1065,11 +1233,12 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
 
       const std::string peer_uid = it->second.peer_user_id;
       const std::string peer_did = it->second.peer_device_id;
+      const auto peer_sign_pub = it->second.peer_sign_ed25519_pub;
       track_b_pending_offers_.erase(it);
       track_b_sessions_.emplace(
           accept.session_id(),
-          ActiveTrackBSessionEntry{accept.session_id(), peer_uid, peer_did, true,
-                                   std::move(*ratchet), std::move(*media_key), {}, {}, {}, {}});
+          ActiveTrackBSessionEntry{accept.session_id(), peer_uid, peer_did, peer_sign_pub, true,
+                                   std::move(*ratchet), {}, {}, {}, {}});
     }
     notify_ui();
   } else if (push.msg_type == FrameMsgType::TrackBRatchetMessage) {
@@ -1081,6 +1250,7 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
     crypto::TrackBRatchetPacket pkt;
     pkt.session_id = frame.session_id();
     std::memcpy(pkt.dh_pub.data(), frame.ratchet_dh_pub().data(), 32U);
+    pkt.prev_chain_len = frame.prev_chain_len();
     pkt.msg_num = frame.msg_num();
     std::memcpy(pkt.nonce.data(), frame.nonce().data(), 24U);
     pkt.ciphertext.assign(frame.ciphertext().begin(), frame.ciphertext().end());
@@ -1107,30 +1277,76 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
     std::memcpy(nonce.data(), frame.nonce().data(), 24U);
     const std::span<const uint8_t> ct(
         reinterpret_cast<const uint8_t*>(frame.ciphertext().data()), frame.ciphertext().size());
+    const uint32_t frame_ttl =
+        (frame.burn_after_read_sec() == 0U) ? 30U : frame.burn_after_read_sec();
     const auto aad = build_track_b_media_chunk_aad(frame.session_id(), frame.stream_id(),
-                                                   frame.chunk_index(), frame.is_final_chunk());
+                                                   frame.chunk_index(), frame.is_final_chunk(),
+                                                   frame_ttl);
     const int64_t now_ms = now_utc_ms();
     bool completed = false;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       auto it = track_b_sessions_.find(frame.session_id());
-      if (it == track_b_sessions_.end() || it->second.ratchet.is_wiped() ||
-          it->second.media_key.size() != 32U) {
+      if (it == track_b_sessions_.end() || it->second.ratchet.is_wiped()) {
         return;
       }
-      auto plain = XChaCha20Poly1305Cipher::decrypt(it->second.media_key.span(), nonce, ct, aad);
-      if (!plain.has_value()) return;
 
-      auto& stream = it->second.pending_media_streams[frame.stream_id()];
-      if (stream.next_chunk_index == 0) {
-        stream.started_at_ms = now_ms;
+      if (frame.chunk_index() == 0U) {
+        if (!frame.has_key_envelope() || frame.key_envelope().ratchet_dh_pub().size() != 32U ||
+            frame.key_envelope().nonce().size() != 24U ||
+            frame.key_envelope().session_id() != frame.session_id()) {
+          return;
+        }
+        crypto::TrackBRatchetPacket key_pkt;
+        key_pkt.session_id = frame.key_envelope().session_id();
+        std::memcpy(key_pkt.dh_pub.data(), frame.key_envelope().ratchet_dh_pub().data(), 32U);
+        key_pkt.prev_chain_len = frame.key_envelope().prev_chain_len();
+        key_pkt.msg_num = frame.key_envelope().msg_num();
+        std::memcpy(key_pkt.nonce.data(), frame.key_envelope().nonce().data(), 24U);
+        key_pkt.ciphertext.assign(frame.key_envelope().ciphertext().begin(),
+                                  frame.key_envelope().ciphertext().end());
+        key_pkt.burn_after_read_sec = frame.key_envelope().burn_after_read_sec();
+        if (key_pkt.burn_after_read_sec != frame_ttl) {
+          return;
+        }
+
+        const auto vid = it->second.ratchet.decrypt_into_volatile_buffer(key_pkt, now_ms);
+        if (!vid.has_value()) return;
+        auto sk = it->second.ratchet.read_and_burn(*vid, now_ms);
+        if (!sk.has_value() || sk->size() != 32U) return;
+
+        PendingTrackBMediaStream fresh;
+        fresh.next_chunk_index = 0;
+        fresh.burn_after_read_sec = frame_ttl;
+        fresh.stream_key = std::move(*sk);
+        fresh.started_at_ms = now_ms;
+        it->second.pending_media_streams[frame.stream_id()] = std::move(fresh);
       }
-      if (frame.chunk_index() != stream.next_chunk_index ||
-          stream.assembled.size() + plain->size() > kTrackBMaxEphemeralMediaBytes) {
+
+      auto pit = it->second.pending_media_streams.find(frame.stream_id());
+      if (pit == it->second.pending_media_streams.end() ||
+          pit->second.stream_key.size() != 32U ||
+          pit->second.burn_after_read_sec != frame_ttl) {
+        return;
+      }
+      auto& stream = pit->second;
+      auto plain = XChaCha20Poly1305Cipher::decrypt(stream.stream_key.span(), nonce, ct, aad);
+      if (!plain.has_value()) {
+        stream.stream_key.wipe();
         if (!stream.assembled.empty()) {
           sodium_memzero(stream.assembled.data(), stream.assembled.size());
         }
-        it->second.pending_media_streams.erase(frame.stream_id());
+        it->second.pending_media_streams.erase(pit);
+        return;
+      }
+
+      if (frame.chunk_index() != stream.next_chunk_index ||
+          stream.assembled.size() + plain->size() > kTrackBMaxEphemeralMediaBytes) {
+        stream.stream_key.wipe();
+        if (!stream.assembled.empty()) {
+          sodium_memzero(stream.assembled.data(), stream.assembled.size());
+        }
+        it->second.pending_media_streams.erase(pit);
         return;
       }
       stream.assembled.insert(stream.assembled.end(), plain->data(), plain->data() + plain->size());
@@ -1138,12 +1354,14 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
 
       if (frame.is_final_chunk()) {
         SecureByteBuffer final_buf(stream.assembled);
+        const uint32_t ttl_sec = stream.burn_after_read_sec;
+        stream.stream_key.wipe();
         if (!stream.assembled.empty()) {
           sodium_memzero(stream.assembled.data(), stream.assembled.size());
         }
-        it->second.pending_media_streams.erase(frame.stream_id());
+        it->second.pending_media_streams.erase(pit);
         it->second.completed_media.emplace(
-            frame.stream_id(), CompletedTrackBMedia{std::move(final_buf), 30U, now_ms});
+            frame.stream_id(), CompletedTrackBMedia{std::move(final_buf), ttl_sec, now_ms});
         completed = true;
       }
     }

@@ -1502,6 +1502,14 @@ TEST(ClientAppEngineE2E, TrackBHandshakeBurnAfterReadMediaCasGovernanceMerkleAnd
   }
   ASSERT_TRUE(alice_active);
 
+  // Both endpoints must independently derive the exact same 60-digit Safety Number.
+  const auto alice_sn = alice.get_track_b_safety_number(sid);
+  const auto bob_sn = bob.get_track_b_safety_number(sid);
+  ASSERT_TRUE(alice_sn.ok) << alice_sn.error;
+  ASSERT_TRUE(bob_sn.ok) << bob_sn.error;
+  EXPECT_EQ(*alice_sn.value, *bob_sn.value);
+  EXPECT_EQ(alice_sn.value->size(), 71U);  // 12 groups of 5 digits + 11 spaces
+
   const std::string sec1 = "track-b-ephemeral-secret-1";
   ASSERT_TRUE(alice
                   .send_track_b_message(

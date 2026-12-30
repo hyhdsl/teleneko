@@ -1473,10 +1473,10 @@ void ClientAppEngine::on_session_event(const ClientEvent& ev) {
       // Track B is strictly online-only: zeroize all active sessions & handshakes on disconnect.
       for (auto& [sid, entry] : track_b_sessions_) {
         entry.ratchet.emergency_shutdown_wipe();
-        entry.media_key.wipe();
         entry.unread_notices.clear();
         entry.burn_acks.clear();
         for (auto& [mid, st] : entry.pending_media_streams) {
+          st.stream_key.wipe();
           if (!st.assembled.empty()) sodium_memzero(st.assembled.data(), st.assembled.size());
         }
         entry.pending_media_streams.clear();

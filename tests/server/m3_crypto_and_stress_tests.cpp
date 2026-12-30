@@ -168,16 +168,20 @@ TEST(M3SignatureVerificationTest, RejectsTamperedTrackAAndForgedTrackBBindSignat
   EXPECT_EQ(ok_offer_resp.msg_type, FrameMsgType::ControlAck);
   EXPECT_EQ(env.track_b.active_session_count(), 1U);
 
-  // Track B SessionBindAccept: forged rejected, valid accepted
+  // Track B SessionBindAccept: forged rejected, valid accepted (v2 full transcript)
   teleneko::proto::track_b::SessionBindAccept accept;
   accept.set_session_id(sid);
+  accept.set_initiator_user_id(alice_id);
+  accept.set_initiator_device_id(alice_dev_id);
+  accept.set_initiator_ephemeral_x25519_pub(alice_eph.public_key.data(), alice_eph.public_key.size());
   accept.set_peer_user_id(bob_id);
   accept.set_peer_device_id(bob_dev_id);
   accept.set_ephemeral_x25519_pub(bob_eph.public_key.data(), bob_eph.public_key.size());
   accept.set_accepted_at_ms(now + 10);
 
   const auto accept_pre = canonical_track_b_bind_accept_payload(
-      sid, bob_id, bob_dev_id, bob_eph.public_key, now + 10);
+      sid, alice_id, alice_dev_id, alice_eph.public_key, bob_id, bob_dev_id, bob_eph.public_key,
+      now + 10);
   const auto bad_acc_sig = *ed25519_sign(accept_pre, attacker_sign.secret_key);
   accept.set_bind_sig(bad_acc_sig.data(), bad_acc_sig.size());
   accept.SerializeToString(&wire);

@@ -166,13 +166,21 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
           accept.peer_device_id() != principal.device_id) {
         return make_error(ProtocolErrorCode::Forbidden, "spoofed Track B accept peer");
       }
-      if (accept.ephemeral_x25519_pub().size() != 32 || accept.bind_sig().size() != 64) {
-        return make_error(ProtocolErrorCode::InvalidSignature,
-                          "Track B accept requires 32-byte X25519 pubkey and 64-byte Ed25519 bind_sig");
+      if (accept.ephemeral_x25519_pub().size() != 32 ||
+          accept.initiator_ephemeral_x25519_pub().size() != 32 ||
+          accept.initiator_user_id().empty() || accept.initiator_device_id().empty() ||
+          accept.bind_sig().size() != 64) {
+        return make_error(
+            ProtocolErrorCode::InvalidSignature,
+            "Track B accept requires full v2 transcript fields (both 32-byte X25519 pubkeys, initiator IDs, and 64-byte Ed25519 bind_sig)");
       }
-      // Verify peer's Ed25519 device signature over the canonical bind-accept preimage.
+      // Verify peer's Ed25519 device signature over the canonical v2 transcript bind-accept preimage.
       const auto accept_preimage = shared::crypto::canonical_track_b_bind_accept_payload(
-          accept.session_id(), accept.peer_user_id(), accept.peer_device_id(),
+          accept.session_id(), accept.initiator_user_id(), accept.initiator_device_id(),
+          std::span<const uint8_t>(
+              reinterpret_cast<const uint8_t*>(accept.initiator_ephemeral_x25519_pub().data()),
+              accept.initiator_ephemeral_x25519_pub().size()),
+          accept.peer_user_id(), accept.peer_device_id(),
           std::span<const uint8_t>(
               reinterpret_cast<const uint8_t*>(accept.ephemeral_x25519_pub().data()),
               accept.ephemeral_x25519_pub().size()),

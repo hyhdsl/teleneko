@@ -96,4 +96,23 @@ std::array<uint8_t, 32> sha256_digest(std::span<const uint8_t> data);
  */
 std::string sha256_hex(std::span<const uint8_t> data);
 
+/**
+ * @brief Derives a 32-byte Track B initial Double Ratchet root key bound to the complete
+ *        handshake transcript (both ephemeral X25519 public keys and both device endpoints).
+ *
+ * Uses `initiator_ephemeral_pub(32) || peer_ephemeral_pub(32)` as the 64-byte HKDF-SHA256 salt
+ * and `Canonical("teleneko.v2.track_b.root", session_id, initiator_user_id, initiator_device_id,
+ * peer_user_id, peer_device_id)` as the HKDF info to guarantee contributory key agreement and
+ * prevent unknown-key-share (UKS) or cross-session substitution attacks.
+ */
+std::optional<SecureByteBuffer> derive_track_b_transcript_root_key(
+    std::span<const uint8_t> shared_dh_secret,
+    std::string_view session_id,
+    std::string_view initiator_user_id,
+    std::string_view initiator_device_id,
+    std::span<const uint8_t> initiator_ephemeral_pub,
+    std::string_view peer_user_id,
+    std::string_view peer_device_id,
+    std::span<const uint8_t> peer_ephemeral_pub);
+
 }  // namespace teleneko::shared::crypto

@@ -115,7 +115,12 @@ TEST(ClientCoreDeepAudit, TrackBDoubleRatchetTransactionalAntiCorruption) {
   huge_skip.msg_num = 100;
   EXPECT_FALSE(bob->decrypt_into_volatile_buffer(huge_skip, 1000).has_value());
 
-  // Legitimate packet p0 MUST still decrypt cleanly after all 4 attacks!
+  // Attack 5: Tampered burn_after_read_sec TTL MUST fail AEAD (bound in v2 AAD).
+  TrackBRatchetPacket tampered_ttl = *p0;
+  tampered_ttl.burn_after_read_sec = 999999U;
+  EXPECT_FALSE(bob->decrypt_into_volatile_buffer(tampered_ttl, 1000).has_value());
+
+  // Legitimate packet p0 MUST still decrypt cleanly after all 5 attacks!
   const auto v0 = bob->decrypt_into_volatile_buffer(*p0, 1000);
   ASSERT_TRUE(v0.has_value());
   const auto plain0 = bob->read_and_burn(*v0, 1500);
@@ -127,16 +132,27 @@ TEST(ClientCoreDeepAudit, TrackBDoubleRatchetTransactionalAntiCorruption) {
   // Replay of p0 MUST fail.
   EXPECT_FALSE(bob->decrypt_into_volatile_buffer(*p0, 2000).has_value());
 
-  // Skipping p1 and decrypting p2 directly MUST succeed.
+  // Skipping p1 and decrypting p2 directly MUST succeed AND stash p1's key in MKSKIPPED.
   const auto v2 = bob->decrypt_into_volatile_buffer(*p2, 2000);
   ASSERT_TRUE(v2.has_value());
+  EXPECT_EQ(bob->skipped_key_count(), 1U);
   EXPECT_EQ(bob->volatile_message_count(), 1U);
   // Sweeping after TTL (2000 + 10*1000 = 12000) MUST burn without reading.
   EXPECT_EQ(bob->sweep_expired_messages(12001), 1U);
   EXPECT_EQ(bob->volatile_message_count(), 0U);
   EXPECT_FALSE(bob->read_and_burn(*v2, 12002).has_value());
 
-  // Bidirectional DH ratchet turn: Bob -> Alice.
+  // Delayed out-of-order p1 MUST now decrypt via MKSKIPPED, and replay of p1 MUST fail.
+  const auto v1 = bob->decrypt_into_volatile_buffer(*p1, 2100);
+  ASSERT_TRUE(v1.has_value());
+  EXPECT_EQ(bob->skipped_key_count(), 0U);
+  const auto plain1 = bob->read_and_burn(*v1, 2200);
+  ASSERT_TRUE(plain1.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(plain1->data()), plain1->size()), "hello-1");
+  EXPECT_FALSE(bob->decrypt_into_volatile_buffer(*p1, 2300).has_value());
+
+  // Bidirectional DH ratchet turn: Bob -> Alice, then Alice sends 2 packets on new DH chain
+  // and Bob receives a cross-DH packet out of order (verifies prev_chain_len MKSKIPPED stashing).
   const auto reply = bob->encrypt_message(to_bytes("bob-reply"), 30);
   ASSERT_TRUE(reply.has_value());
   const auto vr = alice->decrypt_into_volatile_buffer(*reply, 3000);
@@ -146,9 +162,29 @@ TEST(ClientCoreDeepAudit, TrackBDoubleRatchetTransactionalAntiCorruption) {
   EXPECT_EQ(std::string(reinterpret_cast<const char*>(plain_r->data()), plain_r->size()),
             "bob-reply");
 
-  // Emergency shutdown wipe latches permanently.
+  const auto a_new_0 = alice->encrypt_message(to_bytes("new-dh-0"), 20);
+  const auto a_new_1 = alice->encrypt_message(to_bytes("new-dh-1"), 20);
+  ASSERT_TRUE(a_new_0.has_value());
+  ASSERT_TRUE(a_new_1.has_value());
+  EXPECT_EQ(a_new_0->prev_chain_len, 3U);
+  // Deliver a_new_1 before a_new_0 across DH boundary; then deliver delayed a_new_0.
+  const auto vn1 = bob->decrypt_into_volatile_buffer(*a_new_1, 3200);
+  ASSERT_TRUE(vn1.has_value());
+  const auto plain_n1 = bob->read_and_burn(*vn1, 3250);
+  ASSERT_TRUE(plain_n1.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(plain_n1->data()), plain_n1->size()),
+            "new-dh-1");
+  const auto vn0 = bob->decrypt_into_volatile_buffer(*a_new_0, 3300);
+  ASSERT_TRUE(vn0.has_value());
+  const auto plain_n0 = bob->read_and_burn(*vn0, 3350);
+  ASSERT_TRUE(plain_n0.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(plain_n0->data()), plain_n0->size()),
+            "new-dh-0");
+
+  // Emergency shutdown wipe latches permanently and clears skipped keys too.
   bob->emergency_shutdown_wipe();
   EXPECT_TRUE(bob->is_wiped());
+  EXPECT_EQ(bob->skipped_key_count(), 0U);
   EXPECT_FALSE(bob->encrypt_message(to_bytes("after-wipe"), 10).has_value());
 }
 

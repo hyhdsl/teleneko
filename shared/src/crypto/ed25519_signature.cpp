@@ -7,8 +7,10 @@
 
 #include <sodium.h>
 
+#include <cstdio>
 #include <stdexcept>
 
+#include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include "teleneko/shared/protocol/canonical_serializer.hpp"
 
 namespace teleneko::shared::crypto {
@@ -140,17 +142,74 @@ std::vector<uint8_t> canonical_track_b_bind_offer_payload(
 
 std::vector<uint8_t> canonical_track_b_bind_accept_payload(
     std::string_view session_id,
+    std::string_view initiator_user_id,
+    std::string_view initiator_device_id,
+    std::span<const uint8_t> initiator_ephemeral_x25519_pub,
     std::string_view peer_user_id,
     std::string_view peer_device_id,
     std::span<const uint8_t> ephemeral_x25519_pub,
     int64_t accepted_at_ms) {
-  protocol::CanonicalSerializer ser("teleneko.v1.track_b.bind.accept");
+  protocol::CanonicalSerializer ser("teleneko.v2.track_b.bind.accept");
   ser.write_string(session_id);
+  ser.write_string(initiator_user_id);
+  ser.write_string(initiator_device_id);
+  ser.write_bytes(initiator_ephemeral_x25519_pub);
   ser.write_string(peer_user_id);
   ser.write_string(peer_device_id);
   ser.write_bytes(ephemeral_x25519_pub);
   ser.write_i64(accepted_at_ms);
   return ser.bytes();
+}
+
+std::string compute_track_b_safety_number(
+    std::string_view user_a,
+    std::string_view device_a,
+    std::span<const uint8_t> sign_pub_a,
+    std::string_view user_b,
+    std::string_view device_b,
+    std::span<const uint8_t> sign_pub_b) {
+  auto encode_endpoint = [](std::string_view uid, std::string_view did,
+                            std::span<const uint8_t> pub) {
+    protocol::CanonicalSerializer s("teleneko.v1.track_b.safety_endpoint");
+    s.write_string(uid);
+    s.write_string(did);
+    s.write_bytes(pub);
+    return s.bytes();
+  };
+  auto ep1 = encode_endpoint(user_a, device_a, sign_pub_a);
+  auto ep2 = encode_endpoint(user_b, device_b, sign_pub_b);
+  if (ep2 < ep1) {
+    std::swap(ep1, ep2);
+  }
+
+  // Derive 60 decimal digits (12 groups of 5) via two domain-separated SHA-256 passes.
+  protocol::CanonicalSerializer d1("teleneko.v1.track_b.safety_number.1");
+  d1.write_bytes(ep1);
+  d1.write_bytes(ep2);
+  const auto h1 = sha256_digest(d1.span());
+
+  protocol::CanonicalSerializer d2("teleneko.v1.track_b.safety_number.2");
+  d2.write_bytes(ep1);
+  d2.write_bytes(ep2);
+  const auto h2 = sha256_digest(d2.span());
+
+  std::array<uint8_t, 60> raw{};
+  std::copy(h1.begin(), h1.end(), raw.begin());
+  std::copy(h2.begin(), h2.begin() + 28, raw.begin() + 32);
+
+  std::string out;
+  out.reserve(71);
+  for (size_t g = 0; g < 12; ++g) {
+    if (g > 0) out.push_back(' ');
+    uint64_t val = 0;
+    for (size_t k = 0; k < 5; ++k) {
+      val = (val << 8U) | raw[g * 5U + k];
+    }
+    char chunk[8]{};
+    std::snprintf(chunk, sizeof(chunk), "%05u", static_cast<unsigned>(val % 100000ULL));
+    out.append(chunk, 5);
+  }
+  return out;
 }
 
 }  // namespace teleneko::shared::crypto
