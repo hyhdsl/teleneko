@@ -116,6 +116,10 @@ class MysqlTrackAStore final : public ITrackAStore {
   StorageStatus upsert_guest_lease(const GuestLeaseRecord& lease) override;
   StorageResult<GuestLeaseRecord> find_valid_guest(std::string_view guest_id,
                                                    int64_t now_ms) override;
+  StorageResult<std::vector<GuestLeaseRecord>> list_guest_leases(bool include_expired,
+                                                                 int64_t now_ms,
+                                                                 uint32_t limit) override;
+  StorageStatus revoke_guest_lease(std::string_view guest_id, int64_t revoked_at_ms) override;
   StorageResult<uint64_t> prune_expired_guest_leases(int64_t now_ms) override;
 
   StorageStatus create_chat(const ChatRecord& chat) override;

@@ -585,6 +585,7 @@ class TrackAChatService {
   shared::crypto::Ed25519KeyPair server_checkpoint_key_; ///< Server signing keypair for checkpoints/tombstones.
   mutable std::mutex audit_chain_mutex_;                 ///< Serializes `last_audit_hash_` chaining across threads.
   std::array<uint8_t, 32> last_audit_hash_{};            ///< Cached tip hash for audit-log chaining.
+  bool audit_chain_tip_loaded_ = false;                  ///< True once persisted chain tip has been seeded from `store_`.
 };
 
 }  // namespace teleneko::server::track_a

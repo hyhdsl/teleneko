@@ -918,6 +918,76 @@ StorageResult<GuestLeaseRecord> MysqlTrackAStore::find_valid_guest(std::string_v
   return StorageResult<GuestLeaseRecord>::success(std::move(r));
 }
 
+StorageResult<std::vector<GuestLeaseRecord>> MysqlTrackAStore::list_guest_leases(
+    bool include_expired,
+    int64_t now_ms,
+    uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ensure_connected_unlocked()) {
+    return StorageResult<std::vector<GuestLeaseRecord>>::failure(ProtocolErrorCode::InternalError,
+                                                                 "not connected");
+  }
+  const std::string sql =
+      std::string("SELECT guest_id, display_name, ephemeral_ed25519_pub, ephemeral_x25519_pub, "
+                  "issued_at_ms, expires_at_ms, revoked_at_ms FROM guest_leases ") +
+      (include_expired ? "" : ("WHERE revoked_at_ms IS NULL AND expires_at_ms > " + std::to_string(now_ms) + " ")) +
+      "ORDER BY issued_at_ms DESC, guest_id DESC LIMIT " + std::to_string(limit);
+  if (auto qst = query_unlocked(sql); !qst.ok()) {
+    return StorageResult<std::vector<GuestLeaseRecord>>::failure(qst.code, qst.message);
+  }
+  MysqlResGuard g{mysql_store_result(conn_)};
+  std::vector<GuestLeaseRecord> out;
+  while (MYSQL_ROW row = g.res ? mysql_fetch_row(g.res) : nullptr) {
+    auto* lens = mysql_fetch_lengths(g.res);
+    GuestLeaseRecord r;
+    r.guest_id = field_str(row, lens, 0);
+    r.display_name = field_str(row, lens, 1);
+    r.ephemeral_ed25519_pub = field_fixed<32>(row, lens, 2);
+    if (row[3] != nullptr && lens[3] == 32) {
+      r.ephemeral_x25519_pub = field_fixed<32>(row, lens, 3);
+    }
+    r.issued_at_ms = field_i64(row, 4);
+    r.expires_at_ms = field_i64(row, 5);
+    if (row[6] != nullptr) {
+      r.revoked_at_ms = field_i64(row, 6);
+    }
+    out.push_back(std::move(r));
+  }
+  return StorageResult<std::vector<GuestLeaseRecord>>::success(std::move(out));
+}
+
+StorageStatus MysqlTrackAStore::revoke_guest_lease(std::string_view guest_id,
+                                                   int64_t revoked_at_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
+    return st;
+  }
+  const std::string upd_guest =
+      "UPDATE guest_leases SET revoked_at_ms=COALESCE(revoked_at_ms," +
+      std::to_string(revoked_at_ms) + ") WHERE guest_id=" + quote_str_unlocked(guest_id);
+  if (auto st = exec_unlocked(upd_guest); !st.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return st;
+  }
+  if (last_affected_rows_ == 0U) {
+    (void)exec_unlocked("ROLLBACK");
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "guest lease not found");
+  }
+  const std::string upd_mem =
+      "UPDATE chat_members SET join_state='left', wrapped_epoch_key_for_devices=NULL, "
+      "updated_at_ms=" + std::to_string(revoked_at_ms) +
+      " WHERE join_state='active' AND principal_id=" + quote_str_unlocked(guest_id);
+  if (auto st = exec_unlocked(upd_mem); !st.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return st;
+  }
+  if (auto cst = exec_unlocked("COMMIT"); !cst.ok()) {
+    (void)exec_unlocked("ROLLBACK");
+    return cst;
+  }
+  return StorageStatus::success();
+}
+
 StorageResult<uint64_t> MysqlTrackAStore::prune_expired_guest_leases(int64_t now_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {

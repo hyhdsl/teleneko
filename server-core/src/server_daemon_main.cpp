@@ -25,6 +25,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "teleneko/server/api/control_plane_http_server.hpp"
 #include "teleneko/server/api/mcp_server_adapter.hpp"
@@ -166,10 +167,39 @@ std::optional<std::array<uint8_t, 32>> load_or_create_totp_kek(
   return kek;
 }
 
+std::optional<std::string> read_secret_file_strict(const std::filesystem::path& path,
+                                                   std::string* err_out) {
+  std::ifstream ifs(path);
+  if (!ifs) {
+    if (err_out) *err_out = "failed to open secret file: " + path.string();
+    return std::nullopt;
+  }
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  std::string secret = oss.str();
+  while (!secret.empty() && (secret.back() == '\n' || secret.back() == '\r')) {
+    secret.pop_back();
+  }
+  if (secret.empty()) {
+    if (err_out) *err_out = "secret file is empty: " + path.string();
+    return std::nullopt;
+  }
+  return secret;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   CLI::App app{"teleneko-server — C++20 Dual-Track Encrypted Chat Server (x86-64 Linux)"};
+  app.set_version_flag("-V,--version", std::string("teleneko-server ") + TELENEKO_VERSION);
+  app.footer(
+      "Advanced Tuning Configuration:\n"
+      "  High-level concurrency, rate-limit, maintenance, and log-rotation knobs\n"
+      "  (tls.auth_timeout_sec, tls.idle_timeout_sec, tls.max_connections,\n"
+      "  tls.max_messages_per_minute, tls.auth_worker_threads, maintenance.enabled,\n"
+      "  maintenance.interval_sec, maintenance.audit_anchor_file, logging.max_size_mb,\n"
+      "  logging.max_files) are configured via TOML (-c/--config) or TELENEKO_* env vars.\n"
+      "  Prefer *-file flags or systemd LoadCredential over plaintext secret argv options.");
 
   std::string config_path;
   if (const char* env_cfg = std::getenv("TELENEKO_CONFIG"); env_cfg != nullptr) {
@@ -181,6 +211,7 @@ int main(int argc, char** argv) {
   uint16_t cli_mysql_port = 3306;
   std::string cli_mysql_user;
   std::string cli_mysql_password;
+  std::string cli_mysql_password_file;
   std::string cli_mysql_db;
   bool cli_mysql_require_tls = false;
   std::string cli_mysql_ssl_ca;
@@ -196,20 +227,27 @@ int main(int argc, char** argv) {
   std::string cli_control_bind;
   uint16_t cli_control_port = 8443;
   std::string cli_control_token;
+  std::string cli_control_token_file;
   std::string cli_control_review_token;
+  std::string cli_control_review_token_file;
   std::string cli_control_mcp_token;
+  std::string cli_control_mcp_token_file;
+  std::string cli_control_admin_token;
+  std::string cli_control_admin_token_file;
   std::string cli_control_tls_cert;
   std::string cli_control_tls_key;
   std::string cli_control_tls_client_ca;
 
   std::string cli_checkpoint_key;
   std::string cli_totp_kek;
+  std::string cli_audit_anchor_file;
 
   std::string cli_log_format;
   std::string cli_log_level;
   std::string cli_log_file;
 
   bool mcp_stdio_mode = false;
+  bool check_config_only = false;
   bool cli_allow_unhardened = false;
 
   app.add_option("-c,--config", config_path, "TOML configuration file path (env: TELENEKO_CONFIG)");
@@ -217,7 +255,11 @@ int main(int argc, char** argv) {
   auto* opt_mhost = app.add_option("--mysql-host", cli_mysql_host, "MySQL 8.0 host (overrides SQLite)");
   auto* opt_mport = app.add_option("--mysql-port", cli_mysql_port, "MySQL 8.0 port");
   auto* opt_muser = app.add_option("--mysql-user", cli_mysql_user, "MySQL 8.0 user");
-  auto* opt_mpass = app.add_option("--mysql-password", cli_mysql_password, "MySQL 8.0 password");
+  auto* opt_mpass = app.add_option("--mysql-password", cli_mysql_password,
+                                   "MySQL 8.0 password (prefer --mysql-password-file in production)");
+  auto* opt_mpass_file = app.add_option(
+      "--mysql-password-file", cli_mysql_password_file,
+      "Read MySQL 8.0 password from 0600 file / systemd LoadCredential (env: TELENEKO_MYSQL_PASSWORD_FILE)");
   auto* opt_mdb = app.add_option("--mysql-db", cli_mysql_db, "MySQL 8.0 database name");
   auto* opt_mtls = app.add_flag("--mysql-require-tls", cli_mysql_require_tls,
                                 "Enforce TLS for MySQL 8.0 transport (env: TELENEKO_MYSQL_REQUIRE_TLS)");
@@ -235,11 +277,25 @@ int main(int argc, char** argv) {
   auto* opt_cbind = app.add_option("--control-bind", cli_control_bind, "Control-plane HTTP bind address");
   auto* opt_cport = app.add_option("--control-port", cli_control_port, "Control-plane HTTP port");
   auto* opt_ctoken = app.add_option("--control-token", cli_control_token,
-                                    "Control-plane legacy shared Bearer token (env: TELENEKO_CONTROL_TOKEN)");
+                                    "Control-plane legacy shared Bearer token (prefer --control-token-file)");
+  auto* opt_ctoken_file = app.add_option(
+      "--control-token-file", cli_control_token_file,
+      "Read legacy shared control-plane Bearer token from 0600 file (env: TELENEKO_CONTROL_TOKEN_FILE)");
   auto* opt_crtoken = app.add_option("--control-review-token", cli_control_review_token,
-                                     "Control-plane Bearer token scoped to /v1/review/* (env: TELENEKO_CONTROL_REVIEW_TOKEN)");
+                                     "Control-plane Bearer token scoped to /v1/review/* (prefer *-file)");
+  auto* opt_crtoken_file = app.add_option(
+      "--control-review-token-file", cli_control_review_token_file,
+      "Read /v1/review/* Bearer token from 0600 file (env: TELENEKO_CONTROL_REVIEW_TOKEN_FILE)");
   auto* opt_cmtoken = app.add_option("--control-mcp-token", cli_control_mcp_token,
-                                     "Control-plane Bearer token scoped to /mcp (env: TELENEKO_CONTROL_MCP_TOKEN)");
+                                     "Control-plane Bearer token scoped to /mcp (prefer *-file)");
+  auto* opt_cmtoken_file = app.add_option(
+      "--control-mcp-token-file", cli_control_mcp_token_file,
+      "Read /mcp Bearer token from 0600 file (env: TELENEKO_CONTROL_MCP_TOKEN_FILE)");
+  auto* opt_catoken = app.add_option("--control-admin-token", cli_control_admin_token,
+                                     "Control-plane Bearer token scoped to /v1/admin/* (prefer *-file)");
+  auto* opt_catoken_file = app.add_option(
+      "--control-admin-token-file", cli_control_admin_token_file,
+      "Read /v1/admin/* Bearer token from 0600 file (env: TELENEKO_CONTROL_ADMIN_TOKEN_FILE)");
   auto* opt_ccert = app.add_option("--control-tls-cert", cli_control_tls_cert,
                                    "Optional control-plane HTTPS certificate chain PEM path");
   auto* opt_ckey = app.add_option("--control-tls-key", cli_control_tls_key,
@@ -250,10 +306,15 @@ int main(int argc, char** argv) {
                                   "Persistent Ed25519 checkpoint signing key file (env: TELENEKO_CHECKPOINT_KEY)");
   auto* opt_tkek = app.add_option("--totp-kek-file", cli_totp_kek,
                                   "Persistent 32-byte TOTP at-rest KEK file (env: TELENEKO_TOTP_KEK_FILE)");
+  auto* opt_anchor = app.add_option(
+      "--audit-anchor-file", cli_audit_anchor_file,
+      "Optional append-only JSONL file receiving external audit_logs anchors (env: TELENEKO_AUDIT_ANCHOR_FILE)");
   auto* opt_lfmt = app.add_option("--log-format", cli_log_format, "Log format: jsonl (default) | text");
   auto* opt_llvl = app.add_option("--log-level", cli_log_level, "Log level: debug | info | warn | error");
   auto* opt_lfile = app.add_option("--log-file", cli_log_file, "Rotating log file path (default: stderr)");
   app.add_flag("--mcp-stdio", mcp_stdio_mode, "Run MCP JSON-RPC 2.0 adapter over stdio and exit");
+  app.add_flag("--check-config", check_config_only,
+               "Validate configuration and secret files without binding ports, then exit");
   auto* opt_unh = app.add_flag("--allow-unhardened-dev", cli_allow_unhardened,
                                "Do not exit if Linux RLIMIT_CORE/PR_SET_DUMPABLE hardening fails");
 
@@ -271,11 +332,29 @@ int main(int argc, char** argv) {
   }
   teleneko::server::config::apply_server_config_env(cfg);
 
+  auto load_cli_secret_file = [](const std::string& path, std::string& dst,
+                                 const char* flag_name) -> bool {
+    std::string s_err;
+    auto sec = read_secret_file_strict(path, &s_err);
+    if (!sec.has_value()) {
+      std::cerr << "{\"level\":\"fatal\",\"component\":\"config\",\"event\":\"secret_file_failed\",\"fields\":{\"flag\":"
+                << nlohmann::json(flag_name).dump() << ",\"error\":" << nlohmann::json(s_err).dump()
+                << "}}\n";
+      return false;
+    }
+    dst = std::move(*sec);
+    return true;
+  };
+
   if (opt_db->count() > 0) cfg.sqlite_db_path = cli_db_path;
   if (opt_mhost->count() > 0) cfg.mysql_host = cli_mysql_host;
   if (opt_mport->count() > 0) cfg.mysql_port = cli_mysql_port;
   if (opt_muser->count() > 0) cfg.mysql_user = cli_mysql_user;
   if (opt_mpass->count() > 0) cfg.mysql_password = cli_mysql_password;
+  if (opt_mpass_file->count() > 0 &&
+      !load_cli_secret_file(cli_mysql_password_file, cfg.mysql_password, "--mysql-password-file")) {
+    return 2;
+  }
   if (opt_mdb->count() > 0) cfg.mysql_db = cli_mysql_db;
   if (opt_mtls->count() > 0) cfg.mysql_require_tls = cli_mysql_require_tls;
   if (opt_mca->count() > 0) cfg.mysql_ssl_ca_pem = cli_mysql_ssl_ca;
@@ -289,13 +368,34 @@ int main(int argc, char** argv) {
   if (opt_cbind->count() > 0) cfg.control_bind = cli_control_bind;
   if (opt_cport->count() > 0) cfg.control_port = cli_control_port;
   if (opt_ctoken->count() > 0) cfg.control_bearer_token = cli_control_token;
+  if (opt_ctoken_file->count() > 0 &&
+      !load_cli_secret_file(cli_control_token_file, cfg.control_bearer_token, "--control-token-file")) {
+    return 2;
+  }
   if (opt_crtoken->count() > 0) cfg.control_review_bearer_token = cli_control_review_token;
+  if (opt_crtoken_file->count() > 0 &&
+      !load_cli_secret_file(cli_control_review_token_file, cfg.control_review_bearer_token,
+                            "--control-review-token-file")) {
+    return 2;
+  }
   if (opt_cmtoken->count() > 0) cfg.control_mcp_bearer_token = cli_control_mcp_token;
+  if (opt_cmtoken_file->count() > 0 &&
+      !load_cli_secret_file(cli_control_mcp_token_file, cfg.control_mcp_bearer_token,
+                            "--control-mcp-token-file")) {
+    return 2;
+  }
+  if (opt_catoken->count() > 0) cfg.control_admin_bearer_token = cli_control_admin_token;
+  if (opt_catoken_file->count() > 0 &&
+      !load_cli_secret_file(cli_control_admin_token_file, cfg.control_admin_bearer_token,
+                            "--control-admin-token-file")) {
+    return 2;
+  }
   if (opt_ccert->count() > 0) cfg.control_tls_cert_pem = cli_control_tls_cert;
   if (opt_ckey->count() > 0) cfg.control_tls_key_pem = cli_control_tls_key;
   if (opt_cca->count() > 0) cfg.control_tls_client_ca_pem = cli_control_tls_client_ca;
   if (opt_ckpt->count() > 0) cfg.checkpoint_key_path = cli_checkpoint_key;
   if (opt_tkek->count() > 0) cfg.totp_kek_path = cli_totp_kek;
+  if (opt_anchor->count() > 0) cfg.maintenance_audit_anchor_file = cli_audit_anchor_file;
   if (opt_lfmt->count() > 0) {
     cfg.logging.format = teleneko::server::logging::StructuredJsonlLogger::parse_format(cli_log_format);
   }
@@ -304,6 +404,56 @@ int main(int argc, char** argv) {
   }
   if (opt_lfile->count() > 0) cfg.logging.file_path = cli_log_file;
   if (opt_unh->count() > 0) cfg.allow_unhardened_dev = cli_allow_unhardened;
+
+  if (check_config_only) {
+    std::vector<std::string> errors;
+    if (cfg.mysql_host.empty() && cfg.sqlite_db_path.empty()) {
+      errors.emplace_back("either storage.db_path or storage.mysql_host must be configured");
+    }
+    if (!mcp_stdio_mode) {
+      if (cfg.tls_cert_pem.empty() || cfg.tls_key_pem.empty()) {
+        errors.emplace_back("tls.cert_pem and tls.key_pem are required");
+      } else {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(cfg.tls_cert_pem, ec)) {
+          errors.emplace_back("tls.cert_pem file not found: " + cfg.tls_cert_pem);
+        }
+        if (!std::filesystem::is_regular_file(cfg.tls_key_pem, ec)) {
+          errors.emplace_back("tls.key_pem file not found: " + cfg.tls_key_pem);
+        }
+      }
+      if (cfg.control_tls_cert_pem.empty() != cfg.control_tls_key_pem.empty()) {
+        errors.emplace_back("control_plane.tls_cert_pem and control_plane.tls_key_pem must be set together");
+      }
+      if (!cfg.control_tls_cert_pem.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(cfg.control_tls_cert_pem, ec)) {
+          errors.emplace_back("control_plane.tls_cert_pem file not found: " + cfg.control_tls_cert_pem);
+        }
+        if (!std::filesystem::is_regular_file(cfg.control_tls_key_pem, ec)) {
+          errors.emplace_back("control_plane.tls_key_pem file not found: " + cfg.control_tls_key_pem);
+        }
+      }
+    }
+    if (!errors.empty()) {
+      std::cerr << nlohmann::json{{"status", "invalid"},
+                                  {"version", TELENEKO_VERSION},
+                                  {"errors", errors}}
+                       .dump()
+                << "\n";
+      return 2;
+    }
+    std::cout << nlohmann::json{{"status", "ok"},
+                                {"version", TELENEKO_VERSION},
+                                {"backend", cfg.mysql_host.empty() ? "sqlite" : "mysql"},
+                                {"tls_bind", cfg.tls_bind},
+                                {"tls_port", cfg.tls_port},
+                                {"control_bind", cfg.control_bind},
+                                {"control_port", cfg.control_port}}
+                     .dump()
+              << "\n";
+    return 0;
+  }
 
   teleneko::server::logging::StructuredJsonlLogger logger(cfg.logging);
 
@@ -410,6 +560,7 @@ int main(int argc, char** argv) {
   hcfg.bearer_token = cfg.control_bearer_token;
   hcfg.review_bearer_token = cfg.control_review_bearer_token;
   hcfg.mcp_bearer_token = cfg.control_mcp_bearer_token;
+  hcfg.admin_bearer_token = cfg.control_admin_bearer_token;
   hcfg.tls_cert_pem_path = cfg.control_tls_cert_pem;
   hcfg.tls_key_pem_path = cfg.control_tls_key_pem;
   hcfg.tls_client_ca_pem_path = cfg.control_tls_client_ca_pem;
@@ -440,6 +591,9 @@ int main(int argc, char** argv) {
   // Optional periodic Track A background maintenance (retention prune + CAS GC + Merkle checkpoints).
   // Offloaded onto a dedicated worker thread so DB/disk maintenance never stalls TLS/HTTP I/O.
   teleneko::server::track_a::TrackAMaintenanceRunner maintenance(*store, track_a, cas);
+  if (!cfg.maintenance_audit_anchor_file.empty()) {
+    maintenance.set_audit_anchor_file(cfg.maintenance_audit_anchor_file);
+  }
   asio::thread_pool maint_pool(1);
   std::atomic<bool> maint_in_flight{false};
   asio::steady_timer maint_timer(io_ctx);

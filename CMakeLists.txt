@@ -26,6 +26,9 @@ endif()
 
 # Shared compiler warning and sanitizer configuration
 add_library(teleneko_project_options INTERFACE)
+target_compile_definitions(teleneko_project_options INTERFACE
+  TELENEKO_VERSION="${PROJECT_VERSION}"
+)
 if(WIN32)
   # Target Windows 10+ so Standalone Asio does not emit _WIN32_WINNT fallback #warning.
   target_compile_definitions(teleneko_project_options INTERFACE _WIN32_WINNT=0x0A00)
@@ -39,10 +42,10 @@ else()
   target_compile_options(teleneko_project_options INTERFACE
     -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion
     -Wno-unused-parameter)
-  # Suppress two known GCC 12 libstdc++ -O3 false positives (PR105793 / PR105651, fixed in GCC 13).
+  # Suppress known GCC 12 libstdc++/Asio coroutine false positives (fixed in GCC 13).
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "13.0")
     target_compile_options(teleneko_project_options INTERFACE
-      -Wno-stringop-overflow -Wno-restrict)
+      -Wno-stringop-overflow -Wno-restrict -Wno-mismatched-new-delete)
   endif()
   if(TELENEKO_WERROR)
     target_compile_options(teleneko_project_options INTERFACE -Werror)

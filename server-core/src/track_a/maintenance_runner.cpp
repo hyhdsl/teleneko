@@ -4,12 +4,52 @@
  */
 #include "teleneko/server/track_a/maintenance_runner.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <array>
+#include <nlohmann/json.hpp>
 #include <vector>
 
 #include "teleneko/server/policy/retention_policy_engine.hpp"
 
 namespace teleneko::server::track_a {
+
+namespace {
+
+std::string encode_hex_32(const std::array<uint8_t, 32>& bytes) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(64);
+  for (uint8_t b : bytes) {
+    out.push_back(kHex[(b >> 4U) & 0x0FU]);
+    out.push_back(kHex[b & 0x0FU]);
+  }
+  return out;
+}
+
+bool append_audit_anchor_jsonl(const std::filesystem::path& path, const AuditAnchorRecord& rec) {
+  std::error_code ec;
+  if (path.has_parent_path()) {
+    std::filesystem::create_directories(path.parent_path(), ec);
+  }
+  const int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0600);
+  if (fd < 0) return false;
+  (void)::fchmod(fd, 0600);
+  const std::string line = nlohmann::json{
+      {"audit_id", rec.audit_id},
+      {"entry_hash", rec.entry_hash_hex},
+      {"created_at_ms", rec.created_at_ms},
+      {"anchored_at_ms", rec.anchored_at_ms},
+  }.dump() + "\n";
+  const ssize_t n = ::write(fd, line.data(), line.size());
+  const bool ok = (n == static_cast<ssize_t>(line.size())) && (::fsync(fd) == 0);
+  ::close(fd);
+  return ok;
+}
+
+}  // namespace
 
 TrackAMaintenanceRunner::TrackAMaintenanceRunner(storage::ITrackAStore& store,
                                                  TrackAChatService& track_a,
@@ -92,6 +132,30 @@ MaintenanceRunReport TrackAMaintenanceRunner::run_once(int64_t now_ms) {
   const auto pruned_guests = store_.prune_expired_guest_leases(now_ms);
   if (pruned_guests.ok()) {
     report.pruned_guest_leases = *pruned_guests.value;
+  }
+
+  // 5. Emit external append-only `audit_logs` tip anchor (DB-3) to defeat DBA full-chain rewrite.
+  if (!audit_anchor_file_.empty() || audit_anchor_callback_) {
+    const auto tip = store_.list_audit_logs(1);
+    if (tip.ok() && !tip.value->empty()) {
+      const auto& latest = tip.value->front();
+      AuditAnchorRecord anchor;
+      anchor.audit_id = latest.audit_id;
+      anchor.entry_hash_hex = encode_hex_32(latest.entry_hash);
+      anchor.created_at_ms = latest.created_at_ms;
+      anchor.anchored_at_ms = now_ms;
+      bool emitted = false;
+      if (!audit_anchor_file_.empty() && append_audit_anchor_jsonl(audit_anchor_file_, anchor)) {
+        emitted = true;
+      }
+      if (audit_anchor_callback_) {
+        audit_anchor_callback_(anchor);
+        emitted = true;
+      }
+      if (emitted) {
+        report.audit_anchors_emitted = 1;
+      }
+    }
   }
   return report;
 }

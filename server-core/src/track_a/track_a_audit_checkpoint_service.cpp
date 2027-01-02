@@ -168,8 +168,15 @@ storage::StorageStatus TrackAChatService::record_audit_event(
     std::string metadata_json,
     int64_t now_ms) {
   // Serialize hash-chain tip calculation and persistence across concurrent threads,
-  // updating `last_audit_hash_` only after the database commit succeeds.
+  // seeding once from the persisted DB tip so cross-process CLI + server writes
+  // form a single unbroken SHA-256 chain without being perturbed by non-monotonic timestamps.
   std::lock_guard<std::mutex> lock(audit_chain_mutex_);
+  if (!audit_chain_tip_loaded_) {
+    if (const auto tip = store_.list_audit_logs(1); tip.ok() && !tip.value->empty()) {
+      last_audit_hash_ = tip.value->front().entry_hash;
+    }
+    audit_chain_tip_loaded_ = true;
+  }
   storage::AuditLogRecord rec;
   rec.audit_id = PrefixedUuidV7::generate(EntityPrefix::AuditLog).str();
   rec.actor_id = std::string(actor_id);
