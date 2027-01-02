@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <mysql.h>
 
 #include <atomic>
 #include <filesystem>
@@ -1082,6 +1083,104 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
     ASSERT_EQ(certs.value->size(), 1U);
     EXPECT_EQ((*certs.value)[0].key_version, 2U);
     EXPECT_EQ((*certs.value)[0].new_ed25519_pub, new_ck.public_key);
+
+    // 5. Batch 5 MySQL 8.0 parity: guest lease list, revoke, and prune.
+    GuestLeaseRecord g_active;
+    g_active.guest_id = PrefixedUuidV7::generate(EntityPrefix::Guest).str();
+    g_active.display_name = "mysql-guest-active";
+    g_active.ephemeral_ed25519_pub = Ed25519KeyPair::generate().public_key;
+    g_active.issued_at_ms = now;
+    g_active.expires_at_ms = now + 3'600'000LL;
+    ASSERT_TRUE(store.upsert_guest_lease(g_active).ok());
+
+    GuestLeaseRecord g_expired;
+    g_expired.guest_id = PrefixedUuidV7::generate(EntityPrefix::Guest).str();
+    g_expired.display_name = "mysql-guest-expired";
+    g_expired.ephemeral_ed25519_pub = Ed25519KeyPair::generate().public_key;
+    g_expired.issued_at_ms = now - 10'000LL;
+    g_expired.expires_at_ms = now - 1'000LL;
+    ASSERT_TRUE(store.upsert_guest_lease(g_expired).ok());
+
+    const auto listed_active = store.list_guest_leases(false, now, 100);
+    ASSERT_TRUE(listed_active.ok());
+    EXPECT_GE(listed_active.value->size(), 1U);
+    ASSERT_TRUE(store.revoke_guest_lease(g_active.guest_id, now + 5000).ok());
+    const auto pruned_g = store.prune_expired_guest_leases(now + 5000);
+    ASSERT_TRUE(pruned_g.ok());
+    EXPECT_GE(*pruned_g.value, 2U);
+
+    // 6. DB-3 Live MySQL 8.0 Least-Privilege Append-Only Role Enforcement (error_code == 1142).
+    if (const char* root_pw = std::getenv("TELENEKO_MYSQL_ROOT_PASSWORD");
+        root_pw != nullptr && !std::string_view(root_pw).empty()) {
+      const std::filesystem::path sql_path =
+          std::filesystem::path(TELENEKO_SOURCE_DIR) / "deploy/sql/mysql_least_privilege_app_role.sql";
+      std::ifstream sql_ifs(sql_path);
+      ASSERT_TRUE(sql_ifs.good()) << "missing " << sql_path.string();
+      std::ostringstream sql_oss;
+      sql_oss << sql_ifs.rdbuf();
+      std::string lp_sql = sql_oss.str();
+
+      auto replace_all = [](std::string& s, std::string_view from, std::string_view to) {
+        size_t pos = 0;
+        while ((pos = s.find(from, pos)) != std::string::npos) {
+          s.replace(pos, from.size(), to);
+          pos += to.size();
+        }
+      };
+      replace_all(lp_sql, "'teleneko_app'@'%'", "'teleneko_lp_test'@'%'");
+      replace_all(lp_sql, "CHANGE_ME_STRONG_PASSWORD", "LpTestPass#2026");
+      replace_all(lp_sql, "teleneko.", cfg.database + ".");
+
+      MYSQL* root_conn = mysql_init(nullptr);
+      ASSERT_NE(root_conn, nullptr);
+      ASSERT_NE(mysql_real_connect(root_conn, cfg.host.c_str(), "root", root_pw,
+                                   cfg.database.c_str(), cfg.port, nullptr, 0),
+                nullptr)
+          << mysql_error(root_conn);
+
+      // Execute each semicolon-terminated statement in the least-privilege SQL template.
+      std::istringstream stmt_stream(lp_sql);
+      std::string line, current_stmt;
+      while (std::getline(stmt_stream, line)) {
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos || line.compare(first, 2, "--") == 0) continue;
+        current_stmt += line + "\n";
+        if (line.find(';') != std::string::npos) {
+          ASSERT_EQ(mysql_query(root_conn, current_stmt.c_str()), 0)
+              << "Failed SQL: " << current_stmt << " -> " << mysql_error(root_conn);
+          current_stmt.clear();
+        }
+      }
+      mysql_close(root_conn);
+
+      // Connect as least-privilege online app user and verify UPDATE/DELETE are strictly rejected (1142).
+      MYSQL* lp_conn = mysql_init(nullptr);
+      ASSERT_NE(lp_conn, nullptr);
+      ASSERT_NE(mysql_real_connect(lp_conn, cfg.host.c_str(), "teleneko_lp_test", "LpTestPass#2026",
+                                   cfg.database.c_str(), cfg.port, nullptr, 0),
+                nullptr)
+          << mysql_error(lp_conn);
+
+      // SELECT MUST succeed on append-only tables.
+      ASSERT_EQ(mysql_query(lp_conn, "SELECT COUNT(*) FROM audit_logs"), 0) << mysql_error(lp_conn);
+      if (MYSQL_RES* r = mysql_store_result(lp_conn)) mysql_free_result(r);
+
+      const std::vector<std::string> forbidden_dml = {
+          "UPDATE audit_logs SET metadata_json = '{}'",
+          "DELETE FROM audit_logs",
+          "UPDATE merkle_checkpoints SET epoch = 999",
+          "DELETE FROM merkle_checkpoints",
+          "UPDATE recall_events SET reason_code = 99",
+          "DELETE FROM recall_events",
+      };
+      for (const auto& stmt : forbidden_dml) {
+        const int qrc = mysql_query(lp_conn, stmt.c_str());
+        EXPECT_NE(qrc, 0) << "Expected MySQL 1142 denial for: " << stmt;
+        EXPECT_EQ(mysql_errno(lp_conn), 1142U) << "Statement: " << stmt << " err: " << mysql_error(lp_conn);
+        EXPECT_EQ(mysql_affected_rows(lp_conn), static_cast<my_ulonglong>(-1));
+      }
+      mysql_close(lp_conn);
+    }
   }
 }
 

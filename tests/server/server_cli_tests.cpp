@@ -135,11 +135,11 @@ TEST(ServerCliTest, InitBackupPruneAuditDecryptAndReplWorkflow) {
     ASSERT_TRUE(svc.send_message(m2, t0).ok());
   }
 
-  // 3. One-shot `audit-decrypt` recovers plaintext & rejects Track B s_* with exit code 3
+  // 3. One-shot `audit decrypt` recovers plaintext & rejects Track B s_* with exit code 3
   {
     std::ostringstream out, err;
     const int rc = invoke_argv(
-        {"teleneko", "audit-decrypt", "--db", db_path.string(), "--tak-priv",
+        {"teleneko", "audit", "decrypt", "--db", db_path.string(), "--tak-priv",
          tak_priv_path.string(), "--chat-id", chat_id, "--message-id", recalled_msg_id},
         out, err);
     ASSERT_EQ(rc, 0) << err.str();
@@ -148,7 +148,7 @@ TEST(ServerCliTest, InitBackupPruneAuditDecryptAndReplWorkflow) {
     std::ostringstream out_b, err_b;
     const std::string secret_b = PrefixedUuidV7::generate(EntityPrefix::SecretB).str();
     const int rc_b = invoke_argv(
-        {"teleneko", "audit-decrypt", "--db", db_path.string(), "--tak-priv",
+        {"teleneko", "audit", "decrypt", "--db", db_path.string(), "--tak-priv",
          tak_priv_path.string(), "--chat-id", secret_b, "--message-id", recalled_msg_id},
         out_b, err_b);
     EXPECT_EQ(rc_b, static_cast<int>(CliExitCode::PolicyOrTrackViolation));
@@ -340,8 +340,8 @@ TEST(ServerCliOpsTreeTest, FullUserDeviceChatPolicyAuditTreeAndSessionRepl) {
     EXPECT_EQ(nlohmann::json::parse(out.str())["new_epoch"], 2);
 
     out.str("");
-    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "set-retention",
-                           "--chat-id", chat_id, "--clear"},
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "policy", "set",
+                           "--chat-id", chat_id, "--actor", alice_id, "--clear-retention"},
                           out, err),
               0)
         << err.str();
@@ -397,8 +397,8 @@ TEST(ServerCliOpsTreeTest, FullUserDeviceChatPolicyAuditTreeAndSessionRepl) {
     EXPECT_EQ(nlohmann::json::parse(out.str())["new_owner"], bob_id);
 
     out.str("");
-    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "set-slow-mode",
-                           "--chat-id", chat_id, "--actor", bob_id, "--max-per-min", "5"},
+    ASSERT_EQ(invoke_argv({"teleneko", "--db", db_path.string(), "--json", "chat", "policy", "set",
+                           "--chat-id", chat_id, "--actor", bob_id, "--slow-mode", "5"},
                           out, err),
               0)
         << err.str();
