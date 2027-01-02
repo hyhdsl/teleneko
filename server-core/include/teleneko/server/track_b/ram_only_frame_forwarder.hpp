@@ -79,7 +79,7 @@ class RamOnlyFrameForwarder {
 
   /// @brief Push callback invoked to deliver a forwarded Track B frame to an online device.
   using FrameDeliveryCallback =
-      std::function<void(shared::protocol::FrameMsgType, std::vector<uint8_t>)>;
+      std::function<void(shared::protocol::FrameMsgType, const std::vector<uint8_t>&)>;
 
   /**
    * @brief Constructs the forwarder with explicit per-endpoint backpressure limits.

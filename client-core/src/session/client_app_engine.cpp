@@ -30,7 +30,6 @@ using shared::crypto::AuditPolicyMode;
 using shared::crypto::AuditorPublicKey;
 using shared::crypto::DualKeyEnvelope;
 using shared::crypto::DualKeyEnvelopeContext;
-using shared::crypto::Ed25519KeyPair;
 using shared::crypto::EpochKeyDistributor;
 using shared::crypto::SecureByteBuffer;
 using shared::crypto::X25519KeyPair;
@@ -98,7 +97,7 @@ std::vector<shared::crypto::CheckpointKeyRotationCert> parse_checkpoint_rotation
     std::memcpy(cert.new_ed25519_pub.data(), c.new_ed25519_pub().data(), 32U);
     cert.valid_from_ms = c.valid_from_ms();
     std::memcpy(cert.signed_by_old_key.data(), c.signed_by_old_key().data(), 64U);
-    certs.push_back(std::move(cert));
+    certs.push_back(cert);
   }
   return certs;
 }
@@ -579,7 +578,12 @@ void ClientAppEngine::prefetch_sender_device_keys(
     std::unordered_set<std::string> queued;
     for (const auto& [uid, did] : pairs) {
       if (uid.empty() || did.empty()) continue;
-      if (known_device_sign_pubs_.find(uid + ":" + did) != known_device_sign_pubs_.end()) {
+      std::string lookup_key;
+      lookup_key.reserve(uid.size() + 1U + did.size());
+      lookup_key.append(uid);
+      lookup_key.push_back(':');
+      lookup_key.append(did);
+      if (known_device_sign_pubs_.find(lookup_key) != known_device_sign_pubs_.end()) {
         continue;
       }
       if (queued.insert(uid).second) {
@@ -1881,7 +1885,7 @@ EngineResult<UserProfileView> ClientAppEngine::set_dm_policy(
     return EngineResult<UserProfileView>::failure(ProtocolErrorCode::Forbidden,
                                                   "not authenticated");
   }
-  const auto cur = get_profile(self_id, "", timeout);
+  auto cur = get_profile(self_id, "", timeout);
   if (!cur.ok) {
     return cur;
   }

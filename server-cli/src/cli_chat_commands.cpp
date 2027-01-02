@@ -22,15 +22,11 @@ namespace teleneko::cli {
 namespace {
 
 using shared::crypto::Ed25519KeyPair;
-using shared::crypto::TotpAuthenticator;
 using shared::identity::ChatRole;
 using shared::identity::EntityPrefix;
 using shared::identity::PrefixedUuidV7;
 using shared::identity::default_permission_mask;
 using shared::identity::role_to_string;
-using server::storage::ChatMemberRecord;
-using server::storage::ChatRecord;
-using server::storage::UserRecord;
 
 bool is_track_b_id(std::string_view id) {
   return id.rfind("s_", 0) == 0 ||

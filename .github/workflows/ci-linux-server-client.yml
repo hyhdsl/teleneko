@@ -189,6 +189,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config git ca-certificates gnupg ccache \
+            python3 openssl \
             libssl-dev libsodium-dev libprotobuf-dev protobuf-compiler \
             libasio-dev nlohmann-json3-dev libsqlite3-dev libmariadb-dev \
             libspdlog-dev libcli11-dev libgtest-dev
@@ -256,3 +257,57 @@ jobs:
           cmake --build --preset linux-gcc-tsan
           ccache --show-stats
           ctest --preset linux-gcc-tsan --output-on-failure --parallel 2
+
+  linux-clang-l1-l2:
+    name: Linux Clang (-Werror) + clang-tidy + libFuzzer (L1/L2)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Clang, clang-tidy, and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang clang-tidy cmake ninja-build pkg-config gnupg ccache \
+            python3 openssl \
+            libssl-dev libsodium-dev libprotobuf-dev protobuf-compiler \
+            libasio-dev nlohmann-json3-dev libsqlite3-dev libmariadb-dev \
+            libspdlog-dev libcli11-dev libgtest-dev
+
+      - name: Restore ccache
+        uses: actions/cache@v5
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-ubuntu24-clang-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'proto/*.proto', '**/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-ubuntu24-clang-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'proto/*.proto', '**/CMakeLists.txt') }}-
+            ccache-ubuntu24-clang-
+
+      - name: L1 Clang Release (-Werror) build and full test suite
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_MAXSIZE: 1G
+          CCACHE_COMPRESS: "true"
+        run: |
+          ccache --zero-stats
+          cmake --preset linux-clang-release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset linux-clang-release
+          ccache --show-stats
+          ctest --preset linux-clang-release --output-on-failure --parallel $(nproc)
+
+      - name: L1 clang-tidy static analysis gate
+        run: |
+          python3 scripts/run_l1_clang_tidy.py --build-dir build/linux-clang-release --jobs $(nproc)
+
+      - name: L2 libFuzzer 8-surface build and smoke campaign
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_MAXSIZE: 1G
+          CCACHE_COMPRESS: "true"
+        run: |
+          cmake --preset linux-clang-fuzz -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset linux-clang-fuzz
+          python3 scripts/run_l2_fuzz_smoke.py --build-dir build/linux-clang-fuzz --runs 5000 --max-total-time 15

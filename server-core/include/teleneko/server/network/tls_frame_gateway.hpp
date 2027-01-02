@@ -145,7 +145,6 @@ class TlsFrameGateway {
   uint32_t auth_timeout_sec_ = 15;         ///< Handshake + initial authentication timeout in seconds.
   uint32_t idle_timeout_sec_ = 300;        ///< Authenticated stream idle read timeout in seconds.
   uint32_t max_connections_ = 4096;        ///< Maximum concurrent active TCP/TLS sessions (`0` = unlimited).
-  uint32_t max_connections_per_ip_ = 64;   ///< Maximum concurrent sessions per source IP (`0` = unlimited).
   bool running_ = false;                   ///< True while `accept_loop()` is active.
 };
 

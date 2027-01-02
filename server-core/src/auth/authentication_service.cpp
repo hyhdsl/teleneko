@@ -230,7 +230,7 @@ storage::StorageStatus AuthenticationService::revoke_user_device(std::string_vie
   }
   for (const auto& d : *devs.value) {
     if (d.device_id == target_device_id) {
-      const auto st = store_.revoke_device(target_device_id, now_ms);
+      auto st = store_.revoke_device(target_device_id, now_ms);
       if (st.ok()) {
         revoke_resume_tokens_for_device(target_device_id);
       }
@@ -305,7 +305,7 @@ storage::StorageStatus AuthenticationService::change_user_password(
     return storage::StorageStatus::error(
         ProtocolErrorCode::InternalError, "failed to hash replacement password");
   }
-  const auto st = store_.update_user_password_hash(user.user_id, *new_hash);
+  auto st = store_.update_user_password_hash(user.user_id, *new_hash);
   if (st.ok()) {
     revoke_resume_tokens_for_user(user.user_id);
   }
@@ -597,7 +597,7 @@ storage::StorageStatus AuthenticationService::disable_totp(
     }
   }
 
-  const auto st = store_.update_user_totp_config(user.user_id, {}, false, 0, "[]");
+  auto st = store_.update_user_totp_config(user.user_id, {}, false, 0, "[]");
   if (!st.ok()) {
     return st;
   }
@@ -674,9 +674,9 @@ AuthenticationService::begin_gpg_key_bind(std::string_view user_id,
     nonce.push_back(kHex[b & 0x0FU]);
   }
   const int64_t expires_at = now_ms + std::max<int64_t>(1000LL, ttl_ms);
-  const std::string challenge = "teleneko.v1.gpg.pop\nuser_id=" + user.user_id +
-                                "\nnonce=" + nonce +
-                                "\nexpires_at_ms=" + std::to_string(expires_at) + "\n";
+  std::string challenge = "teleneko.v1.gpg.pop\nuser_id=" + user.user_id +
+                          "\nnonce=" + nonce +
+                          "\nexpires_at_ms=" + std::to_string(expires_at) + "\n";
   {
     std::lock_guard<std::mutex> lock(pending_gpg_mutex_);
     for (auto it = pending_gpg_challenges_.begin(); it != pending_gpg_challenges_.end();) {

@@ -248,7 +248,8 @@ std::optional<SecureByteBuffer> Aes256GcmCipher::decrypt(
     return std::nullopt;
   }
 
-  if (static_cast<size_t>(pt_len + final_len) != ct_size) {
+  if (pt_len < 0 || final_len < 0 ||
+      static_cast<size_t>(pt_len) + static_cast<size_t>(final_len) != ct_size) {
     plaintext.wipe();
     return std::nullopt;
   }

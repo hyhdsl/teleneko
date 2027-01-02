@@ -189,7 +189,7 @@ std::optional<std::string> read_secret_file_strict(const std::filesystem::path& 
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int run_server_daemon_main(int argc, char** argv) {
   CLI::App app{"teleneko-server — C++20 Dual-Track Encrypted Chat Server (x86-64 Linux)"};
   app.set_version_flag("-V,--version", std::string("teleneko-server ") + TELENEKO_VERSION);
   app.footer(
@@ -657,4 +657,16 @@ int main(int argc, char** argv) {
   maint_pool.join();
   logger.info("daemon", "server_stopped");
   return 0;
+}
+
+int main(int argc, char** argv) {
+  try {
+    return run_server_daemon_main(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << "teleneko-server fatal error: " << e.what() << "\n";
+    return 1;
+  } catch (...) {
+    std::cerr << "teleneko-server fatal error: unknown exception\n";
+    return 1;
+  }
 }

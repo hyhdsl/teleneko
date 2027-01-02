@@ -629,7 +629,7 @@ storage::StorageStatus TrackAChatService::set_announcement(
   const std::string ann_id = announcement_id.empty()
                                  ? PrefixedUuidV7::generate(EntityPrefix::Message).str()
                                  : std::string(announcement_id);
-  const auto st = store_.set_chat_announcement(chat_id, ann_id, blob, sig);
+  auto st = store_.set_chat_announcement(chat_id, ann_id, blob, sig);
   if (st.ok()) {
     (void)record_audit_event(actor_user_id, "admin", "TRACK_A_ANNOUNCEMENT_SET",
                              std::string(chat_id), ann_id, "{}", now_ms);
@@ -669,7 +669,7 @@ storage::StorageStatus TrackAChatService::toggle_pin(
     return storage::StorageStatus::error(ProtocolErrorCode::NotFound,
                                          "target message not found");
   }
-  const auto st = store_.set_pinned_flag(chat_id, message_id, actor_user_id, pinned, now_ms);
+  auto st = store_.set_pinned_flag(chat_id, message_id, actor_user_id, pinned, now_ms);
   if (st.ok()) {
     (void)record_audit_event(actor_user_id, "admin", "TRACK_A_PIN_TOGGLED",
                              std::string(chat_id), std::string(message_id),

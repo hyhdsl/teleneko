@@ -54,6 +54,48 @@
       }
     },
     {
+      "name": "linux-clang-release",
+      "displayName": "Linux x86-64 Clang Release -Werror (Server + Client)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-clang-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "TELENEKO_BUILD_SERVER": "ON",
+        "TELENEKO_BUILD_CLIENT": "ON",
+        "TELENEKO_BUILD_TESTS": "ON",
+        "TELENEKO_WERROR": "ON"
+      }
+    },
+    {
+      "name": "linux-gcc-coverage",
+      "displayName": "Linux x86-64 GCC Coverage gcovr (Server + Client)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-gcc-coverage",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "TELENEKO_BUILD_SERVER": "ON",
+        "TELENEKO_BUILD_CLIENT": "ON",
+        "TELENEKO_BUILD_TESTS": "ON",
+        "TELENEKO_ENABLE_COVERAGE": "ON"
+      }
+    },
+    {
+      "name": "linux-clang-fuzz",
+      "displayName": "Linux x86-64 Clang libFuzzer + ASan + UBSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-clang-fuzz",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "TELENEKO_BUILD_SERVER": "ON",
+        "TELENEKO_BUILD_CLIENT": "ON",
+        "TELENEKO_BUILD_TESTS": "OFF",
+        "TELENEKO_BUILD_FUZZERS": "ON",
+        "TELENEKO_WERROR": "ON"
+      }
+    },
+    {
       "name": "win-ucrt64-debug",
       "displayName": "Windows x86-64 MSYS2 UCRT64 Debug (Client + Shared)",
       "generator": "Ninja",
@@ -96,6 +138,19 @@
       "configurePreset": "linux-gcc-tsan"
     },
     {
+      "name": "linux-clang-release",
+      "configurePreset": "linux-clang-release"
+    },
+    {
+      "name": "linux-gcc-coverage",
+      "configurePreset": "linux-gcc-coverage"
+    },
+    {
+      "name": "linux-clang-fuzz",
+      "configurePreset": "linux-clang-fuzz",
+      "targets": ["teleneko_all_fuzzers"]
+    },
+    {
       "name": "win-ucrt64-debug",
       "configurePreset": "win-ucrt64-debug"
     },
@@ -123,6 +178,16 @@
     {
       "name": "linux-gcc-tsan",
       "configurePreset": "linux-gcc-tsan",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-clang-release",
+      "configurePreset": "linux-clang-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-gcc-coverage",
+      "configurePreset": "linux-gcc-coverage",
       "output": { "outputOnFailure": true }
     },
     {

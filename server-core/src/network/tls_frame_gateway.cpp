@@ -366,7 +366,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
   // Thread-safe async push onto this session's TLS 1.3 stream (used by Track A/B pushes).
   // Drops pushes immediately once a guest lease has expired (zero grace period).
   void enqueue_push(FrameTrack track, FrameMsgType msg_type, uint16_t flags,
-                    std::vector<uint8_t> payload) {
+                    const std::vector<uint8_t>& payload) {
     auto self = shared_from_this();
     auto wire = pack_wire_frame(track, msg_type, flags, payload);
     asio::post(strand_, [self, frame = std::move(wire)]() mutable {
@@ -681,12 +681,12 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
           track_b::DeviceEndpointKey{principal_.principal_id, principal_.device_id};
       (void)track_b_.register_online_device(
           *registered_track_b_endpoint_,
-          [weak_self](FrameMsgType mt, std::vector<uint8_t> data) {
+          [weak_self](FrameMsgType mt, const std::vector<uint8_t>& data) {
             if (auto locked = weak_self.lock()) {
               const uint16_t flags = (mt == FrameMsgType::TrackBShutdownWipe)
                                          ? static_cast<uint16_t>(FrameFlags::ShutdownWipe)
                                          : 0;
-              locked->enqueue_push(FrameTrack::TrackB, mt, flags, std::move(data));
+              locked->enqueue_push(FrameTrack::TrackB, mt, flags, data);
             }
           });
       // Register online session for Track A live push fan-out (evicting any stale duplicate
@@ -909,12 +909,12 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
           track_b::DeviceEndpointKey{principal_.principal_id, principal_.device_id};
       (void)track_b_.register_online_device(
           *registered_track_b_endpoint_,
-          [weak_self](FrameMsgType mt, std::vector<uint8_t> data) {
+          [weak_self](FrameMsgType mt, const std::vector<uint8_t>& data) {
             if (auto locked = weak_self.lock()) {
               const uint16_t flags = (mt == FrameMsgType::TrackBShutdownWipe)
                                          ? static_cast<uint16_t>(FrameFlags::ShutdownWipe)
                                          : 0;
-              locked->enqueue_push(FrameTrack::TrackB, mt, flags, std::move(data));
+              locked->enqueue_push(FrameTrack::TrackB, mt, flags, data);
             }
           });
       if (registry_) {
@@ -1220,15 +1220,14 @@ TlsFrameGateway::TlsFrameGateway(asio::io_context& io_ctx,
           std::max<size_t>(1U, static_cast<size_t>(cfg.auth_worker_threads)))),
       auth_timeout_sec_(cfg.auth_timeout_sec),
       idle_timeout_sec_(cfg.idle_timeout_sec),
-      max_connections_(cfg.max_connections),
-      max_connections_per_ip_(cfg.max_connections_per_ip) {
+      max_connections_(cfg.max_connections) {
   auto reg = std::static_pointer_cast<OnlineSessionRegistry>(session_registry_);
   router_.set_track_a_push_fanout(
       [&store = store_, reg](std::string_view chat_id,
                              std::string_view exclude_principal_id,
                              std::string_view exclude_device_id,
                              FrameMsgType msg_type,
-                             std::vector<uint8_t> payload) {
+                             const std::vector<uint8_t>& payload) {
         const auto members_res = store.list_active_chat_members(chat_id);
         if (!members_res.ok()) {
           return;
@@ -1267,7 +1266,7 @@ TlsFrameGateway::TlsFrameGateway(asio::io_context& io_ctx,
       [reg](std::string_view principal_id,
             std::string_view exclude_device_id,
             FrameMsgType msg_type,
-            std::vector<uint8_t> payload) {
+            const std::vector<uint8_t>& payload) {
         std::unordered_set<std::string> self_only{std::string(principal_id)};
         const auto targets =
             reg->collect_for_principals(self_only, principal_id, exclude_device_id);
@@ -1279,7 +1278,7 @@ TlsFrameGateway::TlsFrameGateway(asio::io_context& io_ctx,
       [reg](std::string_view user_id,
             std::string_view target_device_id,
             FrameMsgType msg_type,
-            std::vector<uint8_t> payload) -> bool {
+            const std::vector<uint8_t>& payload) -> bool {
         const auto targets = reg->collect_for_device(user_id, target_device_id);
         if (targets.empty()) return false;
         for (const auto& target : targets) {

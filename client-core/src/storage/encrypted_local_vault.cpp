@@ -620,7 +620,13 @@ std::optional<LocalVaultData> EncryptedLocalVault::open_bytes(
     return std::nullopt;
   }
 
-  auto parsed = deserialize_plaintext(plaintext->span());
+  return deserialize_plaintext_bytes(plaintext->span(), error_out);
+}
+
+std::optional<LocalVaultData> EncryptedLocalVault::deserialize_plaintext_bytes(
+    std::span<const uint8_t> plaintext,
+    std::string* error_out) {
+  auto parsed = deserialize_plaintext(plaintext);
   if (!parsed.has_value()) {
     set_err(error_out, "corrupted vault plaintext payload");
     return std::nullopt;

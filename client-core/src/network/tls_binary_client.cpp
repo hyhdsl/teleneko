@@ -230,7 +230,8 @@ bool TlsBinaryClient::connect(std::string_view host, uint16_t port, std::string*
 
     resolver.async_resolve(
         host_str, std::to_string(port),
-        [&](const asio::error_code& res_ec, asio::ip::tcp::resolver::results_type endpoints) {
+        [&](const asio::error_code& res_ec,
+            const asio::ip::tcp::resolver::results_type& endpoints) {
           if (res_ec) {
             final_ec = res_ec;
             completed = true;

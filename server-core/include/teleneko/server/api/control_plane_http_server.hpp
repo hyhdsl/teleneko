@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 
+#include "teleneko/server/api/control_plane_http_parser.hpp"
 #include "teleneko/server/api/mcp_server_adapter.hpp"
 #include "teleneko/server/api/review_http_api.hpp"
 

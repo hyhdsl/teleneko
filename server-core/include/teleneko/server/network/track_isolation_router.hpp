@@ -57,7 +57,7 @@ class TrackIsolationRouter {
       std::string_view exclude_principal_id,
       std::string_view exclude_device_id,
       shared::protocol::FrameMsgType msg_type,
-      std::vector<uint8_t> payload)>;
+      const std::vector<uint8_t>& payload)>;
 
   /**
    * @brief Callback invoked after a device is revoked online to force-disconnect
@@ -94,7 +94,7 @@ class TrackIsolationRouter {
       std::string_view principal_id,
       std::string_view exclude_device_id,
       shared::protocol::FrameMsgType msg_type,
-      std::vector<uint8_t> payload)>;
+      const std::vector<uint8_t>& payload)>;
 
   /**
    * @brief Callback pushing an opaque Control frame to a specific online device of @p user_id
@@ -104,7 +104,7 @@ class TrackIsolationRouter {
       std::string_view user_id,
       std::string_view target_device_id,
       shared::protocol::FrameMsgType msg_type,
-      std::vector<uint8_t> payload)>;
+      const std::vector<uint8_t>& payload)>;
 
   /**
    * @brief Constructs the isolation router with Track A, Track B, and optional CAS media services.

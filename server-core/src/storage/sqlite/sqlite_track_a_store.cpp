@@ -1551,7 +1551,7 @@ SqliteTrackAStore::list_checkpoint_key_rotations() {
     if (new_b.size() == 32U) std::copy(new_b.begin(), new_b.end(), cert.new_ed25519_pub.begin());
     cert.valid_from_ms = sqlite3_column_int64(g.stmt, 3);
     if (sig_b.size() == 64U) std::copy(sig_b.begin(), sig_b.end(), cert.signed_by_old_key.begin());
-    out.push_back(std::move(cert));
+    out.push_back(cert);
   }
   return StorageResult<std::vector<shared::crypto::CheckpointKeyRotationCert>>::success(
       std::move(out));
@@ -1595,8 +1595,8 @@ StorageStatus SqliteTrackAStore::purge_chat_hard_atomic(std::string_view chat_id
   };
 
   static constexpr const char* kPurgeSteps[] = {
-      "UPDATE media_blobs SET gc_eligible_after_ms = NULL "
-      "WHERE sha256_hex IN (SELECT DISTINCT sha256_hex FROM chat_media_refs WHERE chat_id = ?)",
+      ("UPDATE media_blobs SET gc_eligible_after_ms = NULL "
+       "WHERE sha256_hex IN (SELECT DISTINCT sha256_hex FROM chat_media_refs WHERE chat_id = ?)"),
       "DELETE FROM messages_retained WHERE chat_id = ?",
       "DELETE FROM recall_events WHERE chat_id = ?",
       "DELETE FROM chat_media_refs WHERE chat_id = ?",
@@ -1866,14 +1866,14 @@ StorageStatus SqliteTrackAStore::consume_mention_all_quota_atomic(
   if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
     return st;
   }
-  bool committed = false;
   struct RollbackGuard {
     sqlite3* db;
-    bool& committed;
+    bool committed = false;
+    void commit() noexcept { committed = true; }
     ~RollbackGuard() {
       if (!committed) (void)sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
     }
-  } rb{db_, committed};
+  } rb{db_};
 
   // Ensure row exists with used_count = 0, then atomically increment iff used_count < daily_limit.
   {
@@ -1916,7 +1916,7 @@ StorageStatus SqliteTrackAStore::consume_mention_all_quota_atomic(
   if (auto st = exec_sql_unlocked("COMMIT;"); !st.ok()) {
     return st;
   }
-  committed = true;
+  rb.commit();
   return StorageStatus::success();
 }
 
@@ -2910,14 +2910,14 @@ StorageResult<InviteTokenRecord> SqliteTrackAStore::consume_invite_token_atomic(
     return StorageResult<InviteTokenRecord>::failure(
         ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
-  bool committed = false;
   struct RollbackGuard {
     sqlite3* db;
-    bool& committed;
+    bool committed = false;
+    void commit() noexcept { committed = true; }
     ~RollbackGuard() {
       if (!committed) (void)sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
     }
-  } rb{db_, committed};
+  } rb{db_};
 
   {
     StmtGuard upd;
@@ -2974,7 +2974,7 @@ StorageResult<InviteTokenRecord> SqliteTrackAStore::consume_invite_token_atomic(
     return StorageResult<InviteTokenRecord>::failure(
         ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
-  committed = true;
+  rb.commit();
   return StorageResult<InviteTokenRecord>::success(std::move(rec));
 }
 
