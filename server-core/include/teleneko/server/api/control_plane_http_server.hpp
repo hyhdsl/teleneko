@@ -2,11 +2,20 @@
  * @file control_plane_http_server.hpp
  * @brief Lightweight HTTP/1.1 control-plane server and MCP stdio transport loop.
  *
- * Exposes operator-facing Track A audit review endpoints, a liveness probe, and
- * a Streamable HTTP JSON-RPC 2.0 MCP endpoint over Standalone Asio coroutines.
- * All endpoints strictly enforce Track A vs. Track B isolation: any request
- * targeting a Track B secret session (`s_<uuidv7>`) is rejected with HTTP 403
- * or filtered out with zero metadata visibility.
+ * Architectural role:
+ *   Exposes operator-facing Track A audit review endpoints (`/v1/review/...`), admin
+ *   session invalidation (`/v1/admin/sessions/invalidate`), Prometheus metrics
+ *   (`/metrics`), a liveness probe (`/healthz`), and a Streamable HTTP JSON-RPC 2.0
+ *   MCP endpoint (`/mcp`) over Standalone Asio coroutines. Supports optional TLS 1.3
+ *   HTTPS with mandatory mTLS client verification, route-scoped constant-time Bearer
+ *   authentication, and Slowloris/header/body-size defenses. Compiled inside
+ *   `teleneko_server_api`, which is link-time isolated from `teleneko_server_track_b`.
+ *
+ * Thread-safety:
+ *   Asynchronous I/O coroutines run on the caller-supplied `asio::io_context`.
+ *   Connection counters (`active_connections_`) and Prometheus counters
+ *   (`requests_total_`, `auth_failures_total_`) use `std::atomic`. Calls to `start()`
+ *   and `stop()` must be serialized with the `io_context` lifecycle.
  */
 #pragma once
 
@@ -52,7 +61,9 @@ struct ControlPlaneHttpConfig {
  * @brief Lightweight Standalone Asio HTTP/1.1 control-plane server.
  *
  * Exposes the following routes:
- * - `GET  /healthz` — Liveness probe returning service status.
+ * - `GET  /healthz` — Unauthenticated liveness probe returning service status.
+ * - `GET  /metrics` — Authenticated Prometheus text exposition (strictly zero Track B metadata).
+ * - `POST /v1/admin/sessions/invalidate` — Admin-scoped live session eviction (`BD-1`).
  * - `GET  /v1/review/chats/<chat_id>/retained/<message_id>` — Track A audit review (`s_*` -> HTTP 403).
  * - `GET  /v1/review/chats/<chat_id>/checkpoints/latest` — Latest Track A checkpoint (`s_*` -> HTTP 403).
  * - `POST /mcp` — Streamable HTTP JSON-RPC 2.0 MCP endpoint (hard-filters `s_*` sessions).
@@ -122,14 +133,15 @@ class ControlPlaneHttpServer {
                                   std::string_view expected_token) noexcept;
 
   /**
-   * @brief Dispatches a parsed HTTP request to healthz, review API, or MCP handlers.
+   * @brief Dispatches a parsed HTTP request to healthz, admin, review API, or MCP handlers.
    *
    * @param method           HTTP method (e.g., `"GET"`, `"POST"`).
    * @param target           Request target path (query string stripped or ignored as appropriate).
-   * @param auth_header      Value of `Authorization` header for Bearer token authentication.
+   * @param auth_header      Value of `Authorization` header for route-scoped Bearer token auth.
    * @param reviewer_header  Value of `X-Teleneko-Reviewer` header for audit attribution.
    * @param actor_header     Value of `X-Teleneko-Actor` / `X-Teleneko-Mcp-Actor` header for MCP attribution.
-   * @param body             Raw HTTP request body.
+   * @param request_id       Sanitized or generated correlation ID echoed in responses/errors.
+   * @param body             Raw HTTP request body (already bounded to <= 1 MiB).
    * @return Structured HTTP status code and JSON response payload.
    */
   HttpApiResponse route_request(std::string_view method,

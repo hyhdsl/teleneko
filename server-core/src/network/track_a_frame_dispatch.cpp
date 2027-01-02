@@ -1,10 +1,30 @@
 /**
  * @file track_a_frame_dispatch.cpp
- * @brief Track A (FrameTrack::TrackA) binary frame dispatch for TrackIsolationRouter.
+ * @brief Track A (`FrameTrack::TrackA`) binary frame opcode dispatcher for `TrackIsolationRouter`.
  *
- * Handles all persistent Track A chat, membership, L2 policy, reaction, typing,
- * checkpoint, and CAS media frames after TrackIsolationRouter::dispatch() has
- * verified track/message-type coherence.
+ * Architectural role:
+ *   Translates authenticated Track A protobuf payloads into `TrackAChatService` and
+ *   `CasMediaStorage` operations, builds wire responses, and triggers real-time
+ *   online push fan-out (`track_a_push_fanout_` / `same_user_push_fn_`) across active
+ *   chat members and multi-device sessions.
+ *
+ * Concurrency and locking:
+ *   `dispatch_track_a()` holds no router-level locks; state mutations are serialized
+ *   inside `TrackAChatService` / `ITrackAStore` / `CasMediaStorage`, and push fan-out
+ *   callbacks enqueue asynchronously onto target session strands.
+ *
+ * Security invariants:
+ *   - Caller identity (`principal.principal_id`, `principal.device_id`) is always
+ *     stamped server-side rather than trusting client-supplied sender fields.
+ *   - Every `ControlError` propagates the inbound `header.request_id` for correlation;
+ *     `ProtocolErrorCode::TrackViolation` (e.g., passing an `s_<uuidv7>` Track B ID
+ *     into a Track A opcode) terminates the session (`disconnect = true`).
+ *   - Guests are blocked from CAS media uploads, epoch key distribution, and chat
+ *     archiving; all remaining RBAC/L2 checks execute inside `TrackAChatService`.
+ *   - Recalled items serialized in `TrackASyncResponse` strip ciphertext and media
+ *     references, emitting only the server-signed `RecallTombstoneEvent`.
+ *   - Member kicks fan out `TrackAEpochRotate` to both remaining chat members AND
+ *     the kicked principal's online devices so clients purge local chat caches/vaults.
  */
 #include "teleneko/server/network/track_isolation_router.hpp"
 
@@ -34,6 +54,10 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
         code, message, disconnect, req_id != 0 ? req_id : header.request_id);
   };
 
+    // Opcode: TrackASendMessage
+    // Persists a dual-key encrypted Track A message (server-stamping sender_id and
+    // sender_device_id), pushes TrackAMessagePush to other online chat members/devices,
+    // and replies with TrackASendMessageAck carrying allocated chat_seq and merkle_leaf_hash.
     if (header.msg_type == FrameMsgType::TrackASendMessage) {
       teleneko::proto::track_a::SendMessageRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -131,6 +155,10 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackASyncRequest
+    // Returns a forward (`after_chat_seq`) or backward (`before_chat_seq`) page of
+    // retention- and joined_epoch-filtered messages. Recalled messages omit ciphertext
+    // and media references, attaching only the signed recall_tombstone payload.
     if (header.msg_type == FrameMsgType::TrackASyncRequest) {
       teleneko::proto::track_a::SyncPageRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -218,6 +246,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackARecallRequest
+    // Performs self- or moderator-initiated recall (archiving to messages_retained),
+    // broadcasts TrackARecallTombstone to online chat members, and returns the tombstone.
     if (header.msg_type == FrameMsgType::TrackARecallRequest) {
       teleneko::proto::track_a::RecallMessageRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -255,6 +286,10 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAMediaUploadChunk
+    // Single-chunk (`chunk_offset == 0`) encrypted CAS upload for registered users only.
+    // Supports a 1 MiB avatar upload path (no chat_id) and a chat-authorized 8 MiB
+    // attachment upload path.
     if (header.msg_type == FrameMsgType::TrackAMediaUploadChunk && cas_media_ != nullptr) {
       if (principal.is_guest) {
         return make_error(ProtocolErrorCode::Forbidden, "guests cannot upload Track A media");
@@ -313,6 +348,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAMediaDownloadRequest
+    // Serves a bounded seek-based slice (default 4 MiB, max 7 MiB) of an authorized
+    // avatar blob or chat-scoped CAS media blob (enforcing retention cutoff and min_epoch).
     if (header.msg_type == FrameMsgType::TrackAMediaDownloadRequest && cas_media_ != nullptr) {
       teleneko::proto::media::MediaDownloadRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -365,6 +403,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackACheckpointFetch
+    // Returns the latest server-signed MerkleCheckpointPayload for an active chat member.
     if (header.msg_type == FrameMsgType::TrackACheckpointFetch) {
       teleneko::proto::track_a::CheckpointFetchRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -399,6 +439,10 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAListChats
+    // Enumerates all active Track A chats for the caller with unread counts, wrapped
+    // epoch keys, announcements, mute/slow-mode/archive state, L2 policy snapshot,
+    // pinned message IDs, and unread @mention counters.
     if (header.msg_type == FrameMsgType::TrackAListChats) {
       const auto chats_res = track_a_.list_chats_for_principal(principal.principal_id, now_ms);
       if (!chats_res.ok()) {
@@ -472,6 +516,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAListMembers
+    // Lists active members of a Track A chat with roles, permission masks, joined_epoch,
+    // read cursors, and active mute expiration timestamps.
     if (header.msg_type == FrameMsgType::TrackAListMembers) {
       teleneko::proto::track_a::ListMembersRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -504,6 +551,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Helper: converts protobuf MemberWrappedEpochKey entries into the service map
+    // (principal_id -> serialized per-device wrapped K_epoch bundle).
     auto parse_client_wrapped_keys =
         [](const google::protobuf::RepeatedPtrField<teleneko::proto::track_a::MemberWrappedEpochKey>&
                items) -> track_a::TrackAChatService::ClientWrappedEpochKeyMap {
@@ -518,6 +567,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       return out;
     };
 
+    // Opcode: TrackACreateChat
+    // Creates a new Track A chat (or returns an existing 1:1 direct chat idempotently
+    // with `already_existed == true`), accepting optional zero-plaintext client-sealed epoch keys.
     if (header.msg_type == FrameMsgType::TrackACreateChat) {
       teleneko::proto::track_a::CreateChatRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -554,6 +606,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Helper: maps wire role strings onto the 5-level ChatRole enum.
     auto parse_chat_role = [](std::string_view role_str,
                               bool empty_defaults_member) -> std::optional<shared::identity::ChatRole> {
       if (role_str.empty() && empty_defaults_member) return shared::identity::ChatRole::Member;
@@ -565,6 +618,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       return std::nullopt;
     };
 
+    // Opcode: TrackAInviteMember
+    // Invites a principal with the requested role, advances chat epoch for forward
+    // secrecy, and fans out TrackAEpochRotate to online members.
     if (header.msg_type == FrameMsgType::TrackAInviteMember) {
       teleneko::proto::track_a::InviteMemberRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -610,6 +666,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAKickMember
+    // Removes a target member, rotates chat epoch, and pushes TrackAEpochRotate both
+    // to remaining chat members and directly to the kicked user's devices.
     if (header.msg_type == FrameMsgType::TrackAKickMember) {
       teleneko::proto::track_a::KickMemberRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -649,6 +708,10 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackADistributeEpochKeys
+    // Allows registered users to upload client-sealed K_epoch bundles for themselves
+    // (new device enrollment) or for all active members (completing deferred epoch rotation),
+    // then notifies affected online devices via TrackAEpochRotate.
     if (header.msg_type == FrameMsgType::TrackADistributeEpochKeys) {
       if (principal.is_guest) {
         return make_error(ProtocolErrorCode::Forbidden,
@@ -699,6 +762,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAAnnouncementSet
+    // Updates the chat's signed encrypted announcement and broadcasts it to online members.
     if (header.msg_type == FrameMsgType::TrackAAnnouncementSet) {
       teleneko::proto::track_a::AnnouncementSetRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -725,6 +790,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAPinToggle
+    // Toggles pin state on an active (non-recalled) message and broadcasts the change.
     if (header.msg_type == FrameMsgType::TrackAPinToggle) {
       teleneko::proto::track_a::PinToggleRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -749,6 +816,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAReadCursorUpdate
+    // Persists the caller's last_read_seq, mirrors the update to the caller's other
+    // online devices, and replies with ControlAck.
     if (header.msg_type == FrameMsgType::TrackAReadCursorUpdate) {
       teleneko::proto::track_a::ReadCursorUpdateRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -772,6 +842,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
     }
 
+    // Opcode: TrackALeaveChat
+    // Removes the caller from the chat, rotates the chat epoch, and fans out
+    // TrackAEpochRotate to remaining online members.
     if (header.msg_type == FrameMsgType::TrackALeaveChat) {
       teleneko::proto::track_a::LeaveChatRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -812,6 +885,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackASetMemberRole
+    // Changes a member's RBAC role and returns the resolved role and permission mask.
     if (header.msg_type == FrameMsgType::TrackASetMemberRole) {
       teleneko::proto::track_a::SetMemberRoleRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -846,6 +921,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackARenameChat
+    // Renames a Track A chat and broadcasts the updated title to online members.
     if (header.msg_type == FrameMsgType::TrackARenameChat) {
       teleneko::proto::track_a::RenameChatRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -874,6 +951,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackATransferOwnership
+    // Atomically transfers single-Owner control to another active registered user and
+    // broadcasts the ownership handover to online chat members.
     if (header.msg_type == FrameMsgType::TrackATransferOwnership) {
       teleneko::proto::track_a::TransferOwnershipRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -904,6 +984,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAMuteMember
+    // Sets or clears a member's temporary chat mute (`muted_until_ms`).
     if (header.msg_type == FrameMsgType::TrackAMuteMember) {
       teleneko::proto::track_a::MuteMemberRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -929,6 +1011,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAToggleReaction
+    // Adds or removes an emoji reaction on an active message and pushes TrackAReactionPush.
     if (header.msg_type == FrameMsgType::TrackAToggleReaction) {
       teleneko::proto::track_a::ToggleReactionRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -962,6 +1046,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackATypingIndicator
+    // Validates SendMessage/unmuted status, stamps authenticated sender_id, fans out
+    // live typing state to online members, and suppresses any synchronous reply frame.
     if (header.msg_type == FrameMsgType::TrackATypingIndicator) {
       teleneko::proto::track_a::TypingIndicatorEvent req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -992,6 +1079,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackASetChatMute
+    // Updates the caller's personal notification-mute expiration for this chat.
     if (header.msg_type == FrameMsgType::TrackASetChatMute) {
       teleneko::proto::track_a::SetChatMuteRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -1016,6 +1105,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackASetSlowMode
+    // Updates per-chat slow-mode messaging rate limit (`max_msgs_per_min`).
     if (header.msg_type == FrameMsgType::TrackASetSlowMode) {
       teleneko::proto::track_a::SetSlowModeRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -1040,6 +1131,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAUpdateChatPolicy
+    // Applies a partial L2 chat policy patch (set or reset individual overrides bounded
+    // by L1 server ceilings) and returns the effective policy snapshot.
     if (header.msg_type == FrameMsgType::TrackAUpdateChatPolicy) {
       teleneko::proto::track_a::UpdateChatPolicyRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -1106,6 +1200,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAListPublicChats
+    // Searches discoverable public channels (default limit 50).
     if (header.msg_type == FrameMsgType::TrackAListPublicChats) {
       teleneko::proto::track_a::ListPublicChatsRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -1134,6 +1230,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAJoinPublicChat
+    // Joins a discoverable public_channel, rotates its epoch, and broadcasts TrackAEpochRotate.
     if (header.msg_type == FrameMsgType::TrackAJoinPublicChat) {
       teleneko::proto::track_a::JoinPublicChatRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -1173,6 +1271,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       };
     }
 
+    // Opcode: TrackAArchiveChat
+    // Soft-archives (read-only freeze) or unarchives a Track A chat (registered users only)
+    // and broadcasts the new status to online chat members.
     if (header.msg_type == FrameMsgType::TrackAArchiveChat) {
       if (principal.is_guest) {
         return make_error(ProtocolErrorCode::Forbidden, "guests cannot archive chats");

@@ -2,9 +2,20 @@
  * @file maintenance_runner.hpp
  * @brief Periodic Track A retention pruning, CAS blob GC, and automated Merkle checkpointing.
  *
- * Pure synchronous runner designed to be invoked periodically from an Asio timer
- * in `teleneko-server` or deterministically from unit tests. Strictly scoped to
- * Track A (`c_<uuidv7>`) with zero Track B visibility.
+ * Architectural role:
+ *   Pure synchronous maintenance orchestrator invoked periodically from an Asio
+ *   steady_timer in `teleneko-server` (or deterministically in unit tests). Each
+ *   pass scans active Track A chats via keyset pagination, prunes expired messages
+ *   per effective L1/L2 retention windows, garbage-collects unreferenced CAS blobs,
+ *   purges expired/revoked guest leases, seals signed Ed25519 Merkle checkpoints,
+ *   and optionally anchors the latest `audit_logs` hash-chain tip to an external
+ *   append-only JSONL file (`DB-3` tamper-evidence). Strictly scoped to Track A
+ *   (`c_<uuidv7>`) with zero Track B visibility.
+ *
+ * Thread-safety:
+ *   Not internally synchronized for concurrent `run_once()` invocations; callers
+ *   must serialize periodic ticks (e.g., on a single Asio strand/timer chain) and
+ *   configure setters before starting scheduled execution.
  */
 #pragma once
 
@@ -44,14 +55,24 @@ struct MaintenanceRunReport {
 
 /**
  * @brief Executes scheduled Track A retention cleanup and automated Merkle checkpointing.
+ *
+ * Holds non-owning references to `ITrackAStore`, `TrackAChatService`, and
+ * `CasMediaStorage`, which must outlive the runner instance.
  */
 class TrackAMaintenanceRunner {
  public:
+  /**
+   * @brief Constructs a maintenance runner bound to Track A storage and domain services.
+   *
+   * @param store     Persistent Track A repository (SQLite or MySQL).
+   * @param track_a   Track A domain service providing policy resolution and checkpoint sealing.
+   * @param cas_media Content-addressed media store for unlinking orphaned encrypted blobs.
+   */
   TrackAMaintenanceRunner(storage::ITrackAStore& store,
                           TrackAChatService& track_a,
                           CasMediaStorage& cas_media);
 
-  /// @brief Configures keyset pagination batch size for scanning Track A chats (default 500).
+  /// @brief Configures keyset pagination batch size for scanning Track A chats (default 500; clamped >= 1).
   void set_chat_page_size(uint32_t page_size) noexcept {
     chat_page_size_ = page_size == 0U ? 1U : page_size;
   }
@@ -67,7 +88,11 @@ class TrackAMaintenanceRunner {
   }
 
   /**
-   * @brief Runs one complete retention-prune, CAS GC, and Merkle-checkpoint pass at @p now_ms.
+   * @brief Runs one complete retention-prune, CAS GC, guest-lease purge, Merkle-checkpoint,
+   *        and optional external audit-tip anchor pass at @p now_ms.
+   *
+   * Soft-archived Track A chats are counted in `archived_chats_skipped` and bypassed
+   * so historical archived state is not mutated by active-chat pruning.
    *
    * @param now_ms Current wall-clock timestamp in UTC epoch milliseconds.
    * @return `MaintenanceRunReport` summarizing items processed.
@@ -75,12 +100,12 @@ class TrackAMaintenanceRunner {
   MaintenanceRunReport run_once(int64_t now_ms);
 
  private:
-  storage::ITrackAStore& store_;
-  TrackAChatService& track_a_;
-  CasMediaStorage& cas_media_;
-  uint32_t chat_page_size_ = 500;
-  std::filesystem::path audit_anchor_file_;
-  std::function<void(const AuditAnchorRecord&)> audit_anchor_callback_;
+  storage::ITrackAStore& store_;     ///< Underlying Track A SQL repository.
+  TrackAChatService& track_a_;       ///< Track A domain service for checkpoint creation and policy lookup.
+  CasMediaStorage& cas_media_;       ///< Content-addressed media store for orphan blob unlinking.
+  uint32_t chat_page_size_ = 500;    ///< Keyset page size when iterating Track A chats.
+  std::filesystem::path audit_anchor_file_;  ///< Optional external JSONL path for `DB-3` audit tip anchors.
+  std::function<void(const AuditAnchorRecord&)> audit_anchor_callback_;  ///< Optional sink callback for emitted anchors.
 };
 
 }  // namespace teleneko::server::track_a

@@ -24,6 +24,8 @@ McpServerAdapter::McpServerAdapter(storage::ITrackAStore& store,
 nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_actor_id,
                                                         const nlohmann::json& request,
                                                         int64_t now_ms) {
+  // Standard MCP JSON-RPC 2.0 dispatcher covering lifecycle methods (`notifications/*`,
+  // `ping`, `initialize`) and read-only Track A tool discovery/invocation (`tools/list`, `tools/call`).
   const bool has_id = request.contains("id") && !request["id"].is_null();
   const auto id = has_id ? request["id"] : nlohmann::json(nullptr);
   const std::string method = request.value("method", "");
@@ -103,6 +105,8 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
       };
     }
 
+    // Helper wrapping structured Track A tool payloads into the MCP `tools/call` result
+    // envelope carrying both a JSON-serialized text content block and `structuredContent`.
     auto make_tool_result = [&](const nlohmann::json& structured) -> nlohmann::json {
       return {
           {"jsonrpc", "2.0"},
@@ -167,6 +171,7 @@ nlohmann::json McpServerAdapter::handle_jsonrpc_request(std::string_view mcp_act
     }
   }
 
+  // Fallback for unrecognized JSON-RPC methods or unknown `tools/call` tool names.
   return {
       {"jsonrpc", "2.0"},
       {"id", id},

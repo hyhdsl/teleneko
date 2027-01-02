@@ -2,9 +2,15 @@
  * @file control_plane_http_server.cpp
  * @brief Implementation of the Standalone Asio HTTP/1.1 control-plane server and MCP stdio loop.
  *
- * Parses single-request HTTP/1.1 connections (bounded to 1 MiB request bodies),
- * routes `/healthz`, `/mcp`, and `/v1/review/chats/...` endpoints, and enforces
- * `Connection: close` semantics for simplicity and predictable resource release.
+ * Security & operational guarantees:
+ * - Optional TLS 1.3-only HTTPS with zero session tickets/resumption and optional mandatory mTLS.
+ * - Route-scoped least-privilege Bearer token auth (`/v1/review/...`, `/v1/admin/...`, `/mcp`)
+ *   verified with constant-time `sodium_memcmp` and fail-closed semantics when any token is set.
+ * - Anti-Slowloris defenses: per-connection deadline timer (using `weak_ptr` to guarantee UAF-free
+ *   cancellation), `max_connections_` cap, 16 KiB header limit (HTTP 431), 1 MiB body limit (HTTP 413),
+ *   and `Transfer-Encoding` rejection (HTTP 501).
+ * - Prometheus `GET /metrics` exposes only control-plane and gateway counters with ZERO Track B metadata.
+ * - Single-request `Connection: close` semantics for predictable lifecycle and zero keep-alive smuggling.
  */
 #include "teleneko/server/api/control_plane_http_server.hpp"
 
@@ -61,9 +67,12 @@ std::string generate_request_id() {
   return out;
 }
 
+// Constructs an optional TLS 1.3 server context (with optional mandatory mTLS client cert
+// verification) when cert+key paths are configured; returns nullptr for plain HTTP mode.
 std::unique_ptr<asio::ssl::context> maybe_create_control_tls_context(
     const ControlPlaneHttpConfig& cfg) {
   if (cfg.tls_cert_pem_path.empty() || cfg.tls_key_pem_path.empty()) {
+    // Fail fast if an operator configured a client CA for mTLS without server TLS cert/key.
     if (!cfg.tls_client_ca_pem_path.empty()) {
       throw std::runtime_error(
           "control-plane mTLS (tls_client_ca_pem_path) requires tls_cert_pem_path and tls_key_pem_path");
@@ -71,6 +80,7 @@ std::unique_ptr<asio::ssl::context> maybe_create_control_tls_context(
     return nullptr;
   }
   auto ctx = std::make_unique<asio::ssl::context>(asio::ssl::context::tls_server);
+  // Disable all legacy TLS/SSL protocol versions; enforce TLS 1.3 minimum explicitly via OpenSSL.
   ctx->set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
                    asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 |
                    asio::ssl::context::no_tlsv1_1 | asio::ssl::context::no_tlsv1_2 |
@@ -85,6 +95,7 @@ std::unique_ptr<asio::ssl::context> maybe_create_control_tls_context(
   SSL_CTX_set_session_cache_mode(ctx->native_handle(), SSL_SESS_CACHE_OFF);
   ctx->use_certificate_chain_file(cfg.tls_cert_pem_path);
   ctx->use_private_key_file(cfg.tls_key_pem_path, asio::ssl::context::pem);
+  // When a client CA bundle is supplied, enforce strict mutual TLS (reject peers without valid certs).
   if (!cfg.tls_client_ca_pem_path.empty()) {
     ctx->load_verify_file(cfg.tls_client_ca_pem_path);
     ctx->set_verify_mode(asio::ssl::verify_peer | asio::ssl::verify_fail_if_no_peer_cert);
@@ -130,6 +141,8 @@ ControlPlaneHttpServer::ControlPlaneHttpServer(asio::io_context& io_ctx,
 
 bool ControlPlaneHttpServer::verify_bearer_token(std::string_view authorization_header,
                                                  std::string_view expected_token) noexcept {
+  // Empty expected_token signifies open/unauthenticated local mode (caller enforces
+  // fail-closed behavior whenever any route-scoped token is configured).
   if (expected_token.empty()) {
     return true;
   }
@@ -137,7 +150,7 @@ bool ControlPlaneHttpServer::verify_bearer_token(std::string_view authorization_
   if (authorization_header.size() <= kPrefix.size()) {
     return false;
   }
-  // Case-insensitive "Bearer " prefix check.
+  // Case-insensitive RFC 6750 "Bearer " scheme prefix check.
   for (size_t i = 0; i < kPrefix.size(); ++i) {
     if (std::tolower(static_cast<unsigned char>(authorization_header[i])) !=
         std::tolower(static_cast<unsigned char>(kPrefix[i]))) {
@@ -148,6 +161,7 @@ bool ControlPlaneHttpServer::verify_bearer_token(std::string_view authorization_
   if (supplied.size() != expected_token.size()) {
     return false;
   }
+  // Constant-time byte comparison via libsodium to eliminate secret timing side channels.
   return sodium_memcmp(supplied.data(), expected_token.data(), expected_token.size()) == 0;
 }
 
@@ -172,6 +186,8 @@ asio::awaitable<void> ControlPlaneHttpServer::accept_loop() {
         asio::redirect_error(asio::use_awaitable, ec));
     // Exit loop cleanly when acceptor_.close() cancels the pending accept in stop().
     if (ec) break;
+    // Enforce global concurrent connection cap (anti-Slowloris / FD exhaustion defense)
+    // before spawning a per-connection coroutine or allocating a TLS handshake buffer.
     const size_t prev = active_connections_->fetch_add(1, std::memory_order_relaxed);
     if (max_connections_ > 0 && prev >= max_connections_) {
       active_connections_->fetch_sub(1, std::memory_order_relaxed);
@@ -179,6 +195,7 @@ asio::awaitable<void> ControlPlaneHttpServer::accept_loop() {
       sock.close(close_ec);
       continue;
     }
+    // Disable Nagle's algorithm so small control-plane JSON responses flush immediately.
     asio::error_code nodelay_ec;
     sock.set_option(asio::ip::tcp::no_delay(true), nodelay_ec);
     asio::co_spawn(io_ctx_, handle_connection(std::move(sock)), asio::detached);
@@ -424,6 +441,9 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& st
   }
 
   // 5. Handle Prometheus text exposition `GET /metrics` (authenticated; zero Track B metadata).
+  //    Accepts legacy, review, or MCP Bearer tokens (or unauthenticated when no tokens are set).
+  //    Strict invariant: neither built-in counters nor `extra_metrics_provider_` may ever emit
+  //    Track B session IDs, counts, or labels.
   if (method == "GET" && target == "/metrics") {
     requests_total_.fetch_add(1, std::memory_order_relaxed);
     const bool any_token_set =
@@ -491,6 +511,8 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& st
 }
 
 asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::socket socket) {
+  // RAII guard ensures `active_connections_` is decremented on every exit path (normal,
+  // timeout, TLS handshake failure, or coroutine cancellation).
   struct ConnCountGuard {
     std::shared_ptr<std::atomic<size_t>> counter;
     ~ConnCountGuard() {
@@ -502,6 +524,8 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_connection(asio::ip::tcp::s
   asio::steady_timer req_timer(socket.get_executor());
   // Own the socket/TLS stream via shared_ptr and capture weak_ptr in the timeout handler so
   // a racing timer completion can NEVER dereference a destroyed coroutine stack object (UAF-free).
+  // When the deadline fires, closing the underlying socket aborts any stalled TLS handshake or
+  // Slowloris read/write in `handle_http_stream()`.
   if (ssl_ctx_) {
     auto tls_stream =
         std::make_shared<asio::ssl::stream<asio::ip::tcp::socket>>(std::move(socket), *ssl_ctx_);

@@ -2,9 +2,17 @@
  * @file ram_only_frame_forwarder.hpp
  * @brief RAM-only 1:1 device-bound online forwarder for Track B (`s_<uuidv7>`) secret sessions.
  *
- * Enforces Track B zero-trace invariants: zero database tables, zero disk I/O,
- * zero content logging, bounded per-endpoint RAM queues, immediate zeroization on
- * disconnect/shutdown, and strict exclusion of guest principals.
+ * Architectural role:
+ *   Compiled into the isolated `teleneko_server_track_b` static library, which links
+ *   ONLY `teleneko_shared`, `spdlog`, and `pthread` (zero SQLite, MySQL, or CAS
+ *   dependencies at compile and link time). Serves as the sole runtime component
+ *   forwarding Track B Double-Ratchet frames between pairs of online registered-user
+ *   devices strictly in volatile RAM.
+ *
+ * Thread-safety:
+ *   Internally synchronized by `mutable std::mutex mutex_`. All `FrameDeliveryCallback`
+ *   invocations occur strictly outside `mutex_` to prevent lock-order inversions with
+ *   Asio per-connection strands.
  */
 #pragma once
 

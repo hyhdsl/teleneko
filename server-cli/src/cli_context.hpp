@@ -1,11 +1,28 @@
 /**
  * @file cli_context.hpp
  * @brief Shared CLI exit codes, output formatting, storage connection
- *        configuration, and utility helpers for `server-cli`.
+ *        configuration, secret I/O helpers, and online control-plane hooks
+ *        for `server-cli`.
  *
- * Defines the standard scripting exit code contract (`CliExitCode`), TTY/ANSI
- * styling helpers (`OutputStyle`), and precedence-resolved Track A storage
- * configuration (`StoreConnectionConfig`) supporting both SQLite3 and MySQL 8.0.
+ * Architectural notes:
+ * - **Offline DB Access vs Online Control-Plane Invalidation (`BD-1`)**:
+ *   Most `server-cli` operations open the Track A storage backend (SQLite3 or
+ *   MySQL 8.0) directly in-process so maintenance, backup/restore, and air-gapped
+ *   audit decryption work even when `teleneko-server` is stopped. When a live
+ *   daemon IS running, security-sensitive revocations (user suspension/ban,
+ *   password reset, device revoke / revoke-all, guest revoke) optionally call
+ *   `notify_control_plane_invalidate_session()` (`POST /v1/admin/sessions/invalidate`)
+ *   when `--control-url` / `TELENEKO_CONTROL_URL` is configured, forcing immediate
+ *   eviction of active in-memory sessions instead of waiting for token expiry.
+ * - **Audit Attribution (`--operator-id`)**:
+ *   `StoreConnectionConfig::operator_id` (default `"cli_operator"`, overridable
+ *   via `--operator-id` or `TELENEKO_OPERATOR_ID`) is threaded into every
+ *   mutating command and recorded in the hash-chained `audit_logs` table so
+ *   offline administrative actions remain attributable to a named operator.
+ * - **Exit-Code Contract (`CliExitCode`)**:
+ *   Stable numeric exit codes (`0`/`1`/`2`/`3`) distinguish clean execution,
+ *   runtime/crypto/DB failures, CLI flag/argument errors, and policy or Track B
+ *   isolation violations for deterministic automation and CI scripts.
  */
 
 #pragma once
@@ -115,33 +132,57 @@ std::string bytes_to_hex(std::span<const uint8_t> data);
 
 /**
  * @brief Decodes a hexadecimal string (trimming trailing whitespace/newlines)
- *        into a zeroized-on-destruction SecureByteBuffer.
+ *        into a zeroized-on-destruction `SecureByteBuffer`.
  *
- * @param hex Hexadecimal key material string.
- * @return Decoded SecureByteBuffer, or `std::nullopt` if empty, odd-length, or non-hex.
+ * @param hex Hexadecimal key material string (even length, ASCII hex digits).
+ * @return Decoded `SecureByteBuffer`, or `std::nullopt` if empty, odd-length, or non-hex.
  */
 std::optional<shared::crypto::SecureByteBuffer> hex_to_secure_bytes(std::string_view hex);
 
 /**
- * @brief Parses a CLI role name (`owner|admin|moderator|member|guest`) into ChatRole.
+ * @brief Parses a CLI role name (`owner|admin|moderator|member|guest`) into `ChatRole`.
+ * @param role_str Lowercase role name supplied on the command line.
+ * @return Matching `ChatRole` enum value, or `std::nullopt` for unrecognized names.
  */
 std::optional<shared::identity::ChatRole> parse_chat_role(std::string_view role_str);
 
 /**
  * @brief Reads a single secret from @p path, trimming trailing CR/LF characters.
+ *
+ * Used for `TELENEKO_*_FILE`, `--password-file`, `--passphrase-file`,
+ * `--mysql-password-file`, and `--control-admin-token-file` so secrets are not
+ * exposed in process argument lists (`ps` / `/proc/<pid>/cmdline`).
+ *
+ * @param path Path to the secret file.
+ * @param error_out Optional pointer receiving a diagnostic message on failure.
  * @return Non-empty secret string, or `std::nullopt` if unreadable or empty.
  */
 std::optional<std::string> read_secret_file_trimmed(const std::filesystem::path& path,
                                                     std::string* error_out = nullptr);
 
 /**
- * @brief Reads one line from @p in (e.g., stdin) and trims trailing CR/LF.
+ * @brief Reads one line from @p in (e.g., `stdin` for `--password-stdin` or
+ *        `--passphrase-stdin`) and trims trailing CR/LF characters.
+ *
+ * @param in Input stream to read a single secret line from.
+ * @param error_out Optional pointer receiving a diagnostic message on EOF or empty input.
+ * @return Non-empty secret string, or `std::nullopt` on failure.
  */
 std::optional<std::string> read_secret_line_trimmed(std::istream& in,
                                                     std::string* error_out = nullptr);
 
 /**
  * @brief Atomically writes @p data to @p path with POSIX mode `0600` (`fsync` + `rename`).
+ *
+ * Writes to a sibling `.tmp.<pid>` file created directly with mode `0600`
+ * (and `fchmod(0600)`), flushes data via `fsync()`, and atomically renames into
+ * place so key files and encrypted key bundles are never observed partially
+ * written or world-readable.
+ *
+ * @param path Final destination path.
+ * @param data Raw bytes to persist.
+ * @param error_out Optional pointer receiving a diagnostic message on failure.
+ * @return `true` on durable atomic commit; `false` on I/O or filesystem error.
  */
 bool write_bytes_atomic_0600(const std::filesystem::path& path,
                              std::span<const uint8_t> data,
@@ -149,15 +190,33 @@ bool write_bytes_atomic_0600(const std::filesystem::path& path,
 
 /**
  * @brief Computes lowercase 64-char SHA-256 hex digest and byte size of a file on disk.
+ *
+ * Streams the file in 16 KiB chunks through OpenSSL EVP SHA-256 so large
+ * databases and CAS blobs are hashed with constant memory overhead.
+ *
+ * @param path File to hash.
+ * @param size_out Optional pointer receiving exact file byte count.
+ * @param error_out Optional pointer receiving a diagnostic message on failure.
+ * @return 64-character lowercase hex SHA-256 digest, or `std::nullopt` on error.
  */
 std::optional<std::string> sha256_file_hex(const std::filesystem::path& path,
                                            uint64_t* size_out = nullptr,
                                            std::string* error_out = nullptr);
 
 /**
- * @brief Invokes `POST /v1/admin/sessions/invalidate` on the live daemon configured in `cfg.control_url`.
+ * @brief Invokes `POST /v1/admin/sessions/invalidate` on the live daemon
+ *        configured in `cfg.control_url` (`BD-1` online session eviction).
  *
- * When `cfg.control_url` is empty, returns `true` with `*invalidated_out = 0` (no-op).
+ * When `cfg.control_url` is empty (offline CLI mode), returns `true` with
+ * `*invalidated_out = 0` without performing network I/O. Passing an empty
+ * @p device_id invalidates all active sessions for @p user_id.
+ *
+ * @param cfg Resolved storage/control-plane configuration.
+ * @param user_id Target user ID whose active sessions should be evicted.
+ * @param device_id Optional device ID filter (empty invalidates all user devices).
+ * @param invalidated_out Optional pointer receiving count of evicted live sessions.
+ * @param error_out Optional pointer receiving HTTP/TLS/parse diagnostics on failure.
+ * @return `true` on HTTP 200 or no-op (offline); `false` on transport or HTTP error.
  */
 bool notify_control_plane_invalidate_session(const StoreConnectionConfig& cfg,
                                              std::string_view user_id,

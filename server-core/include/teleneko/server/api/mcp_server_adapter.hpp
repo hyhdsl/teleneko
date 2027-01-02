@@ -2,9 +2,15 @@
  * @file mcp_server_adapter.hpp
  * @brief Model Context Protocol (MCP) JSON-RPC 2.0 adapter strictly scoped to Track A.
  *
- * Bridges MCP tool calls (over stdio or Streamable HTTP) to Track A storage and
- * chat services while enforcing absolute Track B invisibility and mandatory
- * audit logging for every operation.
+ * Architectural role:
+ *   Bridges MCP tool calls (over stdio via `run_mcp_stdio_loop()` or Streamable HTTP
+ *   via `ControlPlaneHttpServer` `/mcp`) to Track A storage and chat services. Compiled
+ *   inside `teleneko_server_api`, which is link-time isolated from `teleneko_server_track_b`.
+ *
+ * Thread-safety:
+ *   Holds non-owning references to thread-safe `ITrackAStore` and `TrackAChatService`
+ *   with no mutable internal state of its own; `handle_jsonrpc_request()` is re-entrant
+ *   provided the underlying store and service are synchronized.
  */
 #pragma once
 
@@ -21,11 +27,13 @@ namespace teleneko::server::api {
  * @brief MCP (Model Context Protocol) JSON-RPC 2.0 adapter for stdio and Streamable HTTP transports.
  *
  * Security & Isolation Invariants:
- * - Hard-filters ALL Track B (`s_<uuidv7>`) secret sessions with ZERO metadata visibility;
- *   Track B identifiers are rejected before any storage lookup.
- * - Restricts all Bot/MCP operations strictly to Track A (`c_<uuidv7>`) chats.
+ * - Hard-filters ALL Track B (`s_<uuidv7>`) secret sessions with ZERO metadata visibility:
+ *   Track B identifiers are rejected before any storage lookup or audit write, returning the
+ *   exact same JSON-RPC error (`-32004 chat not found`) as a missing Track A chat so neither
+ *   error responses nor `audit_logs` leak Track B session existence.
+ * - Restricts all Bot/MCP operations strictly to read-only Track A (`c_<uuidv7>`) metadata tools.
  * - Unconditionally appends an immutable `audit_logs` record with `actor_kind = "mcp"`
- *   for every tool invocation (including rejected Track B attempts).
+ *   for every authorized Track A tool invocation.
  */
 class McpServerAdapter {
  public:

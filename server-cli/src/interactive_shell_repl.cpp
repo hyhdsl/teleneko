@@ -1,7 +1,8 @@
 /**
  * @file interactive_shell_repl.cpp
- * @brief Implementation of the interactive `teleneko> ` REPL loop, tokenizer,
- *        and session-context flag injection.
+ * @brief Implementation of the interactive `teleneko> ` REPL loop, shell
+ *        tokenizer (single/double quotes & backslash escapes), and session
+ *        context flag injection.
  */
 
 #include "interactive_shell_repl.hpp"
@@ -14,8 +15,13 @@ namespace teleneko::cli {
 namespace {
 
 /**
- * @brief Splits a REPL input line on spaces/tabs while supporting single quotes,
- *        double quotes, and backslash escapes (`\"`, `\\`, `\ `).
+ * @brief Splits a REPL input line on ASCII spaces/tabs/CR while supporting
+ *        POSIX-like single quotes (verbatim), double quotes (unescaping `\"`,
+ *        `\\`, `\n`, `\t`), and unquoted backslash escapes.
+ *
+ * Tracks `token_started` separately from `current.empty()` so intentional empty
+ * quoted arguments (`""` or `''`) are preserved as empty tokens rather than
+ * silently dropped.
  */
 std::vector<std::string> split_shell_tokens(const std::string& line) {
   std::vector<std::string> tokens;
@@ -27,6 +33,7 @@ std::vector<std::string> split_shell_tokens(const std::string& line) {
   for (size_t i = 0; i < line.size(); ++i) {
     const char c = line[i];
     if (in_single_quotes) {
+      // Inside single quotes, every character is literal until the closing `'`.
       if (c == '\'') {
         in_single_quotes = false;
       } else {
@@ -35,6 +42,8 @@ std::vector<std::string> split_shell_tokens(const std::string& line) {
       continue;
     }
     if (in_double_quotes) {
+      // Inside double quotes, interpret common backslash escapes while leaving
+      // unrecognized escape sequences intact for literal paths/regexes.
       if (c == '\\' && i + 1 < line.size()) {
         const char next = line[i + 1];
         if (next == '"' || next == '\\') {
@@ -61,6 +70,7 @@ std::vector<std::string> split_shell_tokens(const std::string& line) {
       continue;
     }
 
+    // Outside quotes: backslash escapes the immediately following character.
     if (c == '\\' && i + 1 < line.size()) {
       token_started = true;
       current.push_back(line[++i]);
@@ -76,6 +86,7 @@ std::vector<std::string> split_shell_tokens(const std::string& line) {
       in_single_quotes = true;
       continue;
     }
+    // Delimit tokens on whitespace; ignore trailing `\r` from CRLF pipes.
     if (c == ' ' || c == '\t' || c == '\r') {
       if (token_started) {
         tokens.push_back(std::move(current));
@@ -93,7 +104,11 @@ std::vector<std::string> split_shell_tokens(const std::string& line) {
   return tokens;
 }
 
-/** @brief Returns `true` if `tokens` already contains `flag` or `flag=...`. */
+/**
+ * @brief Returns `true` if `tokens` already supplies `flag` (either as a
+ *        standalone `--flag` token or inline `--flag=value`), preventing
+ *        session-default injection from shadowing an explicit per-command flag.
+ */
 bool has_flag(const std::vector<std::string>& tokens, const std::string& flag) {
   for (const auto& t : tokens) {
     if (t == flag || t.rfind(flag + "=", 0) == 0) {
@@ -142,6 +157,7 @@ int run_interactive_shell(std::istream& in,
 
   std::string line;
   while (true) {
+    // Render cyan prompt only on interactive TTYs; emit plain ASCII on pipes/NO_COLOR.
     if (session_style.enable_ansi) {
       out << "\x1b[36mteleneko>\x1b[0m ";
     } else {
@@ -157,7 +173,8 @@ int run_interactive_shell(std::istream& in,
     if (tokens.empty()) {
       continue;
     }
-    // Handle REPL-local built-in commands before delegating to CLI11.
+    // Handle REPL-local built-in commands (context switching, formatting, help)
+    // before delegating to the unified CLI11 argv dispatcher.
     if (tokens[0] == "exit" || tokens[0] == "quit") {
       break;
     }
@@ -165,6 +182,7 @@ int run_interactive_shell(std::istream& in,
       print_repl_help(out);
       continue;
     }
+    // Session context switchers (`use-*`) mutate only in-memory REPL defaults.
     if (tokens[0] == "use-config" && tokens.size() >= 2) {
       session_config = tokens[1];
       out << session_style.ok_tag() << "Session config set to " << session_config << "\n";
@@ -211,8 +229,10 @@ int run_interactive_shell(std::istream& in,
       continue;
     }
 
-    // Synthesize an argv vector with session context defaults injected unless
-    // the user explicitly specified them on the command line.
+    // Synthesize an argv vector with session context defaults injected as
+    // top-level flags unless the user explicitly specified them on the command line.
+    // Note: `--mysql-host` also suppresses `session_db` injection so switching to
+    // MySQL for a single command works cleanly without clearing `use-db`.
     std::vector<std::string> argv_storage;
     argv_storage.reserve(tokens.size() + 14);
     argv_storage.emplace_back("teleneko");
@@ -250,6 +270,7 @@ int run_interactive_shell(std::istream& in,
       argv_ptrs.push_back(s.c_str());
     }
 
+    // Discard per-command exit code so transient errors keep the REPL interactive.
     (void)run_cli_argv(static_cast<int>(argv_ptrs.size()), argv_ptrs.data(), session_style, out, err);
   }
   return 0;

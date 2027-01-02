@@ -1,7 +1,39 @@
 /**
  * @file track_a_membership_policy_service.cpp
- * @brief Track A chat creation, RBAC membership, epoch key rotation, unified L2 chat policy,
- *        user profiles, and user block list methods of TrackAChatService.
+ * @brief Track A chat lifecycle, 5-level RBAC membership, epoch key sealing/rotation,
+ *        unified L2 chat policy, DM privacy, user profiles, and user block list methods
+ *        of `TrackAChatService`.
+ *
+ * Architectural role:
+ *   Implements all control and membership state transitions for persistent Track A
+ *   (`c_<uuidv7>`) chats, plus registered-user directory, profile, DM privacy, and
+ *   blocking rules shared across Track A and Track B handshakes.
+ *
+ * Concurrency and locking:
+ *   - Durable chat, member, policy, and ownership updates execute through `ITrackAStore`
+ *     (atomic ownership transfer via `transfer_chat_ownership_atomic()`).
+ *   - Audit trail writes serialize under `TrackAChatService::audit_chain_mutex_`.
+ *
+ * Security invariants:
+ *   - 5-level RBAC rank hierarchy (`Owner > Admin > Moderator > Member > Guest`):
+ *     invite, kick, role changes, and mutes strictly require `role_rank(actor) > role_rank(target)`.
+ *   - Single-Owner invariant: `Owner` can never be assigned via `invite_member()` or
+ *     `set_member_role()`, and the sole active Owner cannot leave a populated chat;
+ *     ownership handover must occur atomically via `transfer_ownership()`.
+ *   - Zero-plaintext server invariant on private chats (`direct`, `group`, `private_room`):
+ *     the server never generates plaintext `K_epoch` for private chats. Create, invite,
+ *     and online kick fail closed without `client_wrapped_epoch_keys`; voluntary leave,
+ *     offline CLI kick, and device revocation bump `current_epoch` and raise the lazy
+ *     rotation barrier (`needs_epoch_rotation = true`) until an active member supplies
+ *     client-sealed bundles via `distribute_epoch_keys()`. Only `public_channel` falls
+ *     back to server-assisted `seal_fresh_epoch_key_for_active_members()`.
+ *   - L1 ceiling enforcement on L2 overrides (`update_chat_policy`): retention days,
+ *     `@all` daily quota, and guest allowance can only tighten (never exceed) L1 global
+ *     `ServerPolicyRecord` limits.
+ *   - `joined_epoch` isolation: invite and public join increment `current_epoch` BEFORE
+ *     writing the new membership row so `joined_epoch` prevents pre-join history access.
+ *   - Bidirectional user blocks gate 1:1 DM creation/reuse and Track B offers; profile
+ *     updates forbid mutating PoP-bound GPG keys outside the PoP challenge flow.
  */
 
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
@@ -30,6 +62,9 @@ using shared::identity::role_rank;
 using shared::identity::role_to_string;
 using shared::protocol::ProtocolErrorCode;
 
+// Server-assisted epoch key sealing (used ONLY for `public_channel` fallback where
+// zero-plaintext client-side sealing is not required). Generates a fresh 256-bit `K_epoch`
+// and seals it to every active member's enrolled device X25519 keys (or guest ephemeral key).
 size_t TrackAChatService::seal_fresh_epoch_key_for_active_members(
     std::string_view chat_id,
     uint64_t epoch,
@@ -91,6 +126,8 @@ size_t TrackAChatService::seal_fresh_epoch_key_for_active_members(
   return sealed_device_count;
 }
 
+// Installs client-sealed per-device `K_epoch` bundles for active members without ever
+// inspecting or possessing the plaintext epoch key on the server.
 size_t TrackAChatService::apply_client_wrapped_epoch_keys(
     std::string_view chat_id,
     int64_t now_ms,
@@ -125,6 +162,8 @@ size_t TrackAChatService::apply_client_wrapped_epoch_keys(
   return applied_devices;
 }
 
+// Lists all active Track A chats for `principal_id`, enriching each summary with
+// pinned message IDs and retention-filtered unread @mention counts.
 storage::StorageResult<std::vector<storage::ChatSummaryRecord>>
 TrackAChatService::list_chats_for_principal(std::string_view principal_id, int64_t now_ms) {
   auto res = store_.list_chats_for_principal(principal_id);
@@ -154,6 +193,7 @@ TrackAChatService::list_chats_for_principal(std::string_view principal_id, int64
   return res;
 }
 
+// Searches active registered users by prefix/substring (query bounded to 1..64 bytes).
 storage::StorageResult<std::vector<storage::UserRecord>> TrackAChatService::search_users(
     std::string_view query,
     uint32_t limit) {
@@ -164,6 +204,7 @@ storage::StorageResult<std::vector<storage::UserRecord>> TrackAChatService::sear
   return store_.search_users(query, limit);
 }
 
+// Lists discoverable `public_channel` chats matching optional substring `query`.
 storage::StorageResult<std::vector<storage::PublicChatSummaryRecord>>
 TrackAChatService::list_public_chats(std::string_view query, uint32_t limit) {
   if (query.size() > 64) {
@@ -173,6 +214,9 @@ TrackAChatService::list_public_chats(std::string_view query, uint32_t limit) {
   return store_.list_public_chats(query, limit);
 }
 
+// Self-service join into an active `public_channel`. Enforces L1 && L2 guest policy,
+// returns idempotently if already active, and rotates epoch before persisting membership
+// so `joined_epoch` accurately marks the join boundary before sealing the public epoch key.
 storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::join_public_chat(
     std::string_view chat_id,
     std::string_view principal_id,
@@ -254,6 +298,7 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::join_publi
   return storage::StorageResult<storage::ChatSummaryRecord>::success(std::move(summary));
 }
 
+// Lists active members of a Track A chat (restricted to active members of that chat).
 storage::StorageResult<std::vector<storage::ChatMemberRecord>>
 TrackAChatService::list_chat_members(std::string_view chat_id,
                                      std::string_view requester_principal_id) {
@@ -270,6 +315,10 @@ TrackAChatService::list_chat_members(std::string_view chat_id,
   return store_.list_active_chat_members(chat_id);
 }
 
+// Creates a new Track A chat online (or returns an existing 1:1 direct chat idempotently).
+// Enforces registered-user creator, 1:1 DM deduplication + bidirectional user block +
+// target dm_policy, group guest/block validation, and strict zero-plaintext client-sealed
+// epoch keys for private chats (falling back to server sealing only on `public_channel`).
 storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_chat_online(
     std::string_view creator_user_id,
     std::string_view chat_type,
@@ -449,6 +498,10 @@ storage::StorageResult<storage::ChatSummaryRecord> TrackAChatService::create_cha
   return storage::StorageResult<storage::ChatSummaryRecord>::success(std::move(summary));
 }
 
+// Invites a principal into a non-direct, non-archived Track A chat with RBAC rank
+// checks (`Owner > Admin > Moderator > Member > Guest`), single-Owner guard, L2
+// `allow_member_invite` delegation, L1 && L2 guest check, user-block check, and
+// zero-plaintext epoch rotation on private chats (`public_channel` falls back to server seal).
 storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_member(
     std::string_view chat_id,
     std::string_view actor_user_id,
@@ -569,6 +622,8 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::invite_memb
   return storage::StorageResult<storage::ChatMemberRecord>::success(std::move(rec));
 }
 
+// Looks up an active registered user's device keys (active-only by default, or full
+// history including revoked devices when `include_revoked` is true).
 storage::StorageResult<TrackAChatService::UserDeviceLookupResult>
 TrackAChatService::lookup_user_devices(std::string_view user_id,
                                        std::string_view username,
@@ -593,6 +648,10 @@ TrackAChatService::lookup_user_devices(std::string_view user_id,
   return storage::StorageResult<UserDeviceLookupResult>::success(std::move(out));
 }
 
+// Kicks an active lower-ranked member from a non-direct chat, clears their wrapped epoch
+// key, increments `current_epoch`, and installs client-sealed replacement keys (or sets
+// `needs_epoch_rotation = true` for offline CLI kicks on private chats; server-seals only
+// for `public_channel`).
 storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch(
     std::string_view chat_id,
     std::string_view actor_user_id,
@@ -673,6 +732,11 @@ storage::StorageResult<uint64_t> TrackAChatService::kick_member_and_rotate_epoch
   return new_epoch;
 }
 
+// Persists client-sealed per-device `K_epoch` bundles for the chat's current epoch.
+// Regular members may always update their own device bundle (e.g. after enrolling a new
+// device); distributing for other members requires Invite/Kick permission OR an active
+// `needs_epoch_rotation` barrier. Clears `needs_epoch_rotation` once every active member
+// has been covered in the submitted batch.
 storage::StorageResult<uint32_t> TrackAChatService::distribute_epoch_keys(
     std::string_view chat_id,
     std::string_view actor_user_id,
@@ -752,6 +816,10 @@ storage::StorageResult<uint32_t> TrackAChatService::distribute_epoch_keys(
   return storage::StorageResult<uint32_t>::success(updated);
 }
 
+// Voluntarily removes the caller from a Track A chat and rotates `current_epoch`.
+// Blocks the sole active Owner from abandoning a chat that still has other active members.
+// Raises `needs_epoch_rotation = true` on private chats (zero server plaintext) and
+// server-seals immediately only on `public_channel`.
 storage::StorageResult<uint64_t> TrackAChatService::leave_chat_and_rotate_epoch(
     std::string_view chat_id,
     std::string_view principal_id,
@@ -820,6 +888,10 @@ storage::StorageResult<uint64_t> TrackAChatService::leave_chat_and_rotate_epoch(
   return new_epoch;
 }
 
+// Immediately rotates `current_epoch` across every non-archived chat containing `user_id`
+// after a device is revoked so the revoked device cannot decrypt future messages.
+// Private chats wipe the stale wrapped bundle and raise `needs_epoch_rotation = true`;
+// `public_channel` chats re-seal immediately excluding the revoked device.
 storage::StorageResult<std::vector<std::pair<std::string, uint64_t>>>
 TrackAChatService::rotate_epochs_after_device_revocation(std::string_view user_id,
                                                          std::string_view revoked_device_id,
@@ -860,6 +932,9 @@ TrackAChatService::rotate_epochs_after_device_revocation(std::string_view user_i
       std::move(rotated));
 }
 
+// Updates an active member's RBAC role and recomputes their sanitized permission mask.
+// Enforces ManageRoles permission, single-Owner invariant (cannot assign or modify Owner),
+// and strict rank dominance (`role_rank(actor) > role_rank(target)`).
 storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::set_member_role(
     std::string_view chat_id,
     std::string_view actor_user_id,
@@ -916,6 +991,7 @@ storage::StorageResult<storage::ChatMemberRecord> TrackAChatService::set_member_
   return storage::StorageResult<storage::ChatMemberRecord>::success(std::move(*target.value));
 }
 
+// Renames a non-direct, non-archived Track A chat (1..128 bytes; requires ManageChatProfile).
 storage::StorageStatus TrackAChatService::rename_chat(std::string_view chat_id,
                                                       std::string_view actor_user_id,
                                                       std::string_view new_title,
@@ -955,6 +1031,7 @@ storage::StorageStatus TrackAChatService::rename_chat(std::string_view chat_id,
   return st;
 }
 
+// Soft-archives a Track A chat (read-only freeze; requires ArchiveChat permission).
 storage::StorageStatus TrackAChatService::archive_chat(std::string_view chat_id,
                                                        std::string_view actor_user_id,
                                                        int64_t now_ms) {
@@ -981,6 +1058,7 @@ storage::StorageStatus TrackAChatService::archive_chat(std::string_view chat_id,
   return st;
 }
 
+// Restores a soft-archived Track A chat back to active status (requires ArchiveChat).
 storage::StorageStatus TrackAChatService::unarchive_chat(std::string_view chat_id,
                                                          std::string_view actor_user_id,
                                                          int64_t now_ms) {
@@ -1007,6 +1085,8 @@ storage::StorageStatus TrackAChatService::unarchive_chat(std::string_view chat_i
   return st;
 }
 
+// Atomically transfers single-Owner control of a non-direct chat to another active
+// registered user (`u_<uuidv7>`) via `store_.transfer_chat_ownership_atomic()`.
 storage::StorageStatus TrackAChatService::transfer_ownership(std::string_view chat_id,
                                                              std::string_view current_owner_id,
                                                              std::string_view new_owner_user_id,
@@ -1042,6 +1122,8 @@ storage::StorageStatus TrackAChatService::transfer_ownership(std::string_view ch
   return st;
 }
 
+// Mutes or unmutes a strictly lower-ranked active chat member until `muted_until_ms`.
+// Enforces MuteMembers permission, no self-mute, and `role_rank(actor) > role_rank(target)`.
 storage::StorageStatus TrackAChatService::mute_member(std::string_view chat_id,
                                                       std::string_view actor_user_id,
                                                       std::string_view target_principal_id,
@@ -1083,6 +1165,7 @@ storage::StorageStatus TrackAChatService::mute_member(std::string_view chat_id,
   return st;
 }
 
+// Sets the caller's personal notification-mute expiration for a Track A chat.
 storage::StorageStatus TrackAChatService::set_chat_notifications_mute(
     std::string_view chat_id,
     std::string_view principal_id,
@@ -1097,6 +1180,8 @@ storage::StorageStatus TrackAChatService::set_chat_notifications_mute(
       chat_id, principal_id, muted_until_ms < 0 ? 0 : muted_until_ms, now_ms);
 }
 
+// Updates per-chat slow-mode messaging cap on a non-direct, non-archived chat
+// (requires ManageChatPolicy permission).
 storage::StorageStatus TrackAChatService::set_chat_slow_mode(std::string_view chat_id,
                                                              std::string_view actor_user_id,
                                                              uint32_t max_msgs_per_min,
@@ -1134,6 +1219,11 @@ storage::StorageStatus TrackAChatService::set_chat_slow_mode(std::string_view ch
   return st;
 }
 
+// Applies a partial L2 per-chat policy patch on a non-direct, non-archived chat.
+// Separates ManageRetentionOverride from ManageChatPolicy permissions and strictly
+// enforces L1 global ceilings (`retention_days_override <= l1.max_retention_days`,
+// `mention_all_daily_limit_override <= l1.mention_all_daily_limit`, and guests cannot
+// be enabled when `l1.guest_enabled == false`).
 storage::StorageResult<storage::ChatPolicyRecord> TrackAChatService::update_chat_policy(
     std::string_view chat_id,
     std::string_view actor_user_id,
@@ -1284,10 +1374,14 @@ storage::StorageResult<storage::ChatPolicyRecord> TrackAChatService::update_chat
   return storage::StorageResult<storage::ChatPolicyRecord>::success(std::move(merged));
 }
 
+// Validates user DM privacy policy enum values ("everyone" | "shared_chat_only" | "nobody").
 bool TrackAChatService::is_valid_dm_policy(std::string_view policy) noexcept {
   return policy == "everyone" || policy == "shared_chat_only" || policy == "nobody";
 }
 
+// Evaluates whether `initiator_user_id` may start a 1:1 Track A direct chat or Track B
+// secret session with `target_user_id`, enforcing bidirectional user blocks and the
+// target's `dm_policy` ("everyone", "nobody", or "shared_chat_only" non-direct overlap).
 storage::StorageStatus TrackAChatService::check_direct_message_allowed(
     std::string_view initiator_user_id,
     std::string_view target_user_id) {
@@ -1338,6 +1432,7 @@ storage::StorageStatus TrackAChatService::check_direct_message_allowed(
                                        "target user direct-message policy denied");
 }
 
+// Updates a registered user's DM privacy policy and records an audit event.
 storage::StorageResult<storage::UserRecord> TrackAChatService::set_user_dm_policy(
     std::string_view user_id,
     std::string_view dm_policy,
@@ -1363,6 +1458,9 @@ storage::StorageResult<storage::UserRecord> TrackAChatService::set_user_dm_polic
   return store_.find_user_by_id(user_id);
 }
 
+// Updates a registered user's public profile fields (`display_name`, `avatar_sha256`,
+// `bio`, and optional `dm_policy`). Preserves PoP-bound GPG keys and rejects any direct
+// attempt to bind/rotate GPG fields outside `ControlBeginGpgBind`/`ControlCommitGpgBind`.
 storage::StorageResult<storage::UserRecord> TrackAChatService::update_user_profile(
     std::string_view user_id,
     std::string_view display_name,
@@ -1432,6 +1530,7 @@ storage::StorageResult<storage::UserRecord> TrackAChatService::update_user_profi
   return store_.find_user_by_id(user_id);
 }
 
+// Fetches an active registered user's public profile by `user_id` or `username`.
 storage::StorageResult<storage::UserRecord> TrackAChatService::get_user_profile(
     std::string_view user_id,
     std::string_view username) {
@@ -1444,6 +1543,7 @@ storage::StorageResult<storage::UserRecord> TrackAChatService::get_user_profile(
   return res;
 }
 
+// Blocks or unblocks another registered user (`u_<uuidv7>`); forbids self-blocking.
 storage::StorageStatus TrackAChatService::set_user_block(std::string_view blocker_user_id,
                                                          std::string_view target_user_id,
                                                          bool block,
@@ -1462,6 +1562,7 @@ storage::StorageStatus TrackAChatService::set_user_block(std::string_view blocke
   return store_.set_user_block(blocker_user_id, target_user_id, block, now_ms);
 }
 
+// Lists all user IDs currently blocked by `blocker_user_id`.
 storage::StorageResult<std::vector<std::string>> TrackAChatService::list_blocked_users(
     std::string_view blocker_user_id) {
   const auto p_blocker = PrefixedUuidV7::parse(blocker_user_id);
@@ -1472,6 +1573,7 @@ storage::StorageResult<std::vector<std::string>> TrackAChatService::list_blocked
   return store_.list_blocked_users(blocker_user_id);
 }
 
+// Returns true if either `user_a` blocked `user_b` or `user_b` blocked `user_a`.
 bool TrackAChatService::is_blocked_between(std::string_view user_a, std::string_view user_b) {
   if (user_a.empty() || user_b.empty() || user_a == user_b) {
     return false;

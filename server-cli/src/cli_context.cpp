@@ -1,7 +1,16 @@
 /**
  * @file cli_context.cpp
- * @brief Implementation of CLI configuration precedence resolution, hex/time
- *        utilities, TTY detection, and Track A store factory.
+ * @brief Implementation of CLI configuration precedence resolution, secret I/O,
+ *        atomic `0600` writes, SHA-256 hashing, TTY/ANSI detection, live daemon
+ *        control-plane session invalidation (`BD-1`), and Track A store factory.
+ *
+ * Configuration precedence invariant (highest to lowest):
+ *   explicit CLI flags > `TELENEKO_*` environment variables > TOML file > defaults
+ *
+ * Secret-file overrides (`--mysql-password-file` / `TELENEKO_MYSQL_PASSWORD_FILE`
+ * and `--control-admin-token-file` / `TELENEKO_CONTROL_ADMIN_TOKEN_FILE`) are
+ * loaded after config/env resolution so operators can keep credentials out of
+ * shell history and process argument lists.
  */
 
 #include "cli_context.hpp"
@@ -102,6 +111,7 @@ bool StoreConnectionConfig::apply_config_and_env_defaults(std::string* error_out
       if (auto v = parsed.get_bool("keys.require_totp_kek"); v && *v) require_totp_kek = true;
     }
     if (control_admin_token.empty()) {
+      // Prefer the dedicated admin Bearer token; fall back to legacy shared control token.
       if (auto v = parsed.get_string("control_plane.admin_bearer_token"); v && !v->empty()) {
         control_admin_token = *v;
       } else if (auto v2 = parsed.get_string("control_plane.bearer_token"); v2 && !v2->empty()) {
@@ -109,6 +119,8 @@ bool StoreConnectionConfig::apply_config_and_env_defaults(std::string* error_out
       }
     }
   }
+  // Resolve file-backed credentials last so `*_file` flags/env vars securely
+  // populate the in-memory password/token without requiring inline CLI args.
   if (!mysql_password_file.empty()) {
     std::string s_err;
     auto pw = read_secret_file_trimmed(mysql_password_file, &s_err);
@@ -131,6 +143,8 @@ bool StoreConnectionConfig::apply_config_and_env_defaults(std::string* error_out
 }
 
 void StoreConnectionConfig::apply_env_defaults() {
+  // Mirror the explicit-SQLite guard here so direct callers of `apply_env_defaults()`
+  // also preserve an explicit CLI `--db` over `TELENEKO_MYSQL_HOST`.
   const bool explicit_sqlite_cli = !sqlite_db_path.empty() && mysql_host.empty();
   if (sqlite_db_path.empty()) {
     const auto v = env_or_empty("TELENEKO_DB");
@@ -147,6 +161,7 @@ void StoreConnectionConfig::apply_env_defaults() {
     try {
       mysql_port = static_cast<uint16_t>(std::stoul(v));
     } catch (...) {
+      // Ignore malformed port strings; leave default 3306 or CLI override intact.
     }
   }
   if (const auto v = env_or_empty("TELENEKO_MYSQL_USER"); !v.empty() && mysql_user == "teleneko") {
@@ -209,9 +224,11 @@ void StoreConnectionConfig::apply_env_defaults() {
 }
 
 bool detect_ansi_enabled() noexcept {
+  // Honor the NO_COLOR convention (https://no-color.org/) regardless of TTY state.
   if (std::getenv("NO_COLOR") != nullptr) {
     return false;
   }
+  // Automatically strip ANSI escape codes when stdout is piped or redirected to a file.
   return isatty(STDOUT_FILENO) == 1;
 }
 
@@ -283,6 +300,7 @@ std::optional<std::string> read_secret_file_trimmed(const std::filesystem::path&
   std::ostringstream oss;
   oss << ifs.rdbuf();
   std::string val = oss.str();
+  // Strip trailing line endings (`\r` / `\n`) commonly added by editors or `echo`.
   while (!val.empty() && (val.back() == '\n' || val.back() == '\r')) {
     val.pop_back();
   }
@@ -294,6 +312,8 @@ std::optional<std::string> read_secret_file_trimmed(const std::filesystem::path&
 }
 
 std::optional<std::string> read_secret_line_trimmed(std::istream& in, std::string* error_out) {
+  // Read a single line from stdin/pipe so scripted `--password-stdin` /
+  // `--passphrase-stdin` invocations never expose secrets in argv.
   std::string line;
   if (!std::getline(in, line)) {
     if (error_out) *error_out = "failed to read secret from stdin";
@@ -320,6 +340,8 @@ bool write_bytes_atomic_0600(const std::filesystem::path& path,
       return false;
     }
   }
+  // Stage into a PID-scoped sibling temp file so rename() stays within the same
+  // filesystem (atomic on POSIX) and partial writes never corrupt existing keys.
   const std::filesystem::path tmp_path =
       path.string() + ".tmp." + std::to_string(static_cast<long>(::getpid()));
   const int fd = ::open(tmp_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
@@ -327,6 +349,7 @@ bool write_bytes_atomic_0600(const std::filesystem::path& path,
     if (error_out) *error_out = "failed to open temporary file for writing: " + tmp_path.string();
     return false;
   }
+  // Explicitly enforce 0600 on the open descriptor regardless of process umask or reuse.
   (void)::fchmod(fd, 0600);
   size_t written_total = 0;
   while (written_total < data.size()) {
@@ -340,6 +363,7 @@ bool write_bytes_atomic_0600(const std::filesystem::path& path,
     }
     written_total += static_cast<size_t>(n);
   }
+  // Flush file contents to disk before publishing the path via atomic rename.
   const bool synced = (::fsync(fd) == 0);
   ::close(fd);
   if (!synced) {
@@ -372,6 +396,7 @@ std::optional<std::string> sha256_file_hex(const std::filesystem::path& path,
   }
   bool ok = (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1);
   uint64_t total = 0;
+  // Stream in 16 KiB blocks to bound RAM usage on large SQLite DBs and media blobs.
   std::array<char, 16384> buf{};
   while (ok && ifs) {
     ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
@@ -401,11 +426,12 @@ bool notify_control_plane_invalidate_session(const StoreConnectionConfig& cfg,
                                              size_t* invalidated_out,
                                              std::string* error_out) {
   if (invalidated_out) *invalidated_out = 0U;
+  // Offline mode: skip daemon notification cleanly when no control-plane URL is set.
   if (cfg.control_url.empty()) {
     return true;
   }
 
-  // Parse http://host:port or https://host:port
+  // Parse `http://host:port` or `https://host:port` (discarding any trailing path).
   std::string_view url = cfg.control_url;
   bool use_tls = false;
   if (url.rfind("https://", 0) == 0) {
@@ -433,12 +459,15 @@ bool notify_control_plane_invalidate_session(const StoreConnectionConfig& cfg,
     return false;
   }
 
+  // Omit `device_id` when empty to request full-user session invalidation across all devices.
   nlohmann::json body_json = {{"user_id", std::string(user_id)}};
   if (!device_id.empty()) {
     body_json["device_id"] = std::string(device_id);
   }
   const std::string body = body_json.dump();
 
+  // Construct minimal HTTP/1.1 POST with `Connection: close` so reading until EOF
+  // captures the full response without requiring chunked-encoding or keep-alive state.
   std::ostringstream req;
   req << "POST /v1/admin/sessions/invalidate HTTP/1.1\r\n"
       << "Host: " << host << ":" << port << "\r\n"
@@ -468,6 +497,7 @@ bool notify_control_plane_invalidate_session(const StoreConnectionConfig& cfg,
     };
 
     if (use_tls) {
+      // Enforce TLS 1.3 for HTTPS control-plane calls; verify against custom CA if supplied.
       asio::ssl::context ssl_ctx(asio::ssl::context::tlsv13_client);
       if (!cfg.control_tls_ca_pem.empty()) {
         ssl_ctx.load_verify_file(cfg.control_tls_ca_pem);
@@ -485,6 +515,7 @@ bool notify_control_plane_invalidate_session(const StoreConnectionConfig& cfg,
       read_all(sock);
     }
 
+    // Split HTTP headers from JSON response body and validate status code == 200.
     const auto hdr_end = raw_resp.find("\r\n\r\n");
     if (hdr_end == std::string::npos) {
       if (error_out) *error_out = "malformed HTTP response from control plane";

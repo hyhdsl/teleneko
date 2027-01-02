@@ -2,14 +2,21 @@
  * @file offline_audit_decryptor.hpp
  * @brief Offline decryption utilities for Track A retained audit messages (single & multi-auditor).
  *
- * Supports legacy v1 `Single` envelopes as well as v2 multi-auditor fair audit policies:
- * - `AnyOfN` (Model A, 1-of-N OR): Any single auditor decrypts independently offline.
- * - `AllOfN` (Model B, N-of-N AND): Each auditor decrypts its own XOR DEK share on its air-gapped
- *   device via @ref decrypt_retained_audit_share_offline, and all N shares are combined via
- *   @ref decrypt_retained_message_from_shares_offline (zero master key).
+ * Architectural role:
+ *   Provides the storage-to-crypto bridge for offline legal/compliance review of
+ *   Track A retained envelopes (used by CLI audit tools and unit/integration tests).
+ *   Supports legacy v1 `Single` envelopes as well as v2 multi-auditor fair audit policies:
+ *   - `AnyOfN` (Model A, 1-of-N OR): Any single auditor decrypts independently offline.
+ *   - `AllOfN` (Model B, N-of-N AND): Each auditor decrypts its own XOR DEK share on its
+ *     air-gapped device via @ref decrypt_retained_audit_share_offline, and all N shares are
+ *     combined via @ref decrypt_retained_message_from_shares_offline (zero master key).
  *
- * Runtime servers hold only auditor public keys and never invoke these routines with live
- * production private keys.
+ *   Runtime servers hold only auditor public keys and never invoke these routines with live
+ *   production private keys. Track B messages are never retained and never enter this path.
+ *
+ * Thread-safety:
+ *   All functions are stateless and operate exclusively on caller-owned inputs; safe for
+ *   concurrent invocation across threads.
  */
 #pragma once
 

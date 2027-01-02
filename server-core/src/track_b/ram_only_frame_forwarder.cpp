@@ -2,9 +2,15 @@
  * @file ram_only_frame_forwarder.cpp
  * @brief Implementation of the RAM-only 1:1 device-bound Track B (`s_<uuidv7>`) frame forwarder.
  *
- * Enforces strict online-only delivery (zero offline storage, zero disk I/O),
- * bounded per-endpoint RAM queues with immediate backpressure rejection, guest
- * exclusion, and `wipe_memory()` zeroization on every drop, disconnect, or shutdown.
+ * Architectural & Security Guarantees:
+ * - Zero disk/DB persistence: compiled inside `teleneko_server_track_b` with no SQL/CAS links.
+ * - Strict 1:1 device binding: a Track B session (`s_<uuidv7>`) binds exactly two distinct
+ *   online registered-user devices (`u_*` + `d_*`); guests (`g_*`) are unconditionally rejected.
+ * - Bounded RAM backpressure: enforces `max_total_sessions`, `max_sessions_per_endpoint`,
+ *   `max_queued_frames_per_endpoint`, and `max_queued_bytes_per_endpoint`; never queues for
+ *   offline peers (`TrackBPeerOffline`).
+ * - Deterministic memory zeroization: every rejected, dropped, disconnected, or shutdown-wiped
+ *   payload buffer is overwritten via `shared::crypto::wipe_memory()` (`sodium_memzero`).
  */
 #include "teleneko/server/track_b/ram_only_frame_forwarder.hpp"
 
@@ -32,6 +38,7 @@ bool is_valid_registered_device(const DeviceEndpointKey& ep) noexcept {
 RamOnlyFrameForwarder::RamOnlyFrameForwarder(Limits limits) : limits_(limits) {}
 
 RamOnlyFrameForwarder::~RamOnlyFrameForwarder() {
+  // Zeroize all remaining buffered ciphertext payloads before releasing heap allocations.
   std::lock_guard<std::mutex> lock(mutex_);
   for (auto& [_, state] : online_devices_) {
     wipe_queue(state.queue);
@@ -42,6 +49,8 @@ RamOnlyFrameForwarder::~RamOnlyFrameForwarder() {
 }
 
 void RamOnlyFrameForwarder::wipe_queue(std::deque<RamOnlyQueuedFrame>& q) noexcept {
+  // Explicitly scrub every frame payload via libsodium `sodium_memzero` so freed heap
+  // pages cannot retain Track B Double-Ratchet ciphertext or control bytes.
   for (auto& f : q) {
     if (!f.payload.empty()) {
       shared::crypto::wipe_memory(f.payload.data(), f.payload.size());
@@ -54,6 +63,7 @@ void RamOnlyFrameForwarder::wipe_queue(std::deque<RamOnlyQueuedFrame>& q) noexce
 ProtocolErrorCode RamOnlyFrameForwarder::register_online_device(
     const DeviceEndpointKey& endpoint,
     FrameDeliveryCallback delivery_cb) {
+  // Guests (g_*) are strictly barred from Track B secret sessions at every entry point.
   if (PrefixedUuidV7::parse_expecting(endpoint.user_id, EntityPrefix::Guest).has_value()) {
     return ProtocolErrorCode::TrackBGuestForbidden;
   }
@@ -77,12 +87,14 @@ ProtocolErrorCode RamOnlyFrameForwarder::register_online_device(
 
 void RamOnlyFrameForwarder::unregister_online_device(const DeviceEndpointKey& endpoint) noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
+  // Wipe and discard any buffered frames targeting the disconnecting device.
   if (auto it = online_devices_.find(endpoint); it != online_devices_.end()) {
     wipe_queue(it->second.queue);
     online_devices_.erase(it);
   }
   // Tear down any bound Track B sessions involving this disconnected device and
-  // release the surviving peer's active_sessions quota slot.
+  // release the surviving peer's active_sessions quota slot. Track B sessions do not
+  // survive disconnect and must be re-established fresh when both peers are online.
   for (auto it = sessions_.begin(); it != sessions_.end();) {
     if (it->second.endpoint_a == endpoint || it->second.endpoint_b == endpoint) {
       const DeviceEndpointKey& peer =
@@ -101,6 +113,7 @@ void RamOnlyFrameForwarder::unregister_online_device(const DeviceEndpointKey& en
 ProtocolErrorCode RamOnlyFrameForwarder::bind_session(std::string_view session_id,
                                                       const DeviceEndpointKey& endpoint_a,
                                                       const DeviceEndpointKey& endpoint_b) {
+  // Enforce Track B namespace (`s_<uuidv7>`), reject guests, and forbid self-loopback sessions.
   if (!PrefixedUuidV7::parse_expecting(session_id, EntityPrefix::SecretB).has_value()) {
     return ProtocolErrorCode::TrackViolation;
   }
@@ -123,6 +136,7 @@ ProtocolErrorCode RamOnlyFrameForwarder::bind_session(std::string_view session_i
     return ProtocolErrorCode::TrackBPeerOffline;
   }
 
+  // Reject duplicate session IDs so an active 1:1 binding cannot be hijacked or rebound.
   const std::string key(session_id);
   if (sessions_.find(key) != sessions_.end()) {
     return ProtocolErrorCode::Forbidden;
@@ -143,6 +157,7 @@ ProtocolErrorCode RamOnlyFrameForwarder::forward_frame(std::string_view session_
                                                        const DeviceEndpointKey& sender,
                                                        FrameMsgType msg_type,
                                                        std::vector<uint8_t> payload) {
+  // Reject non-Track-B session IDs or mismatched track message types, scrubbing payload first.
   if (!PrefixedUuidV7::parse_expecting(session_id, EntityPrefix::SecretB).has_value() ||
       !shared::protocol::is_msg_type_valid_for_track(shared::protocol::FrameTrack::TrackB,
                                                      msg_type)) {
@@ -218,6 +233,8 @@ std::optional<RamOnlyQueuedFrame> RamOnlyFrameForwarder::pop_queued_frame(
 
 void RamOnlyFrameForwarder::broadcast_shutdown_wipe(int64_t server_time_ms,
                                                     std::string_view reason) noexcept {
+  // Serialize a single `ShutdownWipeBroadcast` protobuf advising every connected client
+  // to zeroize ephemeral Track B Double-Ratchet session state immediately.
   teleneko::proto::track_b::ShutdownWipeBroadcast msg;
   msg.set_server_time_ms(server_time_ms);
   msg.set_reason(std::string(reason));
@@ -225,7 +242,8 @@ void RamOnlyFrameForwarder::broadcast_shutdown_wipe(int64_t server_time_ms,
   msg.SerializeToString(&wire);
   std::vector<uint8_t> bytes(wire.begin(), wire.end());
 
-  // Snapshot callbacks and wipe all RAM state under mutex_, then broadcast outside the lock.
+  // Snapshot callbacks and wipe all RAM state under mutex_, then broadcast outside the lock
+  // so downstream Asio socket writes cannot deadlock against forwarder mutex acquisition.
   std::vector<FrameDeliveryCallback> callbacks;
   {
     std::lock_guard<std::mutex> lock(mutex_);

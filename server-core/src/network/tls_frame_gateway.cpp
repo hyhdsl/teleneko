@@ -1,11 +1,39 @@
 /**
  * @file tls_frame_gateway.cpp
- * @brief Implementation of the TLS 1.3 binary frame gateway and strand-serialized client sessions.
+ * @brief TLS 1.3 binary frame gateway, strand-serialized client sessions, and online
+ *        session registry / push fan-out infrastructure.
  *
- * Enforces OpenSSL TLS 1.3 minimum protocol version, performs initial Control
- * authentication (user login or guest lease), registers registered-user devices in
- * `RamOnlyFrameForwarder` with strand-posted async push callbacks, and runs the
- * per-connection read/dispatch loop until disconnect or graceful shutdown.
+ * Architectural role:
+ *   Accepts inbound TCP connections, enforces global and per-IP connection limits before
+ *   TLS handshake, upgrades connections to mandatory TLS 1.3 with zero session tickets,
+ *   authenticates initial Control frames (login, guest lease, or invite registration)
+ *   with Argon2id offloaded onto a bounded `asio::thread_pool`, and runs a per-session
+ *   C++20 coroutine read/dispatch/write pipeline wired to `TrackIsolationRouter` and
+ *   `RamOnlyFrameForwarder`.
+ *
+ * Concurrency and locking:
+ *   - Every `TlsClientSession` executes all socket reads, sequential writes, timers,
+ *     and write-queue mutations exclusively on its own `asio::strand`.
+ *   - `OnlineSessionRegistry::mu`, `PerIpConnectionTracker::mu_`, `AuthRateLimiter::mu_`,
+ *     and `PrincipalMessageRateLimiter::mu_` are leaf locks: callers collect `shared_ptr`
+ *     snapshots under `OnlineSessionRegistry::mu` and release the lock BEFORE posting
+ *     `enqueue_push()` or `force_disconnect()` onto target strands (zero lock inversion).
+ *   - CPU-intensive Argon2id work is dispatched to `auth_worker_pool_` and resumes on the
+ *     session's strand executor via `offload_to_worker_pool()`.
+ *
+ * Security and lifetime invariants:
+ *   - OpenSSL enforces `TLS1_3_VERSION` minimum with `SSL_OP_NO_TICKET`, 0 tickets, and
+ *     `SSL_SESS_CACHE_OFF` so every connection performs a fresh ephemeral ECDHE handshake.
+ *   - Per-session outbound queues are strictly bounded (256 frames / 8 MiB) so slow
+ *     readers cannot cause unbounded server RAM growth.
+ *   - Terminal `ControlError` / `ControlAck` frames are flushed with a bounded 2s deadline
+ *     before closing the TCP socket so clients observe structured errors rather than EOF.
+ *   - Guest leases have zero grace period (enforced by timer, push gate, and read loop);
+ *     duplicate `(user_id, device_id)` logins evict the older live session immediately.
+ *   - C++20 coroutine safety (GCC 12): session coroutines hold `shared_from_this()` by
+ *     value while timers/registries hold `weak_ptr` (breaking cycles), and offloaded
+ *     work structs + awaitables are materialized in named locals before `co_await` to
+ *     avoid GCC 12 temporary-destruction bugs across suspension points.
  */
 #include "teleneko/server/network/tls_frame_gateway.hpp"
 
@@ -44,6 +72,8 @@ int64_t now_utc_ms() {
 
 /// Offloads a synchronous CPU-intensive callable (e.g., Argon2id verification) onto @p pool
 /// without blocking the calling Asio I/O event loop, resuming on the caller's coroutine executor.
+/// Both the callable and the completion handler are heap-boxed in `std::shared_ptr` so
+/// move-only coroutine continuation handlers survive copy-requiring executor posts safely.
 template <typename Fn>
 auto offload_to_worker_pool(asio::thread_pool& pool, Fn fn) {
   using Result = std::invoke_result_t<Fn>;
@@ -87,12 +117,17 @@ std::vector<uint8_t> pack_wire_frame(FrameTrack track,
 
 class TlsClientSession;
 
+// Weak-referenced entry in OnlineSessionRegistry so the registry never keeps a closed
+// TlsClientSession alive past its active coroutines.
 struct OnlineSessionEntry {
   std::string principal_id;
   std::string device_id;
   std::weak_ptr<TlsClientSession> session;
 };
 
+// Thread-safe registry of live authenticated sessions and RAM-only presence overrides.
+// All collect_* helpers lock `mu`, prune expired weak_ptrs, and return strong `shared_ptr`
+// snapshots so callers can post pushes or disconnects AFTER releasing `mu`.
 struct OnlineSessionRegistry {
   std::mutex mu;
   std::vector<OnlineSessionEntry> sessions;
@@ -104,6 +139,8 @@ struct OnlineSessionRegistry {
         OnlineSessionEntry{std::move(principal_id), std::move(device_id), std::move(session)});
   }
 
+  // Removes the closing session (and any expired entries) and clears RAM-only presence
+  // overrides once a principal has zero remaining live sessions.
   void remove(const TlsClientSession* raw_ptr) {
     std::lock_guard<std::mutex> lock(mu);
     std::unordered_set<std::string> removed_principals;
@@ -162,6 +199,9 @@ struct OnlineSessionRegistry {
 
   std::unordered_map<std::string, std::string> presence_overrides;
 
+  // Collects live sessions belonging to `allowed_principals` for Track A push fan-out,
+  // excluding the originating `(exclude_principal_id, exclude_device_id)` session while
+  // still delivering to the sender's other devices.
   std::vector<std::shared_ptr<TlsClientSession>> collect_for_principals(
       const std::unordered_set<std::string>& allowed_principals,
       std::string_view exclude_principal_id,
@@ -185,6 +225,8 @@ struct OnlineSessionRegistry {
     return targets;
   }
 
+  // Collects live sessions matching `(user_id, device_id)` (optionally excluding `exclude_raw`)
+  // for duplicate-device eviction, online revocation kick, and directed Control pushes.
   std::vector<std::shared_ptr<TlsClientSession>> collect_for_device(
       std::string_view user_id,
       std::string_view device_id,
@@ -206,6 +248,8 @@ struct OnlineSessionRegistry {
     return targets;
   }
 
+  // Collects all live sessions of `user_id` except `exclude_raw` (used after password
+  // rotation or admin session invalidation).
   std::vector<std::shared_ptr<TlsClientSession>> collect_for_user_excluding(
       std::string_view user_id,
       const TlsClientSession* exclude_raw) {
@@ -346,6 +390,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
         idle_timeout_sec_(idle_timeout_sec),
         remote_ip_(std::move(remote_ip)) {}
 
+  // Releases per-IP and global connection slots when the last coroutine/reference exits.
   ~TlsClientSession() {
     if (per_ip_tracker_) {
       per_ip_tracker_->release(remote_ip_);
@@ -355,6 +400,8 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
     }
   }
 
+  // Spawns the session's root coroutine on `strand_`, capturing `shared_from_this()` by
+  // value so the session stays alive for the entire lifetime of `run()`.
   void start() {
     auto self = shared_from_this();
     asio::co_spawn(
@@ -415,6 +462,8 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
     stream_.lowest_layer().close(close_ec);
   }
 
+  // Arms a one-shot timer for the remaining guest lease lifetime. Captures `weak_ptr`
+  // so an already-closed session is not kept alive by a pending timer handler.
   void arm_guest_expiry_timer(int64_t remaining_ms) {
     const int64_t clamped_ms = std::max<int64_t>(0, remaining_ms);
     guest_expiry_timer_.expires_after(std::chrono::milliseconds(clamped_ms));
@@ -446,7 +495,8 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
 
   void cancel_read_timeout() { io_timer_.cancel(); }
   // Appends a framed wire buffer onto the strand-owned write queue and starts write_loop() if idle.
-  // Enforces bounded frame-count and byte caps so slow readers cannot exhaust server RAM.
+  // Enforces bounded frame-count (256) and byte (8 MiB) caps so slow readers cannot exhaust
+  // server RAM; breaching either cap closes the socket immediately.
   // Must only be called on strand_.
   void queue_write_on_strand(std::vector<uint8_t> wire_frame) {
     if (closed_) return;
@@ -588,6 +638,9 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
 
       // Fast-path: single-use rotating session resume token (no Argon2id/TOTP replay needed).
       // Otherwise offload CPU-heavy Argon2id password verification off the I/O event loop thread.
+      // GCC 12 C++20 coroutine safety: heap-box request arguments in `work` and materialize the
+      // awaitable in a named local (`aw`) before `co_await` so no temporary is destroyed across
+      // the suspension point.
       storage::StorageResult<auth::AuthenticatedPrincipal> auth_res =
           storage::StorageResult<auth::AuthenticatedPrincipal>::failure(
               ProtocolErrorCode::InternalError, "uninitialized");
@@ -676,6 +729,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
                                             hdr.request_id));
 
       // Register online device in RAM-only Track B relay with live push callback.
+      // Captures `weak_ptr` so the Track B relay map never extends session lifetime past close.
       std::weak_ptr<TlsClientSession> weak_self = shared_from_this();
       registered_track_b_endpoint_ =
           track_b::DeviceEndpointKey{principal_.principal_id, principal_.device_id};
@@ -703,6 +757,8 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       co_return true;
     }
 
+    // Guest lease onboarding: rate-limited per remote IP, never registered in Track B,
+    // and bound to a zero-grace-period expiry timer (`arm_guest_expiry_timer`).
     if (hdr.msg_type == FrameMsgType::ControlGuestLeaseRequest) {
       const std::string ip_key = remote_ip_.empty() ? "" : ("guest_ip:" + remote_ip_);
       if ((rate_limiter_ && rate_limiter_->is_blocked(ip_key, now)) ||
@@ -773,6 +829,9 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
       co_return true;
     }
 
+    // Invite-based account registration: validates 32-byte Ed25519/X25519 device keys,
+    // offloads Argon2id hashing to `auth_worker_pool_` (with named-local awaitable for
+    // GCC 12 coroutine lifetime safety), records audit trail, and registers online relays.
     if (hdr.msg_type == FrameMsgType::ControlRegisterRequest) {
       teleneko::proto::control::RegisterWithInviteRequest req;
       if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -1027,6 +1086,7 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
 
         // Offload CPU-heavy ControlChangePassword (2x Argon2id) onto auth_worker_pool_ so
         // password changes never stall the Asio I/O loop, and force-disconnect other sessions.
+        // Uses heap-boxed `ChangePwWork` and a named awaitable local for GCC 12 coroutine safety.
         if (hdr.track == FrameTrack::Control &&
             hdr.msg_type == FrameMsgType::ControlChangePassword) {
           if (principal_.is_guest) {
@@ -1166,6 +1226,9 @@ class TlsClientSession : public std::enable_shared_from_this<TlsClientSession> {
 
 }  // namespace
 
+// Configures the OpenSSL server SSL_CTX with mandatory TLS 1.3 minimum protocol version,
+// disabled legacy protocol fallbacks, zero TLS session tickets, and disabled server-side
+// resumption cache for strict transport forward secrecy.
 asio::ssl::context create_tls13_server_context(const TlsGatewayConfig& cfg) {
   asio::ssl::context ctx(asio::ssl::context::tls_server);
   ctx.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
@@ -1192,6 +1255,8 @@ asio::ssl::context create_tls13_server_context(const TlsGatewayConfig& cfg) {
   return ctx;
 }
 
+// Wires TLS 1.3 context, TCP acceptor, rate limiters, bounded auth worker pool, and
+// all TrackIsolationRouter online push / disconnect / presence callbacks.
 TlsFrameGateway::TlsFrameGateway(asio::io_context& io_ctx,
                                  const TlsGatewayConfig& cfg,
                                  storage::ITrackAStore& store,
@@ -1316,6 +1381,8 @@ size_t TlsFrameGateway::active_connection_count() const noexcept {
   return active_connections_ ? active_connections_->load(std::memory_order_relaxed) : 0;
 }
 
+// Immediately revokes resume tokens and force-disconnects matching live sessions
+// (scoped by `(user_id, device_id)`, all sessions of `user_id`, or device across users).
 size_t TlsFrameGateway::invalidate_sessions(std::string_view user_id, std::string_view device_id) {
   if (!device_id.empty()) {
     auth_svc_.revoke_resume_tokens_for_device(device_id);
@@ -1346,6 +1413,9 @@ size_t TlsFrameGateway::invalidate_sessions(std::string_view user_id, std::strin
   return targets.size();
 }
 
+// Asynchronous accept loop: enforces global `max_connections_` and per-IP caps BEFORE
+// starting TLS handshakes to mitigate Slowloris/FD exhaustion, enables TCP_NODELAY for
+// low-latency interactive framing, and spawns each `TlsClientSession` on its own strand.
 asio::awaitable<void> TlsFrameGateway::accept_loop() {
   while (running_) {
     asio::error_code ec;

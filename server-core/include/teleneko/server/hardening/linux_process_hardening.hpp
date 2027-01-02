@@ -2,9 +2,19 @@
  * @file linux_process_hardening.hpp
  * @brief Linux OS-level process hardening and memory locking helpers.
  *
- * Enforces RAM-only zero-trace invariants for Track B secret sessions by
- * disabling core dumps, blocking ptrace/`/proc/<pid>/mem` inspection, and
- * optionally locking sensitive memory regions against swap.
+ * Architectural role:
+ *   Compiled into `teleneko_server_hardening` with zero external library dependencies
+ *   and invoked at the earliest stage of daemon startup (`run_server_daemon_main`)
+ *   before cryptographic keys, TOTP KEKs, or Track B RAM buffers are allocated.
+ *   Enforces RAM-only zero-trace invariants for Track B secret sessions by
+ *   disabling core dumps, blocking ptrace/`/proc/<pid>/mem` inspection, preventing
+ *   privilege escalation via `PR_SET_NO_NEW_PRIVS`, and optionally locking sensitive
+ *   memory regions against swap.
+ *
+ * Thread-safety:
+ *   `apply_linux_process_hardening()` mutates process-wide kernel attributes and
+ *   should be called once during single-threaded startup. `try_lock_memory_region()`
+ *   and `unlock_memory_region()` wrap thread-safe POSIX syscalls (`mlock`/`munlock`).
  */
 #pragma once
 
@@ -32,7 +42,8 @@ struct ProcessHardeningResult {
  * non-Linux platforms):
  * 1. Sets `RLIMIT_CORE = 0` to prevent core dumps from leaking ephemeral Track B keys/frames.
  * 2. Calls `prctl(PR_SET_DUMPABLE, 0)` to block unprivileged `ptrace` and `/proc/<pid>/mem` reads.
- * 3. Optionally attempts `mlockall(MCL_CURRENT | MCL_FUTURE)` when @p request_mlock is true.
+ * 3. Calls `prctl(PR_SET_NO_NEW_PRIVS, 1)` to permanently forbid setuid/capability privilege gain.
+ * 4. Optionally attempts `mlockall(MCL_CURRENT | MCL_FUTURE)` when @p request_mlock is true.
  *
  * @security In production, callers must treat failure of `core_dump_disabled` or
  *           `dumpable_cleared` as fatal unless explicitly running in unhardened dev mode.

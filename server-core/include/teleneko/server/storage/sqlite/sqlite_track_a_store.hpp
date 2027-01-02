@@ -2,9 +2,19 @@
  * @file sqlite_track_a_store.hpp
  * @brief Thread-safe SQLite3 implementation of `ITrackAStore`.
  *
- * Operates in WAL journal mode with `PRAGMA foreign_keys = ON` and serialized
- * mutex locking to provide transactional durability for Track A (`c_<uuidv7>`)
- * chats, messages, recall-to-retained isolation, CAS media refs, and audit logs.
+ * Architectural role:
+ *   Default single-node embedded Track A storage backend compiled inside
+ *   `teleneko_server_storage`. Operates in WAL journal mode (`synchronous = NORMAL`,
+ *   busy timeout enabled, `PRAGMA foreign_keys = ON`) to provide transactional
+ *   durability for Track A (`c_<uuidv7>`) accounts, devices, chats, messages,
+ *   recall-to-retained isolation, CAS media references, Merkle checkpoints, and
+ *   hash-chained audit logs.
+ *
+ * Thread-safety:
+ *   Internally serialized via `std::mutex mutex_`; every public override acquires
+ *   `mutex_` for the full duration of its SQLite statement(s) or explicit
+ *   `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` transaction, making a single
+ *   `SqliteTrackAStore` instance safe to share across all server threads.
  *
  * @security Track B (`s_<uuidv7>`) is structurally absent from this store.
  */
@@ -52,11 +62,17 @@ class SqliteTrackAStore final : public ITrackAStore {
   /// @brief Returns true if the SQLite3 database handle was opened successfully.
   bool is_open() const noexcept { return db_ != nullptr; }
 
+  // ---------------------------------------------------------------------------
+  // Schema Migrations
+  // ---------------------------------------------------------------------------
   StorageStatus apply_migrations(std::string_view migration_sql) override;
   StorageStatus apply_versioned_migration(std::string_view version,
                                           std::string_view migration_sql,
                                           int64_t applied_at_ms) override;
 
+  // ---------------------------------------------------------------------------
+  // Server Policy (L1) & Audit Key History
+  // ---------------------------------------------------------------------------
   StorageResult<ServerPolicyRecord> get_policy() override;
   StorageStatus upsert_policy(const ServerPolicyRecord& policy) override;
   StorageStatus record_audit_key_history(const AuditKeyHistoryRecord& record) override;
@@ -64,6 +80,9 @@ class SqliteTrackAStore final : public ITrackAStore {
       uint32_t audit_key_version) override;
   StorageResult<std::vector<AuditKeyHistoryRecord>> list_audit_key_history() override;
 
+  // ---------------------------------------------------------------------------
+  // Users, Credentials, TOTP, Enrolled Devices & Ephemeral Guest Leases
+  // ---------------------------------------------------------------------------
   StorageStatus create_user(const UserRecord& user) override;
   StorageResult<UserRecord> find_user_by_id(std::string_view user_id) override;
   StorageResult<UserRecord> find_user_by_username(std::string_view username) override;
@@ -102,6 +121,9 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageStatus revoke_guest_lease(std::string_view guest_id, int64_t revoked_at_ms) override;
   StorageResult<uint64_t> prune_expired_guest_leases(int64_t now_ms) override;
 
+  // ---------------------------------------------------------------------------
+  // Track A Chats, Membership, Discovery, Epochs & Announcements
+  // ---------------------------------------------------------------------------
   StorageStatus create_chat(const ChatRecord& chat) override;
   StorageResult<ChatRecord> find_chat(std::string_view chat_id) override;
   StorageStatus upsert_chat_member(const ChatMemberRecord& member) override;
@@ -141,6 +163,9 @@ class SqliteTrackAStore final : public ITrackAStore {
                                       const std::vector<uint8_t>& blob,
                                       const std::vector<uint8_t>& sig) override;
 
+  // ---------------------------------------------------------------------------
+  // Active Messaging, Keyset Sync, Pins, Mentions, Atomic Recall & Retention Pruning
+  // ---------------------------------------------------------------------------
   StorageResult<uint64_t> append_message(const TrackAMessageRecord& msg) override;
   StorageStatus consume_mention_all_quota_atomic(std::string_view chat_id,
                                                  std::string_view sender_id,
@@ -174,10 +199,16 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageResult<uint64_t> prune_retained_messages_older_than(
       int64_t retained_before_ms) override;
 
+  // ---------------------------------------------------------------------------
+  // Sealed Retained Messages (Controlled Review API Only — Excluded from Normal Sync)
+  // ---------------------------------------------------------------------------
   StorageResult<RetainedMessageRecord> fetch_retained_message(
       std::string_view chat_id,
       std::string_view message_id) override;
 
+  // ---------------------------------------------------------------------------
+  // CAS Media Blobs, Reference Tracking, Quotas & Garbage Collection
+  // ---------------------------------------------------------------------------
   StorageStatus register_media_blob(const MediaBlobRecord& blob) override;
   StorageStatus attach_media_ref(std::string_view chat_id,
                                  std::string_view message_id,
@@ -200,6 +231,9 @@ class SqliteTrackAStore final : public ITrackAStore {
       uint32_t batch_limit,
       int64_t now_ms = std::numeric_limits<int64_t>::max()) override;
 
+  // ---------------------------------------------------------------------------
+  // Signed Merkle Checkpoints, Checkpoint Key Rotations & Tamper-Evident Audit Logs
+  // ---------------------------------------------------------------------------
   StorageResult<std::optional<MerkleCheckpointRecord>> latest_checkpoint(
       std::string_view chat_id) override;
   StorageStatus append_checkpoint(const MerkleCheckpointRecord& ckpt) override;
@@ -211,6 +245,9 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageStatus append_audit_log(const AuditLogRecord& entry) override;
   StorageResult<std::vector<AuditLogRecord>> list_audit_logs(uint32_t limit) override;
 
+  // ---------------------------------------------------------------------------
+  // Invite Tokens (Hashed At-Rest, Atomic Consumption)
+  // ---------------------------------------------------------------------------
   StorageStatus create_invite_token(const InviteTokenRecord& invite) override;
   StorageResult<InviteTokenRecord> consume_invite_token_atomic(
       std::string_view token_hash_sha256,
@@ -218,6 +255,9 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageResult<std::vector<InviteTokenRecord>> list_invite_tokens(uint32_t limit) override;
   StorageStatus revoke_invite_token(std::string_view invite_id, int64_t revoked_at_ms) override;
 
+  // ---------------------------------------------------------------------------
+  // User Profiles, Moderation, L2 Chat Policy, Reactions, Blocks & Hosted GPG Keys
+  // ---------------------------------------------------------------------------
   StorageStatus update_user_profile(std::string_view user_id,
                                     std::string_view display_name,
                                     std::string_view avatar_sha256,

@@ -1,6 +1,13 @@
 /**
  * @file server_toml_config.cpp
- * @brief Implementation of TOML server configuration loading and `TELENEKO_*` env overrides.
+ * @brief Implementation of TOML server configuration loading, `TELENEKO_*` env overrides,
+ *        and `*_FILE` file-based secret loading.
+ *
+ * Precedence within `apply_server_config_env()`:
+ *   1. Direct environment variable (`TELENEKO_<SECRET>`), if non-empty.
+ *   2. Secret file path (`TELENEKO_<SECRET>_FILE`), if readable and non-empty (overrides inline env).
+ *   File-based secret loading prevents credentials from leaking into `/proc/<pid>/environ`
+ *   or process listings when deployed via systemd `LoadCredential` or Kubernetes/Docker secrets.
  */
 #include "teleneko/server/config/server_toml_config.hpp"
 
@@ -21,6 +28,8 @@ std::string env_str(const char* name) {
 }
 
 // Reads a single secret from a 0600 file (e.g. systemd LoadCredential), trimming trailing CR/LF.
+// Best-effort: returns empty string if the path is unset, unreadable, or empty so the caller
+// retains any previously configured value rather than clobbering it with an empty secret.
 std::string read_secret_file_best_effort(const std::string& path) {
   if (path.empty()) return {};
   std::ifstream ifs(path);
@@ -127,6 +136,8 @@ bool load_server_config_toml(const std::filesystem::path& path,
 
 void apply_server_config_env(ServerRuntimeConfig& cfg) {
   // Environment variables override TOML defaults; invalid numeric values are ignored safely.
+  // For every secret that has both an inline var and a `*_FILE` var, the `*_FILE` lookup
+  // runs second so mounted secret files cleanly supersede inline environment values.
   if (auto v = env_str("TELENEKO_DB"); !v.empty()) cfg.sqlite_db_path = v;
   if (auto v = env_str("TELENEKO_MEDIA_ROOT"); !v.empty()) cfg.media_root = v;
   if (auto v = env_str("TELENEKO_MYSQL_HOST"); !v.empty()) cfg.mysql_host = v;
@@ -135,6 +146,7 @@ void apply_server_config_env(ServerRuntimeConfig& cfg) {
   }
   if (auto v = env_str("TELENEKO_MYSQL_USER"); !v.empty()) cfg.mysql_user = v;
   if (auto v = env_str("TELENEKO_MYSQL_PASSWORD"); !v.empty()) cfg.mysql_password = v;
+  // File-based MySQL password overrides inline TELENEKO_MYSQL_PASSWORD when present.
   if (auto v = read_secret_file_best_effort(env_str("TELENEKO_MYSQL_PASSWORD_FILE")); !v.empty()) {
     cfg.mysql_password = v;
   }
@@ -153,6 +165,8 @@ void apply_server_config_env(ServerRuntimeConfig& cfg) {
   if (auto v = env_str("TELENEKO_MAX_MESSAGES_PER_MINUTE"); !v.empty()) {
     try { cfg.tls_max_messages_per_minute = static_cast<uint32_t>(std::stoul(v)); } catch (...) {}
   }
+  // Control-plane Bearer tokens: legacy shared fallback + route-scoped (review/mcp/admin)
+  // tokens, each supporting `*_FILE` secret loading.
   if (auto v = env_str("TELENEKO_CONTROL_TOKEN"); !v.empty()) cfg.control_bearer_token = v;
   if (auto v = read_secret_file_best_effort(env_str("TELENEKO_CONTROL_TOKEN_FILE")); !v.empty()) {
     cfg.control_bearer_token = v;
@@ -178,6 +192,7 @@ void apply_server_config_env(ServerRuntimeConfig& cfg) {
       !v.empty()) {
     cfg.control_admin_bearer_token = v;
   }
+  // Maintenance external audit anchor, control-plane HTTPS/mTLS certs, persistent keys, and logging.
   if (auto v = env_str("TELENEKO_AUDIT_ANCHOR_FILE"); !v.empty()) {
     cfg.maintenance_audit_anchor_file = v;
   }

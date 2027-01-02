@@ -2,8 +2,17 @@
  * @file server_toml_config.hpp
  * @brief Runtime configuration schema, TOML parser, and environment override loader.
  *
- * Defines `ServerRuntimeConfig` for the Teleneko server daemon and provides a
- * zero-dependency TOML loader plus `TELENEKO_*` environment variable overrides.
+ * Architectural role:
+ *   Defines `ServerRuntimeConfig` for `teleneko-server` across storage (SQLite/MySQL),
+ *   TLS 1.3 binary gateway, Track A maintenance, HTTP/HTTPS control plane, persistent
+ *   server keys, structured logging, and Linux hardening. Supports layered resolution:
+ *   compiled defaults -> TOML file (`load_server_config_toml`) -> `TELENEKO_*` env vars
+ *   and systemd/Docker `*_FILE` secret files (`apply_server_config_env`) -> CLI flags.
+ *
+ * Thread-safety:
+ *   `load_server_config_toml()` is pure w.r.t. process globals. `apply_server_config_env()`
+ *   reads process environment variables via `std::getenv` and must be called during
+ *   single-threaded startup before spawning worker threads that might mutate `environ`.
  */
 #pragma once
 
@@ -93,6 +102,11 @@ bool load_server_config_toml(const std::filesystem::path& path,
  * @brief Applies `TELENEKO_*` environment variable overrides onto an existing configuration.
  *
  * Unset or empty environment variables leave the corresponding fields unchanged.
+ * For sensitive credentials (MySQL password and control-plane Bearer tokens), file-based
+ * `*_FILE` variants (e.g., `TELENEKO_MYSQL_PASSWORD_FILE`, `TELENEKO_CONTROL_TOKEN_FILE`,
+ * `TELENEKO_CONTROL_REVIEW_TOKEN_FILE`, `TELENEKO_CONTROL_MCP_TOKEN_FILE`,
+ * `TELENEKO_CONTROL_ADMIN_TOKEN_FILE`) are also supported and take precedence over inline
+ * environment variables to integrate cleanly with `systemd` `LoadCredential` / Docker secrets.
  *
  * @param cfg  Configuration struct to update in-place.
  */

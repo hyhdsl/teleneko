@@ -2,10 +2,32 @@
  * @file cas_media_storage.cpp
  * @brief Implementation of Track A Content-Addressable Storage (CAS) for encrypted media blobs.
  *
- * Uses crash-safe temp-file + atomic rename writes into SHA-256 sharded paths
- * (`<media_root>/blobs/<sha[0..1]>/<sha[2..3]>/<sha>`), enforces chat-scoped
- * retention authorization on reads, and unlinks disk blobs only after `ITrackAStore`
- * confirms zero `ACTIVE` and zero `RECALLED_RETAINED` references remain.
+ * Architectural role:
+ *   Persists and serves opaque, client-encrypted media attachments and user avatar
+ *   blobs in a two-level SHA-256 prefix-sharded directory hierarchy:
+ *     `<media_root>/blobs/<sha[0..1]>/<sha[2..3]>/<sha256_hex>`
+ *   Chat identifiers are intentionally excluded from filesystem paths so identical
+ *   ciphertexts deduplicate cleanly without leaking chat topology to the filesystem.
+ *
+ * Concurrency and crash-safety:
+ *   - Writes target a unique per-process/per-call `.tmp.<pid>.<seq>` staging file,
+ *     call `fsync()` on POSIX before closing, and commit via atomic `rename()` +
+ *     best-effort parent directory `fsync()`. Concurrent uploads of the same SHA-256
+ *     blob never clobber one another's staging files and treat an already-committed
+ *     destination as a valid deduplication hit.
+ *   - Database metadata, quota accounting, download authorization, and GC reference
+ *     reclamation are serialized by `ITrackAStore`.
+ *
+ * Security invariants:
+ *   - The server treats all blob bytes as opaque ciphertext and never decrypts them.
+ *   - Chat media reads require `ITrackAStore::resolve_authorized_media_download()`
+ *     (enforcing chat scoping, retention cutoff, and member `min_epoch`), while
+ *     avatar reads validate against `find_avatar_media_blob()`.
+ *   - Disk reads verify exact on-disk size against DB metadata and check `gcount()`
+ *     to prevent short-read corruption or silent truncation.
+ *   - Physical file unlinking occurs only AFTER `collect_and_delete_unreferenced_blobs()`
+ *     atomically confirms the upload grace window has elapsed and zero `ACTIVE`,
+ *     `RECALLED_RETAINED`, and `users.avatar_sha256` references remain.
  */
 #include "teleneko/server/track_a/cas_media_storage.hpp"
 
@@ -28,6 +50,9 @@ namespace teleneko::server::track_a {
 namespace {
 
 #if !defined(_WIN32)
+// Creates an exclusive mode-0600 staging file, loops across partial writes / EINTR,
+// and fsyncs the descriptor before close so a power loss cannot expose a partial blob
+// once renamed into its final content-addressed path.
 bool write_staging_file_durable_posix(const std::filesystem::path& staging,
                                       std::span<const uint8_t> bytes,
                                       std::string& err_out) {
@@ -59,6 +84,8 @@ bool write_staging_file_durable_posix(const std::filesystem::path& staging,
   return true;
 }
 
+// Persists the shard directory entry after rename() so the newly committed filename
+// survives sudden host crashes on POSIX filesystems.
 void fsync_directory_best_effort_posix(const std::filesystem::path& dir) noexcept {
   const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
   if (dfd >= 0) {
@@ -196,6 +223,10 @@ storage::StorageResult<storage::MediaBlobRecord> CasMediaStorage::store_encrypte
   return storage::StorageResult<storage::MediaBlobRecord>::success(std::move(rec));
 }
 
+// Performs a seek-based ranged read from the sharded CAS file on disk.
+// Verifies the file length matches DB metadata (`expected_size_bytes`), clamps the
+// requested byte range, and asserts `ifs.gcount()` equals the exact requested count
+// so truncated disk reads fail loudly instead of returning corrupt ciphertext.
 storage::StorageResult<MediaBlobSlice> CasMediaStorage::read_blob_slice_from_disk(
     std::string_view sha256_hex,
     uint64_t expected_size_bytes,
@@ -207,6 +238,7 @@ storage::StorageResult<MediaBlobSlice> CasMediaStorage::read_blob_slice_from_dis
         ProtocolErrorCode::InvalidIdentifier, "invalid CAS path");
   }
 
+  // Open at EOF (`std::ios::ate`) to obtain the true physical size in one syscall sequence.
   std::ifstream ifs(*abs_path, std::ios::binary | std::ios::ate);
   if (!ifs) {
     return storage::StorageResult<MediaBlobSlice>::failure(
@@ -223,6 +255,7 @@ storage::StorageResult<MediaBlobSlice> CasMediaStorage::read_blob_slice_from_dis
         ProtocolErrorCode::InternalError, "CAS blob size on disk does not match DB metadata");
   }
 
+  // Clamp offset to [0, total_size]; `max_bytes == 0` requests the remainder through EOF.
   const uint64_t clamped_offset = std::min<uint64_t>(offset, total_size);
   const uint64_t remaining = total_size - clamped_offset;
   const uint64_t to_read_u64 =
@@ -250,6 +283,8 @@ storage::StorageResult<MediaBlobSlice> CasMediaStorage::read_blob_slice_from_dis
   return storage::StorageResult<MediaBlobSlice>::success(std::move(slice));
 }
 
+// Authorizes a chat-scoped media download against retention cutoff and `min_epoch`
+// before reading the requested byte slice from disk.
 storage::StorageResult<MediaBlobSlice> CasMediaStorage::load_authorized_blob_slice(
     std::string_view chat_id,
     std::string_view sha256_hex,
@@ -269,6 +304,8 @@ storage::StorageResult<MediaBlobSlice> CasMediaStorage::load_authorized_blob_sli
   return read_blob_slice_from_disk(sha256_hex, auth.value->size_bytes, offset, max_bytes);
 }
 
+// Authorizes a user avatar blob download (profile avatars are referenced from
+// `users.avatar_sha256` rather than a specific chat message) and reads the slice.
 storage::StorageResult<MediaBlobSlice> CasMediaStorage::load_authorized_avatar_slice(
     std::string_view sha256_hex,
     uint64_t offset,
@@ -284,6 +321,7 @@ storage::StorageResult<MediaBlobSlice> CasMediaStorage::load_authorized_avatar_s
   return read_blob_slice_from_disk(sha256_hex, auth.value->size_bytes, offset, max_bytes);
 }
 
+// Convenience wrapper that loads an entire authorized chat media blob in one pass.
 storage::StorageResult<std::vector<uint8_t>> CasMediaStorage::load_authorized_blob(
     std::string_view chat_id,
     std::string_view sha256_hex,
@@ -298,6 +336,8 @@ storage::StorageResult<std::vector<uint8_t>> CasMediaStorage::load_authorized_bl
   return storage::StorageResult<std::vector<uint8_t>>::success(std::move(slice.value->data));
 }
 
+// Garbage-collects up to `batch_limit` unreferenced blobs whose upload grace window
+// has elapsed, then sweeps orphaned `.tmp.` staging remnants left by crashed uploads.
 storage::StorageResult<uint64_t> CasMediaStorage::prune_unreferenced_blobs(
     uint32_t batch_limit,
     std::optional<int64_t> now_ms) {
@@ -307,6 +347,7 @@ storage::StorageResult<uint64_t> CasMediaStorage::prune_unreferenced_blobs(
                           .count());
   // Atomically delete DB rows whose grace window elapsed and that have zero ACTIVE/RECALLED_RETAINED
   // refs and zero users.avatar_sha256 refs first, then unlink their physical files.
+  // Performing DB reclamation first ensures no concurrent download can resolve a deleted file.
   const auto reclaimed = store_.collect_and_delete_unreferenced_blobs(batch_limit, eval_now_ms);
   if (!reclaimed.ok()) {
     return storage::StorageResult<uint64_t>::failure(reclaimed.status.code, reclaimed.status.message);
@@ -323,6 +364,8 @@ storage::StorageResult<uint64_t> CasMediaStorage::prune_unreferenced_blobs(
   return storage::StorageResult<uint64_t>::success(removed_files);
 }
 
+// Recursively scans `<media_root>/blobs` and removes stale `.tmp.` staging files
+// older than `min_age` left behind by crashed or aborted uploads.
 uint64_t CasMediaStorage::sweep_orphan_staging_files(std::chrono::seconds min_age) {
   const auto blobs_dir = media_root_ / "blobs";
   std::error_code ec;
@@ -344,6 +387,8 @@ uint64_t CasMediaStorage::sweep_orphan_staging_files(std::chrono::seconds min_ag
     if (min_age.count() > 0) {
       const auto mtime = it->last_write_time(entry_ec);
       if (entry_ec) continue;
+      // Skip recently modified staging files (still actively uploading) as well as
+      // future-timestamped files caused by host clock skew.
       if (now_ft > mtime &&
           std::chrono::duration_cast<std::chrono::seconds>(now_ft - mtime) < min_age) {
         continue;

@@ -2,8 +2,19 @@
  * @file repository_interfaces.hpp
  * @brief Track A persistence domain records and pure-virtual `ITrackAStore` repository contract.
  *
- * Defines the backend-agnostic data transfer structs and repository interface
- * implemented by both `SqliteTrackAStore` and `MysqlTrackAStore`.
+ * Architectural role:
+ *   Central backend-agnostic persistence contract for all Track A domain services
+ *   (`AuthenticationService`, `TrackAChatService`, `CasMediaStorage`,
+ *   `TrackAMaintenanceRunner`, `ReviewHttpApi`, `McpServerAdapter`, and `teleneko-server-cli`).
+ *   Implemented identically by `SqliteTrackAStore` (SQLite3 WAL) and `MysqlTrackAStore`
+ *   (MySQL 8 / MariaDB InnoDB).
+ *
+ * Thread-safety:
+ *   All DTO structs are plain value types (thread-safe for concurrent reads, caller-synchronized
+ *   for mutation). Implementations of `ITrackAStore` MUST be internally thread-safe across
+ *   concurrent network, auth-pool, control-plane, and maintenance threads and MUST preserve
+ *   transactional atomicity for all `*_atomic` methods, sequence allocation, audit chaining,
+ *   and CAS garbage collection.
  *
  * @security Structural Track B Isolation Invariant: ZERO Track B (`s_<uuidv7>`)
  *           tables, record types, or repository methods exist anywhere in this
@@ -223,16 +234,16 @@ struct ChatPolicyRecord {
  * omitted fields retain their currently persisted values.
  */
 struct ChatPolicyPatch {
-  std::optional<uint32_t> retention_days_override;
-  bool clear_retention_days_override = false;
-  std::optional<uint32_t> slow_mode_max_msgs_per_min;
-  std::optional<uint32_t> mention_all_daily_limit_override;
-  bool clear_mention_all_daily_limit_override = false;
-  std::optional<bool> allow_guests_override;
-  bool clear_allow_guests_override = false;
-  std::optional<bool> allow_media_upload;
-  std::optional<bool> allow_member_invite;
-  std::optional<std::string> extra_policy_json;
+  std::optional<uint32_t> retention_days_override;           ///< New per-chat retention override in days (`[1, L1.max_retention_days]`).
+  bool clear_retention_days_override = false;                ///< When true, clears per-chat retention override to inherit L1 default.
+  std::optional<uint32_t> slow_mode_max_msgs_per_min;        ///< New per-normal-member 60s send cap (`0` disables slow mode).
+  std::optional<uint32_t> mention_all_daily_limit_override;  ///< New per-chat `@all` UTC daily cap (`<= L1.mention_all_daily_limit`).
+  bool clear_mention_all_daily_limit_override = false;       ///< When true, clears per-chat `@all` cap to inherit L1 default.
+  std::optional<bool> allow_guests_override;                 ///< New per-chat guest override (`true` requires L1 `guest_enabled == true`).
+  bool clear_allow_guests_override = false;                  ///< When true, clears per-chat guest override to inherit L1 default.
+  std::optional<bool> allow_media_upload;                    ///< New per-chat media attachment allowance flag.
+  std::optional<bool> allow_member_invite;                   ///< New flag allowing regular `Member`s to invite peers.
+  std::optional<std::string> extra_policy_json;              ///< Replacement JSON object (`<= 4096` bytes) for forward-compatible flags.
 };
 
 /**
@@ -465,9 +476,16 @@ struct AuditLogRecord {
 /**
  * @brief Pure-virtual Track A persistence interface implemented independently for SQLite3 and MySQL 8.
  *
+ * Concurrency & Atomicity Contract:
+ *   - Every method must be safe to call concurrently from multiple server threads.
+ *   - Atomic methods (`append_message`, `recall_message_atomic`, `consume_invite_token_atomic`,
+ *     `consume_mention_all_quota_atomic`, `compare_and_swap_user_recovery_codes_json`,
+ *     `update_user_totp_step`, `transfer_chat_ownership_atomic`, `purge_chat_hard_atomic`,
+ *     `collect_and_delete_unreferenced_blobs`, and `append_audit_log`) must execute within a
+ *     database transaction (or atomic conditional UPDATE) so concurrent callers cannot race
+ *     to double-spend invites/recovery codes/TOTP steps or fork sequence/audit chains.
+ *
  * @security Structural Invariant: ZERO Track B (`s_<uuidv7>`) methods exist in this interface.
- *           Implementations must provide thread-safe transactional guarantees for atomic
- *           sequence allocation, recall-to-retained migration, audit hash chaining, and CAS GC.
  */
 class ITrackAStore {
  public:

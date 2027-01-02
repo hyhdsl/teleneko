@@ -2,8 +2,17 @@
  * @file structured_jsonl_logger.hpp
  * @brief Structured JSONL/text production logger with automatic Track B & secret redaction.
  *
- * Backed by spdlog (stderr or rotating file sink so `stdout` stays clean for MCP stdio
- * transport). Enforces zero-trace Track B redaction before any record is serialized.
+ * Architectural role:
+ *   Central observability sink for `teleneko-server`, backed by thread-safe spdlog
+ *   sinks (`stderr_sink_mt` or `rotating_file_sink_mt`, intentionally avoiding `stdout`
+ *   so MCP JSON-RPC stdio transport stays uncorrupted). Enforces mandatory zero-trace
+ *   Track B session-ID redaction and recursive sensitive-key scrubbing before any
+ *   record is serialized.
+ *
+ * Thread-safety:
+ *   All `log()` / convenience methods and `flush()` delegate to multi-threaded spdlog
+ *   sinks (`*_mt`) and immutable config after construction; safe for concurrent use
+ *   across all server threads.
  */
 #pragma once
 

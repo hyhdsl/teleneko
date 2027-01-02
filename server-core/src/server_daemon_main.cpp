@@ -2,11 +2,20 @@
  * @file server_daemon_main.cpp
  * @brief Entry point for the `teleneko-server` dual-track encrypted chat daemon.
  *
- * Parses CLI11 flags, loads TOML configuration and `TELENEKO_*` environment
- * overrides, applies Linux process hardening (`RLIMIT_CORE=0`, `PR_SET_DUMPABLE=0`,
- * best-effort `mlockall`), initializes SQLite or MySQL Track A storage, and runs
- * either the MCP stdio loop (`--mcp-stdio`) or the concurrent TLS 1.3 frame gateway
- * and HTTP/1.1 control-plane server with SIGINT/SIGTERM graceful Track B wipe.
+ * Startup & Lifecycle Sequence:
+ *   1. Parse CLI11 flags, load TOML configuration, apply `TELENEKO_*` env overrides and
+ *      `*_FILE` secret files (precedence: CLI > env/`*_FILE` > TOML > compiled defaults).
+ *   2. Optionally run `--check-config` validation and exit without binding ports.
+ *   3. Initialize structured JSONL logger (stderr/rotating file; never stdout) and apply
+ *      Linux process hardening (`RLIMIT_CORE=0`, `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`,
+ *      best-effort `mlockall`), failing closed unless `--allow-unhardened-dev` is enabled.
+ *   4. Open Track A persistence store (MySQL 8 / MariaDB if `mysql_host` is set, else SQLite3),
+ *      load or generate 0600-protected Ed25519 checkpoint signing key & 256-bit TOTP KEK.
+ *   5. Run either `--mcp-stdio` (headless MCP over stdin/stdout) or the concurrent TLS 1.3
+ *      binary frame gateway, HTTP/HTTPS control plane, and single-threaded background Track A
+ *      maintenance runner.
+ *   6. On `SIGINT`/`SIGTERM`, halt maintenance, broadcast `TrackBShutdownWipe` to all online
+ *      Track B peers, allow a 250 ms async socket drain window, stop `io_ctx`, and join threads.
  */
 #include <CLI/CLI.hpp>
 #include <asio.hpp>
@@ -48,6 +57,7 @@
 
 namespace {
 
+/// Encodes raw key bytes into lowercase hexadecimal for 0600 secret file storage.
 std::string encode_hex(std::span<const uint8_t> data) {
   static constexpr char kHex[] = "0123456789abcdef";
   std::string out;
@@ -59,6 +69,8 @@ std::string encode_hex(std::span<const uint8_t> data) {
   return out;
 }
 
+/// Decodes a hex-encoded secret file into a libsodium-zeroizing `SecureByteBuffer`,
+/// stripping trailing whitespace/newlines and rejecting odd-length or non-hex input.
 std::optional<teleneko::shared::crypto::SecureByteBuffer> decode_hex_secret(
     std::string_view hex) {
   while (!hex.empty() &&
@@ -84,6 +96,9 @@ std::optional<teleneko::shared::crypto::SecureByteBuffer> decode_hex_secret(
   return buf;
 }
 
+/// Creates or overwrites a secret file strictly with owner-only `0600` permissions
+/// (`open(..., 0600)` + explicit `fchmod(fd, 0600)` to guard against pre-existing perms)
+/// and calls `fsync()` before closing so generated keys survive power loss.
 bool write_secret_file_0600(const std::filesystem::path& path, std::string_view content) {
   std::error_code ec;
   if (path.has_parent_path()) {
@@ -100,6 +115,9 @@ bool write_secret_file_0600(const std::filesystem::path& path, std::string_view 
   return ok;
 }
 
+/// Loads the persistent Ed25519 Merkle-checkpoint signing keypair from @p path, or generates
+/// and persists a new `0600` keypair on first boot. Fails closed on corrupt existing key files
+/// so the server never silently forks its checkpoint signing identity.
 std::optional<teleneko::shared::crypto::Ed25519KeyPair> load_or_create_checkpoint_key(
     const std::filesystem::path& path,
     teleneko::server::logging::StructuredJsonlLogger& logger) {
@@ -135,6 +153,8 @@ std::optional<teleneko::shared::crypto::Ed25519KeyPair> load_or_create_checkpoin
   return kp;
 }
 
+/// Loads the persistent 256-bit TOTP at-rest Key Encryption Key (KEK) from @p path, or
+/// generates and persists a fresh CSPRNG 32-byte key (`0600`) on first boot.
 std::optional<std::array<uint8_t, 32>> load_or_create_totp_kek(
     const std::filesystem::path& path,
     teleneko::server::logging::StructuredJsonlLogger& logger) {
@@ -167,6 +187,8 @@ std::optional<std::array<uint8_t, 32>> load_or_create_totp_kek(
   return kek;
 }
 
+/// Strictly reads a CLI `--*-file` credential file (trimming trailing CR/LF) and fails
+/// startup if the explicitly passed secret file is missing, unreadable, or empty.
 std::optional<std::string> read_secret_file_strict(const std::filesystem::path& path,
                                                    std::string* err_out) {
   std::ifstream ifs(path);
@@ -405,6 +427,8 @@ int run_server_daemon_main(int argc, char** argv) {
   if (opt_lfile->count() > 0) cfg.logging.file_path = cli_log_file;
   if (opt_unh->count() > 0) cfg.allow_unhardened_dev = cli_allow_unhardened;
 
+  // Optional pre-flight configuration check (`--check-config`): validates storage backend
+  // selection and TLS certificate/key file readability without binding sockets or creating keys.
   if (check_config_only) {
     std::vector<std::string> errors;
     if (cfg.mysql_host.empty() && cfg.sqlite_db_path.empty()) {
@@ -501,6 +525,7 @@ int run_server_daemon_main(int argc, char** argv) {
     store = std::move(sqlite_store);
   }
 
+  // Load or generate persistent Ed25519 signing key for Track A Merkle checkpoints & recall tombstones.
   auto checkpoint_kp = load_or_create_checkpoint_key(cfg.checkpoint_key_path, logger);
   if (!checkpoint_kp.has_value()) {
     return 1;
@@ -522,6 +547,7 @@ int run_server_daemon_main(int argc, char** argv) {
     return 2;
   }
 
+  // Load or generate persistent 256-bit KEK used to encrypt/decrypt at-rest TOTP secrets ("TKT1").
   std::optional<std::array<uint8_t, 32>> totp_kek;
   if (!cfg.totp_kek_path.empty()) {
     totp_kek = load_or_create_totp_kek(cfg.totp_kek_path, logger);
@@ -530,6 +556,7 @@ int run_server_daemon_main(int argc, char** argv) {
     }
   }
 
+  // Assemble Track A services, RAM-only Track B forwarder, dual-track router, and Review API.
   teleneko::server::auth::AuthenticationService auth_svc(*store, totp_kek);
   teleneko::server::track_a::CasMediaStorage cas(cfg.media_root, *store);
   teleneko::server::track_b::RamOnlyFrameForwarder track_b;
@@ -564,6 +591,7 @@ int run_server_daemon_main(int argc, char** argv) {
   hcfg.tls_cert_pem_path = cfg.control_tls_cert_pem;
   hcfg.tls_key_pem_path = cfg.control_tls_key_pem;
   hcfg.tls_client_ca_pem_path = cfg.control_tls_client_ca_pem;
+  // Wire BD-1 admin session eviction and Prometheus metrics exporter (strictly zero Track B metrics).
   hcfg.session_invalidate_callback = [&](std::string_view uid, std::string_view did) -> size_t {
     return gateway.invalidate_sessions(uid, did);
   };
@@ -604,6 +632,7 @@ int run_server_daemon_main(int argc, char** argv) {
     maint_timer.expires_after(std::chrono::seconds(cfg.maintenance_interval_sec));
     maint_timer.async_wait([&](const asio::error_code& ec) {
       if (ec || !maint_running.load(std::memory_order_acquire)) return;
+      // Non-overlapping guard: skip posting if a previous maintenance pass is still running.
       if (!maint_in_flight.exchange(true, std::memory_order_acq_rel)) {
         asio::post(maint_pool, [&]() {
           struct InFlightGuard {

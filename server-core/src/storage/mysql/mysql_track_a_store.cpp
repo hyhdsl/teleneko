@@ -2,12 +2,40 @@
  * @file mysql_track_a_store.cpp
  * @brief Thread-safe MySQL 8.0+ / MariaDB Connector/C implementation of `ITrackAStore`.
  *
- * Uses `std::mutex` serialization, `mysql_real_escape_string` + hex-literal BLOB
- * encoding (`X'...'`), and InnoDB transactions (`START TRANSACTION` / `FOR UPDATE` /
- * `COMMIT` / `ROLLBACK`) to enforce atomic sequence allocation, recall-to-retained
- * isolation, retention pruning, and reference-counted CAS media garbage collection.
+ * Architecture & Dialect Model:
+ * - Single Connector/C `MYSQL*` session serialized by `std::mutex mutex_` and opened with
+ *   `utf8mb4`, `CLIENT_MULTI_STATEMENTS` (for multi-statement DDL migrations), and
+ *   `CLIENT_FOUND_ROWS` (so `mysql_affected_rows()` reports matched rows even on idempotent
+ *   UPDATEs, enabling reliable `NotFound` detection via `exec_update_expect_found_unlocked`).
+ * - Transport security: enforces `MYSQL_OPT_SSL_ENFORCE` with a TLS 1.2 / TLS 1.3 floor
+ *   whenever TLS or client/CA PEM paths are configured, plus optional server certificate
+ *   verification and mTLS client key/cert presentation.
+ * - Connection resilience: `ensure_connected_unlocked()` probes liveness with `mysql_ping()`
+ *   and auto-reconnects ONLY when `!in_transaction_`; `exec_unlocked()` and `query_unlocked()`
+ *   retry once on transient disconnect errors (`CR_SERVER_GONE_ERROR = 2006`,
+ *   `CR_SERVER_LOST = 2013`, `ER_CLIENT_INTERACTION_TIMEOUT = 4031`) strictly outside active
+ *   transactions so a mid-transaction drop never silently commits partial state.
+ * - Resource & escaping safety: every `MYSQL_RES*` handle is wrapped in `MysqlResGuard` RAII;
+ *   strings are escaped via `mysql_real_escape_string` (`quote_str_unlocked`) and binary
+ *   payloads use `X'...'` hex literals (`quote_blob`). `last_affected_rows_` is captured
+ *   immediately after `mysql_real_query` before draining multi-statement result sets.
+ * - Atomicity: multi-step writes use InnoDB transactions (`START TRANSACTION` / `FOR UPDATE` /
+ *   `COMMIT` / `ROLLBACK`) for monotonic `chat_seq` allocation, inline
+ *   `MerkleHashTree::compute_leaf_hash` binding, five-step recall-to-retained isolation,
+ *   policy + `audit_key_history` archival, retention pruning, ownership transfer, and CAS GC.
+ * - Dialect parity: implements all 22 Track A schema tables (`schema_migrations`,
+ *   `server_policies`, `audit_key_history`, `users`, `devices`, `guest_leases`, `chats`,
+ *   `chat_members`, `messages`, `mention_all_daily_usage`, `recall_events`,
+ *   `messages_retained`, `pinned_messages`, `merkle_checkpoints`, `media_blobs`,
+ *   `chat_media_refs`, `audit_logs`, `invite_tokens`, `message_reactions`, `user_blocks`,
+ *   `user_gpg_keys`, `checkpoint_key_rotations`) with semantic parity to `SqliteTrackAStore`.
+ * - Status invariants: every repository method returns a `[[nodiscard]]` `StorageStatus`
+ *   or `StorageResult<T>` mapping constraint/state failures to typed `ProtocolErrorCode`
+ *   values (`NotFound`, `Forbidden`, `TotpInvalid`, `RateLimited`, `RetentionExpiredGone`,
+ *   `GuestLeaseExpired`, `InvalidIdentifier`, `InvalidSignature`).
  *
- * @security Track B (`s_<uuidv7>`) is structurally absent from every table and query.
+ * @security Track B ephemeral sessions (`s_<uuidv7>`) have zero database tables and are
+ *           structurally absent from every schema definition and SQL query.
  */
 #include "teleneko/server/storage/mysql/mysql_track_a_store.hpp"
 
@@ -28,6 +56,10 @@ using shared::identity::ChatRole;
 using shared::identity::role_to_string;
 using shared::protocol::ProtocolErrorCode;
 
+// ============================================================================
+// Internal MySQL Result, Field Parsing, and Serialization Helpers
+// ============================================================================
+
 // RAII wrapper guaranteeing mysql_free_result() on all return paths.
 struct MysqlResGuard {
   MYSQL_RES* res = nullptr;
@@ -42,12 +74,15 @@ std::string field_str(MYSQL_ROW row, unsigned long* lens, int idx) {
   return std::string(row[idx], lens[idx]);
 }
 
+// Extracts a variable-length VARBINARY/BLOB column into a byte vector (empty if NULL or 0 bytes).
 std::vector<uint8_t> field_blob(MYSQL_ROW row, unsigned long* lens, int idx) {
   if (row[idx] == nullptr || lens[idx] == 0) return {};
   const auto* p = reinterpret_cast<const uint8_t*>(row[idx]);
   return std::vector<uint8_t>(p, p + lens[idx]);
 }
 
+// Extracts a fixed-size binary column (e.g., 32-byte key/hash or 64-byte signature),
+// zero-filling any trailing bytes if the stored value is shorter or NULL.
 template <size_t N>
 std::array<uint8_t, N> field_fixed(MYSQL_ROW row, unsigned long* lens, int idx) {
   std::array<uint8_t, N> out{};
@@ -57,14 +92,17 @@ std::array<uint8_t, N> field_fixed(MYSQL_ROW row, unsigned long* lens, int idx) 
   return out;
 }
 
+// Parses a signed 64-bit integer from a MySQL text-protocol result cell (0 if NULL).
 int64_t field_i64(MYSQL_ROW row, int idx) {
   return (row[idx] != nullptr) ? std::stoll(row[idx]) : 0LL;
 }
 
+// Parses an unsigned 64-bit integer from a MySQL text-protocol result cell (0 if NULL).
 uint64_t field_u64(MYSQL_ROW row, int idx) {
   return (row[idx] != nullptr) ? std::stoull(row[idx]) : 0ULL;
 }
 
+// Maps persisted lowercase chat role strings back to ChatRole (defaults to least-privileged Guest).
 ChatRole parse_role(std::string_view s) {
   if (s == "owner") return ChatRole::Owner;
   if (s == "admin") return ChatRole::Admin;
@@ -73,6 +111,7 @@ ChatRole parse_role(std::string_view s) {
   return ChatRole::Guest;
 }
 
+// Encodes a 32-byte public key or digest into a 64-character lowercase hex string.
 std::string encode_hex_32(const std::array<uint8_t, 32>& bytes) {
   static constexpr char kHex[] = "0123456789abcdef";
   std::string out;
@@ -84,6 +123,7 @@ std::string encode_hex_32(const std::array<uint8_t, 32>& bytes) {
   return out;
 }
 
+// Decodes a 64-character hex string into 32 raw bytes; returns false on length or character errors.
 bool decode_hex_32(std::string_view hex, std::array<uint8_t, 32>* out) {
   if (hex.size() != 64) return false;
   auto nibble = [](char c) -> int {
@@ -101,6 +141,7 @@ bool decode_hex_32(std::string_view hex, std::array<uint8_t, 32>* out) {
   return true;
 }
 
+// Serializes the multi-auditor TAK key roster into JSON for server_policies / audit_key_history.
 std::string serialize_auditors_json(
     const std::vector<shared::crypto::AuditorPublicKey>& auditors) {
   nlohmann::json arr = nlohmann::json::array();
@@ -110,6 +151,7 @@ std::string serialize_auditors_json(
   return arr.dump();
 }
 
+// Fault-tolerant parser for stored auditor rosters; skips malformed entries instead of throwing.
 std::vector<shared::crypto::AuditorPublicKey> deserialize_auditors_json(std::string_view raw) {
   std::vector<shared::crypto::AuditorPublicKey> out;
   if (raw.empty()) return out;
@@ -133,10 +175,17 @@ std::vector<shared::crypto::AuditorPublicKey> deserialize_auditors_json(std::str
 
 }  // namespace
 
+// ============================================================================
+// Connection Lifecycle, Escaping, Query Execution & Schema Migrations
+// ============================================================================
+
+// Opens the initial Connector/C connection; callers inspect is_connected() / last_error().
 MysqlTrackAStore::MysqlTrackAStore(const MysqlConnectionConfig& cfg) : cfg_(cfg) {
   (void)connect_unlocked();
 }
 
+// Re-initializes the MYSQL* handle with utf8mb4, TLS/mTLS options, and CLIENT_MULTI_STATEMENTS |
+// CLIENT_FOUND_ROWS; resets in_transaction_ to false. Caller MUST hold mutex_.
 bool MysqlTrackAStore::connect_unlocked() {
   if (conn_ != nullptr) {
     mysql_close(conn_);
@@ -192,6 +241,8 @@ bool MysqlTrackAStore::connect_unlocked() {
   return true;
 }
 
+// Checks connection health via mysql_ping() and reconnects iff outside an active transaction.
+// Caller MUST hold mutex_.
 bool MysqlTrackAStore::ensure_connected_unlocked() {
   if (conn_ != nullptr && mysql_ping(conn_) == 0) {
     return true;
@@ -203,11 +254,13 @@ bool MysqlTrackAStore::ensure_connected_unlocked() {
   return connect_unlocked();
 }
 
+// Thread-safe health check / reconnect entry point used by server startup and liveness probes.
 bool MysqlTrackAStore::ping_or_reconnect() {
   std::lock_guard<std::mutex> lock(mutex_);
   return ensure_connected_unlocked();
 }
 
+// Closes the Connector/C connection under mutex_ serialization.
 MysqlTrackAStore::~MysqlTrackAStore() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (conn_ != nullptr) {
@@ -216,6 +269,8 @@ MysqlTrackAStore::~MysqlTrackAStore() {
   }
 }
 
+// Escapes and single-quotes a UTF-8 string using mysql_real_escape_string (or a safe fallback
+// quote escaper if conn_ is currently disconnected); caller MUST hold mutex_.
 std::string MysqlTrackAStore::quote_str_unlocked(std::string_view s) const {
   if (conn_ == nullptr) {
     std::string out;
@@ -235,6 +290,8 @@ std::string MysqlTrackAStore::quote_str_unlocked(std::string_view s) const {
   return "'" + escaped + "'";
 }
 
+// Encodes arbitrary binary bytes as a MySQL hex literal (`X'...'`), avoiding charset or
+// NUL-byte issues when binding keys, nonces, ciphertexts, and signatures.
 std::string MysqlTrackAStore::quote_blob(const uint8_t* ptr, size_t len) {
   static constexpr char kHex[] = "0123456789abcdef";
   if (ptr == nullptr || len == 0) return "X''";
@@ -249,6 +306,9 @@ std::string MysqlTrackAStore::quote_blob(const uint8_t* ptr, size_t len) {
   return out;
 }
 
+// Executes a non-returning statement or DDL script, updates in_transaction_ and
+// last_affected_rows_, retries once on transient non-transactional disconnects (2006/2013/4031),
+// and drains all multi-statement result sets. Caller MUST hold mutex_.
 StorageStatus MysqlTrackAStore::exec_unlocked(const std::string& sql) {
   last_affected_rows_ = 0;
   const bool is_begin = (sql == "START TRANSACTION");
@@ -290,6 +350,8 @@ StorageStatus MysqlTrackAStore::exec_unlocked(const std::string& sql) {
   return StorageStatus::success();
 }
 
+// Executes a SELECT query (caller immediately consumes mysql_store_result(conn_)), retrying once
+// on transient non-transactional disconnects (2006/2013/4031). Caller MUST hold mutex_.
 StorageStatus MysqlTrackAStore::query_unlocked(const std::string& sql) {
   if (!in_transaction_ && !ensure_connected_unlocked()) {
     return StorageStatus::error(ProtocolErrorCode::InternalError,
@@ -310,6 +372,8 @@ StorageStatus MysqlTrackAStore::query_unlocked(const std::string& sql) {
   return StorageStatus::success();
 }
 
+// Helper for UPDATE statements that must match an existing row (relies on CLIENT_FOUND_ROWS
+// so idempotent same-value updates still report last_affected_rows_ >= 1). Caller MUST hold mutex_.
 StorageStatus MysqlTrackAStore::exec_update_expect_found_unlocked(const std::string& sql,
                                                                   const char* not_found_msg) {
   auto st = exec_unlocked(sql);
@@ -320,11 +384,14 @@ StorageStatus MysqlTrackAStore::exec_update_expect_found_unlocked(const std::str
   return StorageStatus::success();
 }
 
+// Applies an unversioned multi-statement DDL/DML migration script under mutex_ serialization.
 StorageStatus MysqlTrackAStore::apply_migrations(std::string_view migration_sql) {
   std::lock_guard<std::mutex> lock(mutex_);
   return exec_unlocked(std::string(migration_sql));
 }
 
+// Idempotently applies a named schema migration and verifies its SHA-256 digest against
+// schema_migrations; rejects tampered or drifted scripts with InvalidSignature.
 StorageStatus MysqlTrackAStore::apply_versioned_migration(std::string_view version,
                                                           std::string_view migration_sql,
                                                           int64_t applied_at_ms) {
@@ -377,6 +444,11 @@ StorageStatus MysqlTrackAStore::apply_versioned_migration(std::string_view versi
       std::to_string(applied_at_ms) + ")");
 }
 
+// ============================================================================
+// Server Policy & Audit Key History
+// ============================================================================
+
+// Reads the singleton server policy row (policy_id = 1); returns NotFound if uninitialized.
 StorageResult<ServerPolicyRecord> MysqlTrackAStore::get_policy() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) {
@@ -414,6 +486,8 @@ StorageResult<ServerPolicyRecord> MysqlTrackAStore::get_policy() {
   return StorageResult<ServerPolicyRecord>::success(std::move(p));
 }
 
+// Atomically upserts singleton server_policies (policy_id = 1), retires prior active
+// audit_key_history versions, and archives the active TAK roster snapshot in one transaction.
 StorageStatus MysqlTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
@@ -474,6 +548,7 @@ StorageStatus MysqlTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   return StorageStatus::success();
 }
 
+// Upserts an explicit audit key version snapshot into audit_key_history for offline audit replay.
 StorageStatus MysqlTrackAStore::record_audit_key_history(const AuditKeyHistoryRecord& rec) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) {
@@ -491,6 +566,7 @@ StorageStatus MysqlTrackAStore::record_audit_key_history(const AuditKeyHistoryRe
   return exec_unlocked(sql);
 }
 
+// Looks up a historical TAK key version by audit_key_version (returns NotFound if absent).
 StorageResult<AuditKeyHistoryRecord> MysqlTrackAStore::find_audit_key_history(
     uint32_t audit_key_version) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -522,6 +598,7 @@ StorageResult<AuditKeyHistoryRecord> MysqlTrackAStore::find_audit_key_history(
   return StorageResult<AuditKeyHistoryRecord>::success(std::move(r));
 }
 
+// Lists all recorded audit key versions in ascending version order for audit verification.
 StorageResult<std::vector<AuditKeyHistoryRecord>> MysqlTrackAStore::list_audit_key_history() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) {
@@ -550,6 +627,12 @@ StorageResult<std::vector<AuditKeyHistoryRecord>> MysqlTrackAStore::list_audit_k
   return StorageResult<std::vector<AuditKeyHistoryRecord>>::success(std::move(out));
 }
 
+// ============================================================================
+// Users, TOTP Replay Protection & Recovery Codes
+// ============================================================================
+
+// Inserts a new user account row; empty totp_secret_enc is stored as SQL NULL and empty
+// dm_policy defaults to "everyone".
 StorageStatus MysqlTrackAStore::create_user(const UserRecord& u) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::string_view dm_pol = u.dm_policy.empty() ? std::string_view("everyone") : u.dm_policy;
@@ -569,6 +652,7 @@ StorageStatus MysqlTrackAStore::create_user(const UserRecord& u) {
   return exec_unlocked(sql);
 }
 
+// Fetches a complete user record (including profile and hosted GPG summary) by user_id.
 StorageResult<UserRecord> MysqlTrackAStore::find_user_by_id(std::string_view user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
@@ -605,6 +689,7 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_id(std::string_view use
   return StorageResult<UserRecord>::success(std::move(u));
 }
 
+// Fetches a complete user record by unique username for authentication and lookup flows.
 StorageResult<UserRecord> MysqlTrackAStore::find_user_by_username(std::string_view username) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) return StorageResult<UserRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
@@ -641,6 +726,8 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_username(std::string_vi
   return StorageResult<UserRecord>::success(std::move(u));
 }
 
+// Atomically advances totp_last_step via `WHERE totp_last_step < last_step` to prevent TOTP
+// replay within the same 30-second window (returns TotpInvalid if already consumed or missing).
 StorageStatus MysqlTrackAStore::update_user_totp_step(std::string_view user_id, int64_t last_step) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto st = exec_unlocked(
@@ -657,6 +744,8 @@ StorageStatus MysqlTrackAStore::update_user_totp_step(std::string_view user_id, 
   return StorageStatus::success();
 }
 
+// Persists encrypted TOTP secret, enabled flag, initial/reset step watermark, and hashed
+// recovery codes JSON; returns NotFound if user_id is missing.
 StorageStatus MysqlTrackAStore::update_user_totp_config(
     std::string_view user_id,
     const std::vector<uint8_t>& totp_secret_enc,
@@ -675,6 +764,7 @@ StorageStatus MysqlTrackAStore::update_user_totp_config(
       "user not found");
 }
 
+// Returns the most recently created user accounts up to limit for administrative inspection.
 StorageResult<std::vector<UserRecord>> MysqlTrackAStore::list_users(uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) {
@@ -711,6 +801,7 @@ StorageResult<std::vector<UserRecord>> MysqlTrackAStore::list_users(uint32_t lim
   return StorageResult<std::vector<UserRecord>>::success(std::move(users));
 }
 
+// Updates a user's account lifecycle status (e.g., active/disabled); returns NotFound if missing.
 StorageStatus MysqlTrackAStore::update_user_status(std::string_view user_id,
                                                    std::string_view status) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -720,6 +811,7 @@ StorageStatus MysqlTrackAStore::update_user_status(std::string_view user_id,
       "user not found");
 }
 
+// Replaces a user's Argon2id password hash; returns NotFound if user_id does not exist.
 StorageStatus MysqlTrackAStore::update_user_password_hash(std::string_view user_id,
                                                           std::string_view new_password_hash) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -729,6 +821,7 @@ StorageStatus MysqlTrackAStore::update_user_password_hash(std::string_view user_
       "user not found");
 }
 
+// Unconditionally replaces the hashed recovery_codes_hash_json payload (e.g., on regeneration).
 StorageStatus MysqlTrackAStore::update_user_recovery_codes_json(
     std::string_view user_id,
     std::string_view recovery_codes_hash_json) {
@@ -738,6 +831,8 @@ StorageStatus MysqlTrackAStore::update_user_recovery_codes_json(
                        " WHERE user_id=" + quote_str_unlocked(user_id));
 }
 
+// Compare-and-swap update for single-use recovery code consumption using `CAST(... AS JSON)`
+// for canonical MySQL JSON equality; blocks concurrent double-spend with TotpInvalid.
 StorageStatus MysqlTrackAStore::compare_and_swap_user_recovery_codes_json(
     std::string_view user_id,
     std::string_view expected_old_json,
@@ -758,6 +853,12 @@ StorageStatus MysqlTrackAStore::compare_and_swap_user_recovery_codes_json(
   return StorageStatus::success();
 }
 
+// ============================================================================
+// Devices & Cross-Device Endorsements
+// ============================================================================
+
+// Registers an active device with its Ed25519 signing key, X25519 key-agreement public key,
+// and optional cross-device endorsement signature (revoked_at_ms starts NULL).
 StorageStatus MysqlTrackAStore::register_device(const DeviceRecord& d) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::string end_sig =
@@ -778,12 +879,15 @@ StorageStatus MysqlTrackAStore::register_device(const DeviceRecord& d) {
   return exec_unlocked(sql);
 }
 
+// Soft-revokes a device by stamping revoked_at_ms so future key wraps and auth exclude it.
 StorageStatus MysqlTrackAStore::revoke_device(std::string_view device_id, int64_t revoked_at_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
   return exec_unlocked("UPDATE devices SET revoked_at_ms=" + std::to_string(revoked_at_ms) +
                        " WHERE device_id=" + quote_str_unlocked(device_id));
 }
 
+// Records an existing trusted device's endorsement signature onto an active target device
+// belonging to the same user; rejects missing or already-revoked devices with NotFound.
 StorageStatus MysqlTrackAStore::set_device_endorsement(std::string_view user_id,
                                                        std::string_view target_device_id,
                                                        std::string_view endorsed_by_device_id,
@@ -807,6 +911,7 @@ StorageStatus MysqlTrackAStore::set_device_endorsement(std::string_view user_id,
   return StorageStatus::success();
 }
 
+// Lists all non-revoked (`revoked_at_ms IS NULL`) devices for user_id (used for key wrapping).
 StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_active_devices(std::string_view user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) return StorageResult<std::vector<DeviceRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
@@ -839,6 +944,7 @@ StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_active_devices(s
   return StorageResult<std::vector<DeviceRecord>>::success(std::move(out));
 }
 
+// Lists both active and revoked devices for user_id (used for device audit/history views).
 StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_all_devices(std::string_view user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) return StorageResult<std::vector<DeviceRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
@@ -874,6 +980,12 @@ StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_all_devices(std:
   return StorageResult<std::vector<DeviceRecord>>::success(std::move(out));
 }
 
+// ============================================================================
+// Guest Leases
+// ============================================================================
+
+// Creates or extends a temporary guest lease; COALESCE preserves an existing ephemeral
+// X25519 key if a lease renewal omits it.
 StorageStatus MysqlTrackAStore::upsert_guest_lease(const GuestLeaseRecord& gl) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::string x_pub = gl.ephemeral_x25519_pub.has_value()
@@ -891,6 +1003,8 @@ StorageStatus MysqlTrackAStore::upsert_guest_lease(const GuestLeaseRecord& gl) {
   return exec_unlocked(sql);
 }
 
+// Resolves a guest lease only if unrevoked and strictly unexpired (`expires_at_ms > now_ms`),
+// otherwise returns GuestLeaseExpired.
 StorageResult<GuestLeaseRecord> MysqlTrackAStore::find_valid_guest(std::string_view guest_id, int64_t now_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) return StorageResult<GuestLeaseRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
@@ -918,6 +1032,7 @@ StorageResult<GuestLeaseRecord> MysqlTrackAStore::find_valid_guest(std::string_v
   return StorageResult<GuestLeaseRecord>::success(std::move(r));
 }
 
+// Lists guest leases (either active-only or including expired/revoked) newest-first up to limit.
 StorageResult<std::vector<GuestLeaseRecord>> MysqlTrackAStore::list_guest_leases(
     bool include_expired,
     int64_t now_ms,
@@ -956,6 +1071,8 @@ StorageResult<std::vector<GuestLeaseRecord>> MysqlTrackAStore::list_guest_leases
   return StorageResult<std::vector<GuestLeaseRecord>>::success(std::move(out));
 }
 
+// Atomically revokes a guest lease (preserving first revocation timestamp via COALESCE) and
+// evicts the guest from all active chat_members rows while scrubbing wrapped epoch keys.
 StorageStatus MysqlTrackAStore::revoke_guest_lease(std::string_view guest_id,
                                                    int64_t revoked_at_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -988,6 +1105,8 @@ StorageStatus MysqlTrackAStore::revoke_guest_lease(std::string_view guest_id,
   return StorageStatus::success();
 }
 
+// Maintenance sweep: atomically evicts expired/revoked guests from active chat_members
+// (clearing wrapped epoch keys) and deletes their guest_leases rows, returning deleted count.
 StorageResult<uint64_t> MysqlTrackAStore::prune_expired_guest_leases(int64_t now_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
@@ -1018,6 +1137,12 @@ StorageResult<uint64_t> MysqlTrackAStore::prune_expired_guest_leases(int64_t now
   return StorageResult<uint64_t>::success(deleted);
 }
 
+// ============================================================================
+// Chats, Memberships & Lifecycle State
+// ============================================================================
+
+// Inserts a new Track A chat (direct, group, or public_channel) with initial epoch and policy
+// overrides; defaults empty extra_policy_json to "{}" and empty status to "active".
 StorageStatus MysqlTrackAStore::create_chat(const ChatRecord& c) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) {
@@ -1044,6 +1169,7 @@ StorageStatus MysqlTrackAStore::create_chat(const ChatRecord& c) {
   return exec_unlocked(sql);
 }
 
+// Fetches full chat metadata, signed announcement payload, policy overrides, and archive state.
 StorageResult<ChatRecord> MysqlTrackAStore::find_chat(std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) return StorageResult<ChatRecord>::failure(ProtocolErrorCode::InternalError, "not connected");
@@ -1088,6 +1214,8 @@ StorageResult<ChatRecord> MysqlTrackAStore::find_chat(std::string_view chat_id) 
   return StorageResult<ChatRecord>::success(std::move(c));
 }
 
+// Inserts or updates a principal's chat membership, role, permission mask, joined_epoch floor,
+// and wrapped epoch keys; rejects invalid join_state values outside {active, kicked, left}.
 StorageStatus MysqlTrackAStore::upsert_chat_member(const ChatMemberRecord& m) {
   // Close dead `pending` state: only active, kicked, and left transitions are valid.
   if (m.join_state != "active" && m.join_state != "kicked" && m.join_state != "left") {
@@ -1111,6 +1239,7 @@ StorageStatus MysqlTrackAStore::upsert_chat_member(const ChatMemberRecord& m) {
   return exec_unlocked(sql);
 }
 
+// Fetches a single principal's membership record (including joined_epoch and mute state).
 StorageResult<ChatMemberRecord> MysqlTrackAStore::find_chat_member(std::string_view chat_id,
                                                                    std::string_view principal_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1142,6 +1271,7 @@ StorageResult<ChatMemberRecord> MysqlTrackAStore::find_chat_member(std::string_v
   return StorageResult<ChatMemberRecord>::success(std::move(m));
 }
 
+// Lists all members with `join_state = 'active'` for key distribution and authorization checks.
 StorageResult<std::vector<ChatMemberRecord>> MysqlTrackAStore::list_active_chat_members(
     std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1179,6 +1309,8 @@ StorageResult<std::vector<ChatMemberRecord>> MysqlTrackAStore::list_active_chat_
   return StorageResult<std::vector<ChatMemberRecord>>::success(std::move(members));
 }
 
+// Returns active chat summaries for a principal, joining chats + chat_members with a correlated
+// subquery for latest_chat_seq (0 if empty) to drive unread badges and sync cursors.
 StorageResult<std::vector<ChatSummaryRecord>> MysqlTrackAStore::list_chats_for_principal(
     std::string_view principal_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1252,6 +1384,7 @@ StorageResult<std::vector<ChatSummaryRecord>> MysqlTrackAStore::list_chats_for_p
   return StorageResult<std::vector<ChatSummaryRecord>>::success(std::move(out));
 }
 
+// Lists Track A chats ordered oldest-first up to limit (used by bounded administrative views).
 StorageResult<std::vector<ChatRecord>> MysqlTrackAStore::list_all_chats(uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) {
@@ -1301,6 +1434,8 @@ StorageResult<std::vector<ChatRecord>> MysqlTrackAStore::list_all_chats(uint32_t
   return StorageResult<std::vector<ChatRecord>>::success(std::move(out));
 }
 
+// Keyset-paginated scan of all chats ordered by `chat_id ASC` for background retention and
+// checkpoint maintenance loops without OFFSET drift.
 StorageResult<std::vector<ChatRecord>> MysqlTrackAStore::list_all_chats_page(
     std::string_view after_chat_id,
     uint32_t limit) {
@@ -1355,6 +1490,7 @@ StorageResult<std::vector<ChatRecord>> MysqlTrackAStore::list_all_chats_page(
   return StorageResult<std::vector<ChatRecord>>::success(std::move(out));
 }
 
+// Transitions a chat between 'active' and 'archived' (soft-archive freezes retention pruning).
 StorageStatus MysqlTrackAStore::set_chat_status(std::string_view chat_id,
                                                 std::string_view status,
                                                 std::optional<int64_t> archived_at_ms) {
@@ -1373,6 +1509,7 @@ StorageStatus MysqlTrackAStore::set_chat_status(std::string_view chat_id,
   return exec_update_expect_found_unlocked(sql, "chat not found");
 }
 
+// Marks or clears the deferred epoch-rotation flag on a chat (e.g., after member eviction).
 StorageStatus MysqlTrackAStore::set_chat_needs_epoch_rotation(std::string_view chat_id,
                                                               bool needs_rotation) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1385,6 +1522,11 @@ StorageStatus MysqlTrackAStore::set_chat_needs_epoch_rotation(std::string_view c
   return exec_update_expect_found_unlocked(sql, "chat not found");
 }
 
+// ============================================================================
+// Checkpoint Signing Key Rotations
+// ============================================================================
+
+// Appends a signed server checkpoint-key rotation certificate establishing key-version continuity.
 StorageStatus MysqlTrackAStore::append_checkpoint_key_rotation(
     const shared::crypto::CheckpointKeyRotationCert& cert,
     int64_t created_at_ms) {
@@ -1401,6 +1543,7 @@ StorageStatus MysqlTrackAStore::append_checkpoint_key_rotation(
   return exec_unlocked(sql);
 }
 
+// Lists all persisted checkpoint key rotation certificates in ascending key_version order.
 StorageResult<std::vector<shared::crypto::CheckpointKeyRotationCert>>
 MysqlTrackAStore::list_checkpoint_key_rotations() {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1434,6 +1577,14 @@ MysqlTrackAStore::list_checkpoint_key_rotations() {
       std::move(out));
 }
 
+// ============================================================================
+// Hard Purge, Read Cursors & Chat Metadata Mutations
+// ============================================================================
+
+// Permanently deletes a chat and all dependent Track A rows in one InnoDB transaction
+// (locking the chat row with SELECT ... FOR UPDATE first), ordered to satisfy foreign keys
+// (`messages_retained` -> `recall_events` -> `chats`) and clearing `gc_eligible_after_ms` on
+// attached media blobs so subsequent CAS GC reclaims exclusively owned files immediately.
 StorageStatus MysqlTrackAStore::purge_chat_hard_atomic(std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
@@ -1479,6 +1630,9 @@ StorageStatus MysqlTrackAStore::purge_chat_hard_atomic(std::string_view chat_id)
   return StorageStatus::success();
 }
 
+// Monotonically advances an active member's read cursor via `GREATEST(last_read_seq, ...)` so
+// out-of-order client acks never regress unread tracking; falls back to an existence check on
+// 0 affected rows and returns Forbidden when no active membership exists.
 StorageStatus MysqlTrackAStore::update_member_read_cursor(std::string_view chat_id,
                                                           std::string_view principal_id,
                                                           uint64_t last_read_seq,
@@ -1511,6 +1665,8 @@ StorageStatus MysqlTrackAStore::update_member_read_cursor(std::string_view chat_
   return StorageStatus::success();
 }
 
+// Returns sender_id, created_at_ms, and chat_seq for a non-recalled (`is_recalled = 0`)
+// message to validate self-recall windows and moderation permissions.
 StorageResult<ActiveMessageMetadata> MysqlTrackAStore::find_message_sender(
     std::string_view chat_id,
     std::string_view message_id) {
@@ -1540,6 +1696,7 @@ StorageResult<ActiveMessageMetadata> MysqlTrackAStore::find_message_sender(
   return StorageResult<ActiveMessageMetadata>::success(std::move(meta));
 }
 
+// Atomically increments chats.current_epoch in an InnoDB transaction and returns the new epoch.
 StorageResult<uint64_t> MysqlTrackAStore::increment_chat_epoch(std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) {
@@ -1570,6 +1727,7 @@ StorageResult<uint64_t> MysqlTrackAStore::increment_chat_epoch(std::string_view 
   return StorageResult<uint64_t>::success(epoch);
 }
 
+// Updates or clears (NULL) a chat's per-chat retention_days_override.
 StorageStatus MysqlTrackAStore::update_chat_retention_override(
     std::string_view chat_id,
     std::optional<uint32_t> retention_days) {
@@ -1579,6 +1737,7 @@ StorageStatus MysqlTrackAStore::update_chat_retention_override(
                        " WHERE chat_id=" + quote_str_unlocked(chat_id));
 }
 
+// Stores an announcement's identifier, ciphertext/metadata blob, and sender signature on the chat.
 StorageStatus MysqlTrackAStore::set_chat_announcement(std::string_view chat_id,
                                                       std::string_view announcement_id,
                                                       const std::vector<uint8_t>& blob,
@@ -1590,6 +1749,13 @@ StorageStatus MysqlTrackAStore::set_chat_announcement(std::string_view chat_id,
                        " WHERE chat_id=" + quote_str_unlocked(chat_id));
 }
 
+// ============================================================================
+// Messages, Quotas, Sync, Recall Tombstones, Pins & Retention Pruning
+// ============================================================================
+
+// Atomically allocates the next monotonic per-chat `chat_seq` inside an InnoDB transaction
+// using `SELECT ... FOR UPDATE`, computes `MerkleHashTree::compute_leaf_hash` inline against
+// the allocated sequence when the caller passed an all-zero placeholder, and inserts the row.
 StorageResult<uint64_t> MysqlTrackAStore::append_message(const TrackAMessageRecord& msg) {
   // InnoDB transaction with SELECT ... FOR UPDATE locks the chat's max chat_seq row
   // so concurrent senders cannot allocate duplicate per-chat sequence numbers.
@@ -1611,6 +1777,7 @@ StorageResult<uint64_t> MysqlTrackAStore::append_message(const TrackAMessageReco
       next_seq = field_u64(row, 0);
     }
   }
+  // Bind the Merkle leaf hash to the exact allocated chat_seq when caller left it zero.
   std::array<uint8_t, 32> leaf_hash = msg.merkle_leaf_hash;
   if (std::all_of(leaf_hash.begin(), leaf_hash.end(), [](uint8_t b) { return b == 0; })) {
     const auto canonical = shared::crypto::canonical_track_a_message_payload(
@@ -1666,6 +1833,9 @@ StorageResult<uint64_t> MysqlTrackAStore::append_message(const TrackAMessageReco
   return StorageResult<uint64_t>::success(next_seq);
 }
 
+// Atomically checks and increments a sender's per-chat daily `@all` mention quota using
+// `INSERT IGNORE` + conditional `UPDATE ... WHERE used_count < daily_limit`; returns Forbidden
+// when disabled (`daily_limit == 0`) or RateLimited when exhausted.
 StorageStatus MysqlTrackAStore::consume_mention_all_quota_atomic(
     std::string_view chat_id,
     std::string_view sender_id,
@@ -1704,6 +1874,15 @@ StorageStatus MysqlTrackAStore::consume_mention_all_quota_atomic(
   return StorageStatus::success();
 }
 
+// Forward-paginated Track A sync (`chat_seq > after_chat_seq`, ascending order):
+// - Rejects cursors older than effective_cutoff_ms with RetentionExpiredGone (410 Gone).
+// - Enforces `m.epoch >= min_epoch` (member.joined_epoch) for forward secrecy and filters by
+//   `m.created_at_ms >= effective_cutoff_ms`.
+// - Uses LEFT JOIN recall_events for recall masking: recalled rows NEVER hydrate ciphertext
+//   or wrapped DEKs and emit only the signed tombstone; also LEFT JOINs reply targets to flag
+//   recalled/pruned parent messages.
+// - Fetches `safe_limit + 1` rows to compute `has_more`, then batch-loads ACTIVE media refs
+//   (`ref_id ASC`, preserving canonical signature order) and emoji reactions for live items.
 StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view chat_id,
                                                                 uint64_t after_chat_seq,
                                                                 int64_t effective_cutoff_ms,
@@ -1870,12 +2049,20 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page(std::string_view
   return StorageResult<SyncPageResult>::success(std::move(page));
 }
 
+// Five-step atomic InnoDB recall transaction (with full ROLLBACK on any failure):
+//   1. Insert signed recall tombstone into recall_events.
+//   2. Copy live ciphertext & wrapped DEKs (`is_recalled = 0`) into isolated messages_retained.
+//   3. Strip live ciphertext/DEKs (set NULL) and mark `is_recalled = 1` in messages.
+//   4. Transition ACTIVE chat_media_refs to RECALLED_RETAINED (blocks member downloads,
+//      protects audit blobs from CAS GC).
+//   5. Delete any pinned_messages entry so recalled items never linger in pin lists.
 StorageStatus MysqlTrackAStore::recall_message_atomic(const RecallEventRecord& r) {
-  // Four-step atomic InnoDB recall transaction:
+  // Five-step atomic InnoDB recall transaction:
   //   1. Insert signed tombstone into recall_events.
   //   2. Copy original ciphertext & wrapped DEKs into isolated messages_retained vault.
   //   3. Null out live ciphertext/DEKs and mark is_recalled=1 in messages.
   //   4. Mark ACTIVE chat_media_refs as RECALLED_RETAINED to block regular downloads while preserving audit blobs.
+  //   5. Remove any pinned_messages entry for the recalled message.
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_unlocked("START TRANSACTION"); !st.ok()) return st;
 
@@ -1926,6 +2113,7 @@ StorageStatus MysqlTrackAStore::recall_message_atomic(const RecallEventRecord& r
   return exec_unlocked("COMMIT");
 }
 
+// Upserts a message's pinned state (`pinned_flag = 1` or `0`) in pinned_messages.
 StorageStatus MysqlTrackAStore::set_pinned_flag(std::string_view chat_id,
                                                 std::string_view message_id,
                                                 std::string_view pinned_by,
@@ -1940,6 +2128,10 @@ StorageStatus MysqlTrackAStore::set_pinned_flag(std::string_view chat_id,
       ") ON DUPLICATE KEY UPDATE pinned_flag=VALUES(pinned_flag), pinned_at_ms=VALUES(pinned_at_ms)");
 }
 
+// Background retention sweep for a single chat in an InnoDB transaction:
+// - Short-circuits with 0 deletions if `chats.status = 'archived'` (soft-archive freeze).
+// - Marks expired ACTIVE media refs as PURGEABLE while leaving RECALLED_RETAINED untouched.
+// - Deletes expired non-recalled messages (`is_recalled = 0`), preserving recall tombstones.
 StorageResult<uint64_t> MysqlTrackAStore::prune_expired_messages(std::string_view chat_id,
                                                                  int64_t effective_cutoff_ms) {
   // Atomically mark expired ACTIVE media refs as PURGEABLE (preserving RECALLED_RETAINED
@@ -1981,6 +2173,9 @@ StorageResult<uint64_t> MysqlTrackAStore::prune_expired_messages(std::string_vie
   return StorageResult<uint64_t>::success(deleted);
 }
 
+// Admin-only audit-vault retention sweep in an InnoDB transaction: clears upload grace timers
+// on referenced blobs, transitions aged RECALLED_RETAINED media refs to PURGEABLE, and
+// deletes messages_retained rows strictly older than retained_before_ms.
 StorageResult<uint64_t> MysqlTrackAStore::prune_retained_messages_older_than(
     int64_t retained_before_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2016,6 +2211,8 @@ StorageResult<uint64_t> MysqlTrackAStore::prune_retained_messages_older_than(
   return StorageResult<uint64_t>::success(deleted);
 }
 
+// Reads an isolated recalled message from messages_retained for authorized offline audit
+// decryption; never exposed to regular client sync endpoints.
 StorageResult<RetainedMessageRecord> MysqlTrackAStore::fetch_retained_message(
     std::string_view chat_id,
     std::string_view message_id) {
@@ -2052,6 +2249,12 @@ StorageResult<RetainedMessageRecord> MysqlTrackAStore::fetch_retained_message(
   return StorageResult<RetainedMessageRecord>::success(std::move(r));
 }
 
+// ============================================================================
+// CAS Media Blobs, Reference Authorization & Garbage Collection
+// ============================================================================
+
+// Registers a content-addressed media blob by SHA-256; duplicate re-uploads monotonically
+// extend `gc_eligible_after_ms` via GREATEST without overwriting an existing uploader_user_id.
 StorageStatus MysqlTrackAStore::register_media_blob(const MediaBlobRecord& b) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) {
@@ -2075,6 +2278,8 @@ StorageStatus MysqlTrackAStore::register_media_blob(const MediaBlobRecord& b) {
       "  ELSE uploader_user_id END");
 }
 
+// Binds a registered CAS blob to a Track A message as an ACTIVE chat_media_refs entry and
+// clears `media_blobs.gc_eligible_after_ms` so future retention expiry unlocks timely GC.
 StorageStatus MysqlTrackAStore::attach_media_ref(std::string_view chat_id,
                                                  std::string_view message_id,
                                                  std::string_view sha256_hex,
@@ -2093,6 +2298,9 @@ StorageStatus MysqlTrackAStore::attach_media_ref(std::string_view chat_id,
   return st;
 }
 
+// Authorizes a member's media download in chat_id: prioritizes ACTIVE refs and newest epoch,
+// then rejects non-ACTIVE refs (Forbidden), pre-join epochs (`ref_epoch < min_epoch`, Forbidden),
+// and retention-expired refs (`ref_created < effective_cutoff_ms`, RetentionExpiredGone).
 StorageResult<MediaBlobRecord> MysqlTrackAStore::resolve_authorized_media_download(
     std::string_view chat_id,
     std::string_view sha256_hex,
@@ -2132,6 +2340,7 @@ StorageResult<MediaBlobRecord> MysqlTrackAStore::resolve_authorized_media_downlo
   return StorageResult<MediaBlobRecord>::success(std::move(b));
 }
 
+// Direct metadata lookup by SHA-256 in media_blobs (used for upload dedup and audit export).
 StorageResult<MediaBlobRecord> MysqlTrackAStore::find_media_blob(std::string_view sha256_hex) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) {
@@ -2162,6 +2371,8 @@ StorageResult<MediaBlobRecord> MysqlTrackAStore::find_media_blob(std::string_vie
   return StorageResult<MediaBlobRecord>::success(std::move(b));
 }
 
+// Resolves a media blob ONLY if referenced by at least one `users.avatar_sha256` row,
+// preventing arbitrary unreferenced or chat-private blob reads via the avatar endpoint.
 StorageResult<MediaBlobRecord> MysqlTrackAStore::find_avatar_media_blob(
     std::string_view sha256_hex) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2194,6 +2405,9 @@ StorageResult<MediaBlobRecord> MysqlTrackAStore::find_avatar_media_blob(
   return StorageResult<MediaBlobRecord>::success(std::move(b));
 }
 
+// Verifies whether principal_id may attach sha256_hex to a new message: allows the original
+// uploader, any active member of an active chat holding an ACTIVE ref at `r.epoch >= joined_epoch`
+// (zero-copy forwarding), or an unattributed legacy blob with zero prior chat_media_refs.
 StorageResult<bool> MysqlTrackAStore::can_principal_reference_media(
     std::string_view principal_id,
     std::string_view sha256_hex) {
@@ -2250,6 +2464,7 @@ StorageResult<bool> MysqlTrackAStore::can_principal_reference_media(
   return StorageResult<bool>::success(false);
 }
 
+// Sums stored media_blobs bytes attributed to uploader_user_id for per-user quota checks.
 StorageResult<uint64_t> MysqlTrackAStore::get_media_storage_usage_bytes(
     std::string_view uploader_user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2267,6 +2482,7 @@ StorageResult<uint64_t> MysqlTrackAStore::get_media_storage_usage_bytes(
   return StorageResult<uint64_t>::success(row ? field_u64(row, 0) : 0U);
 }
 
+// Sums total stored bytes across all media_blobs rows for server-wide storage cap checks.
 StorageResult<uint64_t> MysqlTrackAStore::get_total_media_storage_usage_bytes() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) {
@@ -2281,6 +2497,10 @@ StorageResult<uint64_t> MysqlTrackAStore::get_total_media_storage_usage_bytes() 
   return StorageResult<uint64_t>::success(row ? field_u64(row, 0) : 0U);
 }
 
+// Atomic CAS GC sweep in an InnoDB transaction: selects up to batch_limit blobs whose upload
+// grace window elapsed (`gc_eligible_after_ms IS NULL OR <= now_ms`) with ZERO ACTIVE /
+// RECALLED_RETAINED refs and ZERO `users.avatar_sha256` references, deletes PURGEABLE refs
+// and media_blobs rows, and returns the evicted records so caller can unlink disk files.
 StorageResult<std::vector<MediaBlobRecord>> MysqlTrackAStore::collect_and_delete_unreferenced_blobs(
     uint32_t batch_limit,
     int64_t now_ms) {
@@ -2332,6 +2552,11 @@ StorageResult<std::vector<MediaBlobRecord>> MysqlTrackAStore::collect_and_delete
   return StorageResult<std::vector<MediaBlobRecord>>::success(std::move(out));
 }
 
+// ============================================================================
+// Merkle Checkpoints & Tamper-Evident Audit Hash Chain
+// ============================================================================
+
+// Returns the highest-checkpoint_seq Merkle checkpoint for chat_id, or std::nullopt if none.
 StorageResult<std::optional<MerkleCheckpointRecord>> MysqlTrackAStore::latest_checkpoint(
     std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2361,6 +2586,7 @@ StorageResult<std::optional<MerkleCheckpointRecord>> MysqlTrackAStore::latest_ch
   return StorageResult<std::optional<MerkleCheckpointRecord>>::success(std::move(c));
 }
 
+// Appends a signed Merkle checkpoint row chaining prev_checkpoint_hash -> merkle_root.
 StorageStatus MysqlTrackAStore::append_checkpoint(const MerkleCheckpointRecord& c) {
   std::lock_guard<std::mutex> lock(mutex_);
   return exec_unlocked(
@@ -2375,6 +2601,8 @@ StorageStatus MysqlTrackAStore::append_checkpoint(const MerkleCheckpointRecord& 
       std::to_string(c.created_at_ms) + ")");
 }
 
+// Appends an immutable entry to audit_logs storing both prev_log_hash and entry_hash to
+// maintain the server's tamper-evident SHA-256 audit hash chain.
 StorageStatus MysqlTrackAStore::append_audit_log(const AuditLogRecord& a) {
   std::lock_guard<std::mutex> lock(mutex_);
   return exec_unlocked(
@@ -2390,6 +2618,8 @@ StorageStatus MysqlTrackAStore::append_audit_log(const AuditLogRecord& a) {
       std::to_string(a.created_at_ms) + ")");
 }
 
+// Lists audit_logs newest-first with deterministic `(created_at_ms DESC, audit_id DESC)`
+// tie-breaking so callers can inspect or reconstruct the tail of the audit hash chain.
 StorageResult<std::vector<AuditLogRecord>> MysqlTrackAStore::list_audit_logs(uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) return StorageResult<std::vector<AuditLogRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
@@ -2420,6 +2650,11 @@ StorageResult<std::vector<AuditLogRecord>> MysqlTrackAStore::list_audit_logs(uin
   return StorageResult<std::vector<AuditLogRecord>>::success(std::move(out));
 }
 
+// ============================================================================
+// Invite Tokens
+// ============================================================================
+
+// Persists a new registration invite token (only its SHA-256 digest is stored, never plaintext).
 StorageStatus MysqlTrackAStore::create_invite_token(const InviteTokenRecord& invite) {
   std::lock_guard<std::mutex> lock(mutex_);
   return exec_unlocked(
@@ -2436,6 +2671,9 @@ StorageStatus MysqlTrackAStore::create_invite_token(const InviteTokenRecord& inv
       std::to_string(invite.created_at_ms) + ")");
 }
 
+// Atomically consumes one use of an invite token via a single conditional InnoDB UPDATE
+// (`revoked_at_ms IS NULL`, `expires_at_ms > now_ms`, and `used_count < max_uses`) and fetches
+// the updated token record; returns AuthenticationFailed if invalid, expired, revoked, or exhausted.
 StorageResult<InviteTokenRecord> MysqlTrackAStore::consume_invite_token_atomic(
     std::string_view token_hash_sha256,
     int64_t now_ms) {
@@ -2482,6 +2720,7 @@ StorageResult<InviteTokenRecord> MysqlTrackAStore::consume_invite_token_atomic(
   return StorageResult<InviteTokenRecord>::success(std::move(rec));
 }
 
+// Lists invite token metadata newest-first up to limit for administrative management.
 StorageResult<std::vector<InviteTokenRecord>> MysqlTrackAStore::list_invite_tokens(uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) {
@@ -2514,6 +2753,7 @@ StorageResult<std::vector<InviteTokenRecord>> MysqlTrackAStore::list_invite_toke
   return StorageResult<std::vector<InviteTokenRecord>>::success(std::move(out));
 }
 
+// Revokes an invite token by stamping revoked_at_ms; returns NotFound if invite_id is unknown.
 StorageStatus MysqlTrackAStore::revoke_invite_token(std::string_view invite_id,
                                                     int64_t revoked_at_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2523,6 +2763,12 @@ StorageStatus MysqlTrackAStore::revoke_invite_token(std::string_view invite_id,
       "invite token not found");
 }
 
+// ============================================================================
+// User Profiles, Chat Governance, Moderation & Reactions
+// ============================================================================
+
+// Updates a user's mutable profile fields (display_name, avatar_sha256, bio, and active
+// GPG fingerprint/public-key summary); returns NotFound if user_id does not exist.
 StorageStatus MysqlTrackAStore::update_user_profile(std::string_view user_id,
                                                     std::string_view display_name,
                                                     std::string_view avatar_sha256,
@@ -2540,6 +2786,7 @@ StorageStatus MysqlTrackAStore::update_user_profile(std::string_view user_id,
       "user not found");
 }
 
+// Updates a user's direct-message admission policy (`dm_policy`); returns NotFound if missing.
 StorageStatus MysqlTrackAStore::set_user_dm_policy(std::string_view user_id,
                                                    std::string_view dm_policy) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2549,6 +2796,7 @@ StorageStatus MysqlTrackAStore::set_user_dm_policy(std::string_view user_id,
       "user not found");
 }
 
+// Updates a chat's display title; returns NotFound if chat_id does not exist.
 StorageStatus MysqlTrackAStore::rename_chat(std::string_view chat_id, std::string_view new_title) {
   std::lock_guard<std::mutex> lock(mutex_);
   return exec_update_expect_found_unlocked(
@@ -2557,6 +2805,9 @@ StorageStatus MysqlTrackAStore::rename_chat(std::string_view chat_id, std::strin
       "chat not found");
 }
 
+// Atomically transfers chat ownership in an InnoDB transaction: demotes from_owner_id (must be
+// active owner, else Forbidden) to admin and promotes active target to_user_id (else NotFound)
+// to owner, resetting both permission masks to role defaults.
 StorageStatus MysqlTrackAStore::transfer_chat_ownership_atomic(std::string_view chat_id,
                                                                std::string_view from_owner_id,
                                                                std::string_view to_user_id,
@@ -2588,6 +2839,7 @@ StorageStatus MysqlTrackAStore::transfer_chat_ownership_atomic(std::string_view 
   return exec_unlocked("COMMIT");
 }
 
+// Sets or clears (0) a member's speaking mute deadline (`muted_until_ms`); requires active membership.
 StorageStatus MysqlTrackAStore::set_member_muted_until(std::string_view chat_id,
                                                        std::string_view target_principal_id,
                                                        int64_t muted_until_ms,
@@ -2602,6 +2854,7 @@ StorageStatus MysqlTrackAStore::set_member_muted_until(std::string_view chat_id,
       "active chat member not found");
 }
 
+// Sets or clears a member's personal notification-mute deadline (`notifications_muted_until_ms`).
 StorageStatus MysqlTrackAStore::set_member_notifications_muted_until(
     std::string_view chat_id,
     std::string_view principal_id,
@@ -2618,6 +2871,7 @@ StorageStatus MysqlTrackAStore::set_member_notifications_muted_until(
       "active chat member not found");
 }
 
+// Updates a chat's per-sender slow-mode rate limit (`slow_mode_max_msgs_per_min`, 0 = disabled).
 StorageStatus MysqlTrackAStore::update_chat_slow_mode(std::string_view chat_id,
                                                       uint32_t max_msgs_per_min) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2630,6 +2884,8 @@ StorageStatus MysqlTrackAStore::update_chat_slow_mode(std::string_view chat_id,
       "chat not found");
 }
 
+// Applies per-chat policy overrides (retention, slow mode, @all limit, guest access, media
+// upload, member invite, and extensible extra_policy_json); returns NotFound if missing.
 StorageStatus MysqlTrackAStore::update_chat_policy(std::string_view chat_id,
                                                    const ChatPolicyRecord& policy) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2655,6 +2911,7 @@ StorageStatus MysqlTrackAStore::update_chat_policy(std::string_view chat_id,
   return exec_update_expect_found_unlocked(sql, "chat not found");
 }
 
+// Counts messages sent by sender_id in chat_id strictly after since_ms for slow-mode enforcement.
 StorageResult<uint32_t> MysqlTrackAStore::count_recent_messages_by_sender(
     std::string_view chat_id,
     std::string_view sender_id,
@@ -2676,6 +2933,7 @@ StorageResult<uint32_t> MysqlTrackAStore::count_recent_messages_by_sender(
   return StorageResult<uint32_t>::success(static_cast<uint32_t>(field_u64(row, 0)));
 }
 
+// Idempotently adds (ON DUPLICATE KEY UPDATE) or removes a principal's emoji reaction.
 StorageStatus MysqlTrackAStore::toggle_message_reaction(std::string_view chat_id,
                                                         std::string_view message_id,
                                                         std::string_view principal_id,
@@ -2696,6 +2954,11 @@ StorageStatus MysqlTrackAStore::toggle_message_reaction(std::string_view chat_id
                        " AND emoji=" + quote_str_unlocked(emoji));
 }
 
+// ============================================================================
+// User Blocks, Reverse Sync, Pinned Queries & Discovery
+// ============================================================================
+
+// Idempotently adds (`INSERT IGNORE`) or removes a directional block (`blocker -> blocked`).
 StorageStatus MysqlTrackAStore::set_user_block(std::string_view blocker_user_id,
                                                std::string_view blocked_user_id,
                                                bool block,
@@ -2712,6 +2975,7 @@ StorageStatus MysqlTrackAStore::set_user_block(std::string_view blocker_user_id,
                        " AND blocked_user_id=" + quote_str_unlocked(blocked_user_id));
 }
 
+// Returns true iff blocker_user_id currently blocks blocked_user_id.
 StorageResult<bool> MysqlTrackAStore::is_user_blocked(std::string_view blocker_user_id,
                                                       std::string_view blocked_user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2728,6 +2992,7 @@ StorageResult<bool> MysqlTrackAStore::is_user_blocked(std::string_view blocker_u
   return StorageResult<bool>::success(g.res && mysql_fetch_row(g.res) != nullptr);
 }
 
+// Lists all user IDs blocked by blocker_user_id ordered most-recently-blocked first.
 StorageResult<std::vector<std::string>> MysqlTrackAStore::list_blocked_users(
     std::string_view blocker_user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2750,6 +3015,11 @@ StorageResult<std::vector<std::string>> MysqlTrackAStore::list_blocked_users(
   return StorageResult<std::vector<std::string>>::success(std::move(out));
 }
 
+// Backward-paginated Track A history fetch (`chat_seq < before_chat_seq`):
+// - Enforces `m.created_at_ms >= effective_cutoff_ms` and `m.epoch >= min_epoch` (joined_epoch).
+// - Masks recalled rows identically to `fetch_sync_page` via LEFT JOIN recall_events.
+// - Queries DESC with `safe_limit + 1` to compute `has_more`, then reverses items into
+//   ascending chronological order and populates earliest/next sequence bounds.
 StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page_before(
     std::string_view chat_id,
     uint64_t before_chat_seq,
@@ -2845,6 +3115,8 @@ StorageResult<SyncPageResult> MysqlTrackAStore::fetch_sync_page_before(
   return StorageResult<SyncPageResult>::success(std::move(page));
 }
 
+// Lists pinned message IDs for chat_id newest-pinned-first, joining messages to exclude
+// recalled rows (`m.is_recalled = 0`) defensively.
 StorageResult<std::vector<std::string>> MysqlTrackAStore::list_pinned_message_ids(
     std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2869,6 +3141,8 @@ StorageResult<std::vector<std::string>> MysqlTrackAStore::list_pinned_message_id
   return StorageResult<std::vector<std::string>>::success(std::move(out));
 }
 
+// Counts unread non-recalled messages sent by others after last_read_seq within the retention
+// window that either set `mention_all = 1` or match the quoted principal_id via MySQL LOCATE().
 StorageResult<uint64_t> MysqlTrackAStore::count_unread_mentions(std::string_view chat_id,
                                                                 std::string_view principal_id,
                                                                 uint64_t last_read_seq,
@@ -2896,6 +3170,8 @@ StorageResult<uint64_t> MysqlTrackAStore::count_unread_mentions(std::string_view
   return StorageResult<uint64_t>::success(cnt);
 }
 
+// Case-insensitive substring search over active users' username and display_name (capped at 20),
+// escaping LIKE wildcards ('%', '_', and backslash) before quoting for MySQL LIKE evaluation.
 StorageResult<std::vector<UserRecord>> MysqlTrackAStore::search_users(std::string_view query,
                                                                       uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2935,6 +3211,8 @@ StorageResult<std::vector<UserRecord>> MysqlTrackAStore::search_users(std::strin
   return StorageResult<std::vector<UserRecord>>::success(std::move(out));
 }
 
+// Lists active `public_channel` chats with active member counts (capped at 50), optionally
+// filtered by case-insensitive title substring with escaped LIKE wildcards.
 StorageResult<std::vector<PublicChatSummaryRecord>> MysqlTrackAStore::list_public_chats(
     std::string_view query,
     uint32_t limit) {
@@ -2975,6 +3253,12 @@ StorageResult<std::vector<PublicChatSummaryRecord>> MysqlTrackAStore::list_publi
   return StorageResult<std::vector<PublicChatSummaryRecord>>::success(std::move(out));
 }
 
+// ============================================================================
+// Hosted User GPG Keys (Key Ring & Rotation Handover)
+// ============================================================================
+
+// Inserts or updates a user's hosted armored OpenPGP public key, lifecycle status, and
+// optional cryptographic rotation handover signature from a predecessor fingerprint.
 StorageStatus MysqlTrackAStore::upsert_user_gpg_key(const UserGpgKeyRecord& key) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::string ret_sql =
@@ -2998,6 +3282,7 @@ StorageStatus MysqlTrackAStore::upsert_user_gpg_key(const UserGpgKeyRecord& key)
   return exec_unlocked(sql);
 }
 
+// Lists all hosted GPG keys (active, retired, revoked) for user_id newest-first.
 StorageResult<std::vector<UserGpgKeyRecord>> MysqlTrackAStore::list_user_gpg_keys(
     std::string_view user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -3032,6 +3317,7 @@ StorageResult<std::vector<UserGpgKeyRecord>> MysqlTrackAStore::list_user_gpg_key
   return StorageResult<std::vector<UserGpgKeyRecord>>::success(std::move(out));
 }
 
+// Looks up a specific hosted GPG key by `(user_id, fingerprint)`; returns NotFound if absent.
 StorageResult<UserGpgKeyRecord> MysqlTrackAStore::find_user_gpg_key(
     std::string_view user_id,
     std::string_view fingerprint) {
@@ -3068,6 +3354,7 @@ StorageResult<UserGpgKeyRecord> MysqlTrackAStore::find_user_gpg_key(
   return StorageResult<UserGpgKeyRecord>::success(std::move(rec));
 }
 
+// Marks all currently `active` hosted GPG keys for user_id as `retired` prior to activating a replacement.
 StorageStatus MysqlTrackAStore::retire_active_user_gpg_keys(std::string_view user_id,
                                                             int64_t retired_at_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -3076,6 +3363,8 @@ StorageStatus MysqlTrackAStore::retire_active_user_gpg_keys(std::string_view use
       " WHERE user_id=" + quote_str_unlocked(user_id) + " AND status='active'");
 }
 
+// Transitions a single hosted GPG key's lifecycle status (`revoked`, `retired`, or reactivated)
+// while stamping or clearing the corresponding lifecycle timestamps; returns NotFound if missing.
 StorageStatus MysqlTrackAStore::update_user_gpg_key_status(std::string_view user_id,
                                                            std::string_view fingerprint,
                                                            std::string_view status,

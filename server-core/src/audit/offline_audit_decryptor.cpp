@@ -16,9 +16,13 @@ namespace teleneko::server::audit {
 
 namespace {
 
+/// Validates fixed-size 24-byte XChaCha20-Poly1305 nonces and maps a persisted
+/// `RetainedMessageRecord` into the cryptographic `DualKeyEnvelope` + AAD context
+/// (`chat_id`, `message_id`, `epoch`, `audit_key_version`) required for AEAD verification.
 bool build_envelope_and_context(const storage::RetainedMessageRecord& retained,
                                 shared::crypto::DualKeyEnvelope* env_out,
                                 shared::crypto::DualKeyEnvelopeContext* ctx_out) {
+  // Reject malformed or truncated records before touching libsodium AEAD primitives.
   if (retained.content_nonce.size() != 24 || retained.group_wrap_nonce.size() != 24) {
     return false;
   }
@@ -31,6 +35,8 @@ bool build_envelope_and_context(const storage::RetainedMessageRecord& retained,
   env_out->wrapped_dek_audit = retained.wrapped_dek_audit;
   env_out->audit_key_version = retained.audit_key_version;
 
+  // Bind the envelope decryption to the exact storage coordinates via AAD so envelopes
+  // cannot be transplanted across chats, epochs, or message IDs without detection.
   ctx_out->chat_id = retained.chat_id;
   ctx_out->message_id = retained.message_id;
   ctx_out->epoch = retained.epoch;
@@ -48,6 +54,7 @@ std::optional<shared::crypto::SecureByteBuffer> decrypt_retained_message_offline
   if (!build_envelope_and_context(retained, &env, &ctx)) {
     return std::nullopt;
   }
+  // Single / AnyOfN unwrapping; intentionally fails closed on AllOfN envelopes.
   return shared::crypto::open_dual_key_envelope_for_audit(ctx, env, tak_x25519_secret_key);
 }
 
@@ -59,6 +66,7 @@ std::optional<shared::crypto::AuditDecryptedShare> decrypt_retained_audit_share_
   if (!build_envelope_and_context(retained, &env, &ctx)) {
     return std::nullopt;
   }
+  // Air-gapped per-auditor step: unwraps only the slot matching `tak_x25519_secret_key`.
   return shared::crypto::decrypt_audit_dek_share_offline(ctx, env, tak_x25519_secret_key);
 }
 
@@ -70,6 +78,7 @@ std::optional<shared::crypto::SecureByteBuffer> decrypt_retained_message_from_sh
   if (!build_envelope_and_context(retained, &env, &ctx)) {
     return std::nullopt;
   }
+  // Combines all collected XOR shares (AllOfN) or a single share (Single/AnyOfN) to open payload.
   return shared::crypto::open_dual_key_envelope_from_audit_shares(ctx, env, shares);
 }
 
@@ -81,6 +90,7 @@ std::optional<shared::crypto::SecureByteBuffer> decrypt_retained_message_multi_o
   if (!build_envelope_and_context(retained, &env, &ctx)) {
     return std::nullopt;
   }
+  // Unified convenience path supporting Single, AnyOfN, and AllOfN given the participating keys.
   return shared::crypto::open_dual_key_envelope_for_multi_audit(ctx, env, auditor_secret_keys);
 }
 

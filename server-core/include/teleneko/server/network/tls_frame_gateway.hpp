@@ -2,10 +2,18 @@
  * @file tls_frame_gateway.hpp
  * @brief Standalone Asio C++20 coroutine TLS 1.3 binary frame gateway.
  *
- * Accepts TLS 1.3 client connections, enforces mandatory initial authentication
- * (registered user login or Track A guest lease), registers live Track B device
- * push callbacks serialized via per-connection strands, and delegates decoded
- * frames to `TrackIsolationRouter`.
+ * Architectural role:
+ *   Primary binary protocol ingress for `teleneko-server` (`teleneko_server_network`).
+ *   Accepts TLS 1.3-only client connections (no session tickets/resumption), enforces
+ *   per-IP and global connection caps plus auth/idle deadlines, offloads CPU-intensive
+ *   Argon2id login/registration onto a bounded `asio::thread_pool` so I/O stays
+ *   responsive, registers live Track B device push callbacks serialized on per-session
+ *   strands, and dispatches decoded frames through `TrackIsolationRouter`.
+ *
+ * Thread-safety:
+ *   `start()` and `stop()` must be coordinated with the `asio::io_context` lifecycle.
+ *   `active_connection_count()` is lock-free (`std::atomic`). `invalidate_sessions()`
+ *   is thread-safe and may be invoked from the control-plane HTTP admin handler (`BD-1`).
  */
 #pragma once
 
@@ -63,7 +71,7 @@ asio::ssl::context create_tls13_server_context(const TlsGatewayConfig& cfg);
  * - Live Track B device registration with per-connection `asio::strand` serialization
  *   for async push delivery (preventing concurrent `async_write` interleaving).
  * - Dual-track frame dispatch via `TrackIsolationRouter`.
- * - Graceful `stop()` that triggers `RamOnlyFrameForwarder::shutdown_and_wipe()` to
+ * - Graceful `stop()` that triggers `RamOnlyFrameForwarder::broadcast_shutdown_wipe()` to
  *   broadcast `TrackBShutdownWipe` and zeroize RAM-only Track B state.
  */
 class TlsFrameGateway {

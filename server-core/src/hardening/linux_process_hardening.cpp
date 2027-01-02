@@ -1,6 +1,11 @@
 /**
  * @file linux_process_hardening.cpp
- * @brief Linux syscall implementation for core-dump disabling, `PR_SET_DUMPABLE=0`, and `mlock`.
+ * @brief Linux syscall implementation for core-dump disabling, `PR_SET_DUMPABLE=0`,
+ *        `PR_SET_NO_NEW_PRIVS=1`, and best-effort `mlock`/`mlockall`.
+ *
+ * All functions are `noexcept` and accumulate human-readable `errno` diagnostics
+ * without throwing so daemon startup can decide whether to fail closed or continue
+ * in unhardened development mode.
  */
 #include "teleneko/server/hardening/linux_process_hardening.hpp"
 
@@ -62,9 +67,11 @@ ProcessHardeningResult apply_linux_process_hardening(bool request_mlock) noexcep
 }
 
 bool try_lock_memory_region(const void* ptr, size_t len) noexcept {
+  // Guard against null or zero-length ranges before invoking the kernel syscall.
   if (ptr == nullptr || len == 0) {
     return false;
   }
+  // Pin the virtual memory pages backing `[ptr, ptr + len)` in physical RAM.
   return mlock(ptr, len) == 0;
 }
 
@@ -72,6 +79,7 @@ void unlock_memory_region(const void* ptr, size_t len) noexcept {
   if (ptr == nullptr || len == 0) {
     return;
   }
+  // Best-effort unlock; callers must already have securely zeroized the buffer first.
   (void)munlock(ptr, len);
 }
 

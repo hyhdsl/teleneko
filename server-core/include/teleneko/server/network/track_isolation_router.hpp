@@ -2,8 +2,17 @@
  * @file track_isolation_router.hpp
  * @brief Central dual-track isolation gate for decoded binary protocol frames.
  *
- * Enforces strict separation between Control, Track A (auditable persistent chat),
- * and Track B (RAM-only secret chat) frames before any service handler is invoked.
+ * Architectural role:
+ *   The single routing boundary inside `teleneko_server_network` that sees both
+ *   Track A (`TrackAChatService`, `CasMediaStorage`) and Track B
+ *   (`RamOnlyFrameForwarder`). Enforces strict track-to-opcode validation, guest
+ *   exclusion from Track B, and zero cross-track fallback before invoking any
+ *   service handler.
+ *
+ * Thread-safety:
+ *   All callback setters (`set_*`) must be invoked during startup before the
+ *   gateway starts dispatching frames. Once configured, `dispatch()` is re-entrant
+ *   and delegates synchronization to the underlying thread-safe services and callbacks.
  */
 #pragma once
 
@@ -39,9 +48,9 @@ struct RoutedFrameResponse {
  * Security & Isolation Invariants:
  * - Validates that `header.track` and `header.msg_type` belong to the exact same
  *   protocol track; any cross-track mismatch is rejected immediately with
- *   `ProtocolErrorCode::CrossTrackViolation`.
+ *   `ProtocolErrorCode::TrackViolation`.
  * - Rejects any Track B frame originating from a guest principal (`is_guest == true`)
- *   with `ProtocolErrorCode::GuestTrackBForbidden`.
+ *   with `ProtocolErrorCode::TrackBGuestForbidden`.
  * - Routes Track A frames exclusively to `TrackAChatService` / `CasMediaStorage` and
  *   Track B frames exclusively to `RamOnlyFrameForwarder` so Track B payloads can
  *   never reach persistent storage.
@@ -137,6 +146,7 @@ class TrackIsolationRouter {
    * @param code        Protocol error code to report to the client.
    * @param message     Human-readable diagnostic (must never leak Track B metadata).
    * @param disconnect  If true, instructs the gateway to close the connection after sending.
+   * @param request_id  Optional client correlation ID copied from the triggering request header.
    * @return Populated `RoutedFrameResponse`.
    */
   static RoutedFrameResponse make_error(shared::protocol::ProtocolErrorCode code,
