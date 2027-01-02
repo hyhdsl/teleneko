@@ -24,6 +24,7 @@
 #include <sys/time.h>
 #endif
 
+#include "teleneko/client/network/proxy_tunnel_dialer.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 
 namespace teleneko::client::network {
@@ -179,6 +180,7 @@ TlsBinaryClient::TlsBinaryClient(const TlsClientConfig& cfg)
     : ssl_ctx_(create_tls13_client_context(cfg)),
       verify_peer_(cfg.verify_peer),
       pinned_server_spki_sha256s_(cfg.effective_pinned_spki_sha256s()),
+      proxy_url_(cfg.proxy_url),
       connect_timeout_sec_(cfg.connect_timeout_sec),
       io_timeout_sec_(cfg.io_timeout_sec) {}
 
@@ -214,6 +216,7 @@ bool TlsBinaryClient::connect(std::string_view host, uint16_t port, std::string*
     asio::ip::tcp::resolver resolver(io_ctx_);
     asio::steady_timer deadline(io_ctx_);
     asio::error_code final_ec;
+    std::string connect_err_detail;
     bool timed_out = false;
     bool completed = false;
 
@@ -228,34 +231,22 @@ bool TlsBinaryClient::connect(std::string_view host, uint16_t port, std::string*
       });
     }
 
-    resolver.async_resolve(
-        host_str, std::to_string(port),
-        [&](const asio::error_code& res_ec,
-            const asio::ip::tcp::resolver::results_type& endpoints) {
-          if (res_ec) {
-            final_ec = res_ec;
+    async_connect_tcp_or_proxy(
+        stream_->next_layer(), resolver, host_str, port, proxy_url_,
+        [&](const asio::error_code& conn_ec, const std::string& detail) {
+          if (conn_ec) {
+            final_ec = conn_ec;
+            connect_err_detail = detail;
             completed = true;
             deadline.cancel();
             return;
           }
-          asio::async_connect(
-              stream_->lowest_layer(), endpoints,
-              [&](const asio::error_code& conn_ec, const asio::ip::tcp::endpoint&) {
-                if (conn_ec) {
-                  final_ec = conn_ec;
-                  completed = true;
-                  deadline.cancel();
-                  return;
-                }
-                asio::error_code nodelay_ec;
-                stream_->lowest_layer().set_option(asio::ip::tcp::no_delay(true), nodelay_ec);
-                stream_->async_handshake(asio::ssl::stream_base::client,
-                                         [&](const asio::error_code& hs_ec) {
-                                           final_ec = hs_ec;
-                                           completed = true;
-                                           deadline.cancel();
-                                         });
-              });
+          stream_->async_handshake(asio::ssl::stream_base::client,
+                                   [&](const asio::error_code& hs_ec) {
+                                     final_ec = hs_ec;
+                                     completed = true;
+                                     deadline.cancel();
+                                   });
         });
 
     io_ctx_.run();
@@ -263,6 +254,9 @@ bool TlsBinaryClient::connect(std::string_view host, uint16_t port, std::string*
       throw std::runtime_error("TLS connect/handshake timed out");
     }
     if (!completed || final_ec) {
+      if (!connect_err_detail.empty()) {
+        throw std::runtime_error(connect_err_detail);
+      }
       throw std::runtime_error(final_ec ? final_ec.message() : "TLS connect failed");
     }
 

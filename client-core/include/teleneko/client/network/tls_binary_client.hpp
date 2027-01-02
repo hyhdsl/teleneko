@@ -34,6 +34,7 @@ struct TlsClientConfig {
   bool verify_peer = true;                      ///< Whether to enforce server certificate chain verification.
   std::string pinned_server_spki_sha256;        ///< Legacy single 64-hex SHA-256 leaf cert SPKI pin.
   std::vector<std::string> pinned_server_spki_sha256s; ///< Multi-SPKI TLS pin set (`[primary, backup, ...]`, `KEY-6`).
+  std::string proxy_url;                        ///< Optional outbound proxy (`socks5h://`, `socks5://`, or `http://`).
   uint32_t connect_timeout_sec = 10;            ///< Max seconds for DNS resolve + TCP connect + TLS handshake (0 = none).
   uint32_t io_timeout_sec = 0;                  ///< Optional sync socket read/write timeout in seconds (0 = blocking).
 
@@ -190,6 +191,7 @@ class TlsBinaryClient {
   std::mutex write_mutex_;                                           ///< Serializes concurrent send_frame() calls.
   bool verify_peer_ = true;                                          ///< Enables strict peer cert & hostname/IP verification.
   std::vector<std::string> pinned_server_spki_sha256s_;              ///< Optional 64-hex SHA-256 leaf cert SPKI pin set (`KEY-6`).
+  std::string proxy_url_;                                            ///< Optional outbound proxy URL (`socks5h://` / `http://`).
   uint32_t connect_timeout_sec_ = 10;                                ///< Timeout for connect + TLS handshake in seconds.
   uint32_t io_timeout_sec_ = 0;                                      ///< Optional socket read/write timeout in seconds.
   std::atomic<bool> connected_{false};                               ///< Thread-safe connection liveness flag.

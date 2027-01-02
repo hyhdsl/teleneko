@@ -1,0 +1,82 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "teleneko-socks-in",
+      "listen": "127.0.0.1",
+      "port": 10808,
+      "protocol": "socks",
+      "settings": {
+        "auth": "password",
+        "accounts": [
+          {
+            "user": "<REPLACE_WITH_LOCAL_SOCKS_USER>",
+            "pass": "<REPLACE_WITH_LOCAL_SOCKS_PASSWORD>"
+          }
+        ],
+        "udp": false
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "blocked",
+      "protocol": "blackhole",
+      "settings": {}
+    },
+    {
+      "tag": "vless-reality-out",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "<REPLACE_WITH_PUBLIC_REALITY_SERVER_IP_OR_HOST>",
+            "port": 443,
+            "users": [
+              {
+                "id": "<REPLACE_WITH_UUID_FROM_XRAY_UUID>",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "serverName": "<REPLACE_WITH_FALLBACK_TLS13_DOMAIN>",
+          "publicKey": "<REPLACE_WITH_X25519_PUBLIC_KEY_FROM_XRAY_X25519>",
+          "shortId": "<REPLACE_WITH_HEX_SHORT_ID>",
+          "spiderX": "/"
+        }
+      }
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": [
+          "teleneko-socks-in"
+        ],
+        "ip": [
+          "127.0.0.1/32"
+        ],
+        "port": "7443",
+        "network": "tcp",
+        "outboundTag": "vless-reality-out"
+      },
+      {
+        "type": "field",
+        "network": "tcp,udp",
+        "outboundTag": "blocked"
+      }
+    ]
+  }
+}

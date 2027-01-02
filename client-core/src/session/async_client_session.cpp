@@ -12,6 +12,7 @@
 #include <chrono>
 
 #include "control_frames.pb.h"
+#include "teleneko/client/network/proxy_tunnel_dialer.hpp"
 
 namespace teleneko::client::session {
 
@@ -241,54 +242,43 @@ void AsyncClientSession::begin_connect() {
     });
   }
 
-  resolver_.async_resolve(
-      cfg_.host, std::to_string(cfg_.port),
-      [this, s](const asio::error_code& ec,
-                const asio::ip::tcp::resolver::results_type& endpoints) {
-        if (stop_requested_.load(std::memory_order_acquire) || stream_.get() != s.get()) return;
-        if (ec) {
-          handle_transport_error("DNS resolve failed: " + ec.message());
+  network::async_connect_tcp_or_proxy(
+      s->next_layer(), resolver_, cfg_.host, cfg_.port, cfg_.tls.proxy_url,
+      [this, s](const asio::error_code& conn_ec, const std::string& err_detail) {
+        if (stop_requested_.load(std::memory_order_acquire) || stream_.get() != s.get()) {
           return;
         }
-        asio::async_connect(
-            s->lowest_layer(), endpoints,
-            [this, s](const asio::error_code& conn_ec, const asio::ip::tcp::endpoint&) {
-              if (stop_requested_.load(std::memory_order_acquire) || stream_.get() != s.get()) {
+        if (conn_ec) {
+          handle_transport_error(
+              err_detail.empty() ? ("TCP connect failed: " + conn_ec.message()) : err_detail);
+          return;
+        }
+        s->async_handshake(
+            asio::ssl::stream_base::client,
+            [this, s](const asio::error_code& hs_ec) {
+              if (stop_requested_.load(std::memory_order_acquire) ||
+                  stream_.get() != s.get()) {
                 return;
               }
-              if (conn_ec) {
-                handle_transport_error("TCP connect failed: " + conn_ec.message());
+              connect_timer_.cancel();
+              if (hs_ec) {
+                handle_transport_error("TLS 1.3 handshake failed: " + hs_ec.message());
                 return;
               }
-              asio::error_code nodelay_ec;
-              s->lowest_layer().set_option(asio::ip::tcp::no_delay(true), nodelay_ec);
-              s->async_handshake(
-                  asio::ssl::stream_base::client,
-                  [this, s](const asio::error_code& hs_ec) {
-                    if (stop_requested_.load(std::memory_order_acquire) ||
-                        stream_.get() != s.get()) {
-                      return;
-                    }
-                    connect_timer_.cancel();
-                    if (hs_ec) {
-                      handle_transport_error("TLS 1.3 handshake failed: " + hs_ec.message());
-                      return;
-                    }
-                    const auto effective_pins = cfg_.tls.effective_pinned_spki_sha256s();
-                    if (!effective_pins.empty()) {
-                      std::string pin_err;
-                      if (!network::verify_peer_spki_sha256_any(
-                              s->native_handle(), effective_pins, &pin_err)) {
-                        handle_transport_error(pin_err);
-                        return;
-                      }
-                    }
-                    reconnect_attempt_ = 0;
-                    connected_.store(true, std::memory_order_release);
-                    emit_event(EvtConnected{cfg_.host, cfg_.port});
-                    arm_heartbeat_timer();
-                    start_read_header();
-                  });
+              const auto effective_pins = cfg_.tls.effective_pinned_spki_sha256s();
+              if (!effective_pins.empty()) {
+                std::string pin_err;
+                if (!network::verify_peer_spki_sha256_any(
+                        s->native_handle(), effective_pins, &pin_err)) {
+                  handle_transport_error(pin_err);
+                  return;
+                }
+              }
+              reconnect_attempt_ = 0;
+              connected_.store(true, std::memory_order_release);
+              emit_event(EvtConnected{cfg_.host, cfg_.port});
+              arm_heartbeat_timer();
+              start_read_header();
             });
       });
 }
