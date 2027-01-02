@@ -42,6 +42,7 @@ Because this is an open-source, community-maintained project:
 - **Standardized Cryptographic Libraries**: All cryptographic primitives are delegated to OpenSSL 3.x and libsodium (`X25519`, `Ed25519`, `XChaCha20-Poly1305`, `AES-256-GCM`, `Argon2id`, `SHA-256`, `HMAC-SHA256`, `TLS 1.3`).
 - **Tamper-Evident Governance**: Canonical domain-separated signing, chained Merkle checkpoints, hash-chained `audit_logs`, client-side TOFU pinning, and optional external append-only audit anchoring.
 - **Physically Separated Key Backups**: Database/CAS backups exclude private keys; server key material is exported and restored exclusively via authenticated encrypted key containers (`TKB1`).
+- **Continuous Automated Verification**: Every change is gated by multi-compiler `-Werror` builds, memory/thread sanitizers (`ASan`/`UBSan`/`LSan`/`TSan`), `clang-tidy` static analysis, `libFuzzer` harnesses across untrusted protocol and parser surfaces, black-box TLS 1.3 verification, and always-on **Gitleaks** repository secret scanning ([.gitleaks.toml](.gitleaks.toml)).
 
 ### Production Hardening Guidance
 

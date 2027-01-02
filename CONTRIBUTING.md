@@ -21,9 +21,9 @@ As noted in [AI_DISCLOSURE.md](AI_DISCLOSURE.md), this repository itself is heav
 
 All pull requests are checked automatically by CI. Please adhere to the following standards:
 
-- **Language & Sanitization**: All source code, headers, comments, tests, commit messages, and documentation in this repository must be **English-only** and free of personal paths, credentials, internal hostnames, or private notes.
+- **Language, Sanitization & Secret Scanning**: All source code, headers, comments, tests, commit messages, and documentation in this repository must be **English-only** and free of personal paths, credentials, internal hostnames, or private notes. **Gitleaks** secret scanning ([.gitleaks.toml](.gitleaks.toml)) runs automatically across full Git history and the working tree on every push and pull request—never commit real tokens, passwords, or private keys (including inside `tests/`).
 - **Explicit File Naming**: Name files after their concrete domain responsibility. Generic filenames (`utils.*`, `util.*`, `manager.*`, `helper.*`, `helpers.*`, `common.*`) are rejected by CI.
-- **Strict C++20 Compilation**: Maintain zero warnings under `-DTELENEKO_WERROR=ON` across Linux (GCC) and Windows (MSYS2 UCRT64).
+- **Strict C++20 Compilation & Static Analysis**: Maintain zero warnings under `-DTELENEKO_WERROR=ON` across Linux (**GCC** and **Clang**) and Windows (**MSYS2 UCRT64**), and keep all translation units clean under [.clang-tidy](.clang-tidy).
 - **Formatting**: Format C++ code with `.clang-format` before committing.
 - **Architectural Boundaries**:
   - Keep **Track A** (`c_*`) and **Track B** (`s_*`) strictly isolated; never persist Track B messages, keys, or metadata to disk or database tables.
@@ -53,11 +53,24 @@ All pull requests are checked automatically by CI. Please adhere to the followin
    cmake --preset linux-gcc-tsan
    cmake --build --preset linux-gcc-tsan --parallel
    ctest --preset linux-gcc-tsan --output-on-failure
+
+   # Clang Release, clang-tidy static analysis, and libFuzzer smoke harnesses
+   cmake --preset linux-clang-release
+   cmake --build --preset linux-clang-release --parallel
+   ctest --preset linux-clang-release --output-on-failure
+   python3 scripts/run_l1_clang_tidy.py --build-dir build/linux-clang-release
+
+   cmake --preset linux-clang-fuzz
+   cmake --build --preset linux-clang-fuzz --parallel
+   python3 scripts/run_l2_fuzz_smoke.py --build-dir build/linux-clang-fuzz
    ```
    On Windows, verify client builds and tests with `win-ucrt64-debug` and `win-ucrt64-release`.
 3. **Clean Commits**: Keep commits logically scoped and descriptive (Conventional Commits style such as `feat(server): ...`, `fix(client): ...`, `docs: ...`, `test: ...` is recommended).
 4. **Open a Pull Request**: Target `main`, describe the motivation, behavioral changes, testing performed, and AI-assistance disclosure.
-5. **CI & Review**: Ensure all required GitHub Actions checks (hygiene, Linux Release + Live MySQL 8.0, Debian 12 Release, ASan+UBSan, TSan, and Windows MSYS2 UCRT64 Debug/Release) pass and resolve review conversations.
+5. **CI & Review**: Ensure all required GitHub Actions checks pass and resolve review conversations:
+   - Always-on gates (even on documentation-only pull requests): **Repository Hygiene & Naming Gate** and **Secret Scanning (Gitleaks)**.
+   - Full C++ verification gates: **Linux Release + Live MySQL 8.0 + GnuPG**, **Debian 12 Release**, **ASan + UBSan**, **ThreadSanitizer**, **Linux Clang + `clang-tidy` + `libFuzzer`**, and **Windows MSYS2 UCRT64 (Debug & Release)**.
+   - **Smart Path Filtering**: Pull requests that only touch documentation or static assets (such as `.md`, `.pdf`, `.docx`, images, or license files) automatically skip heavy C++ compilation jobs via job-level conditions while remaining compatible with branch protection. Similarly, Linux-server-only changes skip Windows client builds.
 
 ---
 

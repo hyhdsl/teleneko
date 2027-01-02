@@ -1,7 +1,7 @@
 # 🐾 teleneko
 
 > [!WARNING]
-> **AI-Authored Project**: This repository is primarily built and maintained by AI coding agents with minimal human intervention. Please read [AI_DISCLOSURE.md](AI_DISCLOSURE.md) and the [Disclaimer](#-disclaimer) below before using or deploying this software in production.
+> **AI-Authored Project**: This repository is primarily built and maintained by AI coding agents with minimal human intervention. Please read [AI_DISCLOSURE.md](AI_DISCLOSURE.md) and [DISCLAIMER.md](DISCLAIMER.md) before using or deploying this software in production.
 
 > A modern **C++20** single-tenant, multi-user, **dual-track encrypted chat system** engineered for strict track isolation, runtime-blind auditing, and zero-trace ephemeral conversations.
 
@@ -39,6 +39,7 @@ Most chat platforms force a binary choice between **organizational governance** 
 
 ## 🧩 Monorepo Components
 
+- **`/proto`** — Protobuf wire protocol definitions shared across server and client endpoints.
 - **`/shared`** — Prefixed UUIDv7 identity & RBAC masks, 16-byte binary frame codec, deterministic canonical signing serializer, dual-key envelope, Merkle hash tree, TOTP 2FA, GPG verification helpers, and CAS path derivation.
 - **`/server-core`** — Async TLS 1.3 binary gateway (`teleneko-server`), strict track isolation router, Track A storage & policy engine (SQLite3 & MySQL 8), Track B RAM-only relay, Review API, maintenance runner, and MCP adapter.
 - **`/server-cli`** — Interactive (`teleneko> `) and one-shot administrative CLI (`init`, `user`, `device`, `chat`, `guest`, `invite`, `policy`, `audit`, `backup`, `restore`, `prune`, `doctor`, `keys`).
@@ -58,18 +59,25 @@ Most chat platforms force a binary choice between **organizational governance** 
 Build and test presets are defined in [CMakePresets.json](CMakePresets.json) with strict `-DTELENEKO_WERROR=ON` enforcement:
 
 ```bash
-# Linux (Release)
+# Linux (GCC Release)
 cmake --preset linux-gcc-release
 cmake --build --preset linux-gcc-release --parallel
 ctest --preset linux-gcc-release --output-on-failure
 
-# Linux (Sanitizers: ASan + UBSan + LSan, or TSan)
+# Linux (Sanitizers: ASan + UBSan + LSan, or TSan via linux-gcc-tsan)
 cmake --preset linux-gcc-asan
 cmake --build --preset linux-gcc-asan --parallel
 ctest --preset linux-gcc-asan --output-on-failure
+
+# Linux (Clang Release, clang-tidy, and libFuzzer presets)
+cmake --preset linux-clang-release
+cmake --build --preset linux-clang-release --parallel
+ctest --preset linux-clang-release --output-on-failure
 ```
 
 On Windows, configure and test the client targets using the MSYS2 UCRT64 presets (`win-ucrt64-debug`, `win-ucrt64-release`). See [deploy/config/server.toml.example](deploy/config/server.toml.example) and `teleneko-server --help` / `--check-config` for server configuration and file-based secret loading.
+
+Continuous integration enforces repository hygiene, automated secret scanning ([.gitleaks.toml](.gitleaks.toml)), multi-compiler `-Werror` builds (GCC, Clang, and Windows MSYS2 UCRT64), live MySQL 8.0 integration tests, sanitizers (`ASan`/`UBSan`/`TSan`), `clang-tidy` static analysis, and `libFuzzer` protocol fuzzing.
 
 ---
 
