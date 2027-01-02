@@ -13,8 +13,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes-gate:
+    name: Windows CI Path Filter
+    runs-on: ubuntu-24.04
+    outputs:
+      windows_changed: ${{ steps.changes.outputs.windows_changed }}
+      reason: ${{ steps.changes.outputs.reason }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed paths for Windows CI filtering
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            HEAD_SHA="HEAD"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            BASE_SHA="${{ github.event.before }}"
+            HEAD_SHA="${{ github.sha }}"
+          else
+            BASE_SHA=""
+            HEAD_SHA="HEAD"
+          fi
+          python3 scripts/ci_detect_changes.py \
+            --event "${{ github.event_name }}" \
+            --base "${BASE_SHA}" \
+            --head "${HEAD_SHA}" \
+            --github-output "${GITHUB_OUTPUT}"
+
   build-and-test-windows:
     name: Windows MSYS2 UCRT64 (${{ matrix.preset }})
+    needs: changes-gate
+    if: needs.changes-gate.outputs.windows_changed == 'true'
     runs-on: windows-latest
     strategy:
       fail-fast: false

@@ -1,0 +1,22 @@
+# Gitleaks configuration for teleneko
+# Extends the upstream default secret-detection ruleset and allowlists ONLY
+# verified synthetic test fixtures and local build-artifact directories.
+
+title = "teleneko gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Ignore local untracked CMake build and ccache output directories during dir scans"
+paths = [
+  '''(^|/)build/''',
+  '''(^|/)\.ccache/''',
+]
+
+[[allowlists]]
+description = "Allow synthetic sequential 40-hex placeholder OpenPGP fingerprint (0123456789ABCDEF...) without skipping tests/"
+regexTarget = "secret"
+regexes = [
+  '''^0123456789ABCDEF0123456789ABCDEF01234567$''',
+]
