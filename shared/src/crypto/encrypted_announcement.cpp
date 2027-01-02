@@ -6,7 +6,6 @@
 #include "teleneko/shared/crypto/encrypted_announcement.hpp"
 
 #include <limits>
-#include <nlohmann/json.hpp>
 
 #include "teleneko/shared/crypto/aead_cipher.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
@@ -48,6 +47,30 @@ bool read_str16(std::span<const uint8_t> in, size_t& off, std::string& out) {
   if (off + 2U > in.size()) return false;
   const size_t len = (static_cast<size_t>(in[off]) << 8U) | static_cast<size_t>(in[off + 1U]);
   off += 2U;
+  if (off + len > in.size()) return false;
+  out.assign(reinterpret_cast<const char*>(in.data() + off), len);
+  off += len;
+  return true;
+}
+
+bool write_str32(std::vector<uint8_t>& out, std::string_view s) {
+  if (s.size() > std::numeric_limits<uint32_t>::max()) return false;
+  const uint32_t len = static_cast<uint32_t>(s.size());
+  out.push_back(static_cast<uint8_t>((len >> 24U) & 0xFFU));
+  out.push_back(static_cast<uint8_t>((len >> 16U) & 0xFFU));
+  out.push_back(static_cast<uint8_t>((len >> 8U) & 0xFFU));
+  out.push_back(static_cast<uint8_t>(len & 0xFFU));
+  out.insert(out.end(), s.begin(), s.end());
+  return true;
+}
+
+bool read_str32(std::span<const uint8_t> in, size_t& off, std::string& out) {
+  if (off + 4U > in.size()) return false;
+  const size_t len = (static_cast<size_t>(in[off]) << 24U) |
+                     (static_cast<size_t>(in[off + 1U]) << 16U) |
+                     (static_cast<size_t>(in[off + 2U]) << 8U) |
+                     static_cast<size_t>(in[off + 3U]);
+  off += 4U;
   if (off + len > in.size()) return false;
   out.assign(reinterpret_cast<const char*>(in.data() + off), len);
   off += len;
@@ -107,20 +130,28 @@ std::optional<SealedAnnouncement> EncryptedAnnouncementCodec::seal(
     return std::nullopt;
   }
 
-  nlohmann::json inner = {{"body", std::string(body)}};
-  if (gpg_signature.has_value()) {
-    inner["gpg_fpr"] = gpg_signature->key_fingerprint;
-    inner["gpg_sig"] = gpg_signature->armored_signature;
+  std::vector<uint8_t> inner_bytes;
+  inner_bytes.reserve(5U + body.size() +
+                      (gpg_signature.has_value()
+                           ? (6U + gpg_signature->key_fingerprint.size() +
+                              gpg_signature->armored_signature.size())
+                           : 0U));
+  if (!write_str32(inner_bytes, body)) {
+    return std::nullopt;
   }
-  const std::string inner_str = inner.dump();
+  if (gpg_signature.has_value()) {
+    inner_bytes.push_back(1U);
+    if (!write_str16(inner_bytes, gpg_signature->key_fingerprint) ||
+        !write_str32(inner_bytes, gpg_signature->armored_signature)) {
+      return std::nullopt;
+    }
+  } else {
+    inner_bytes.push_back(0U);
+  }
   const auto nonce = XChaCha20Poly1305Cipher::generate_nonce();
   const auto aad = build_announcement_aad(chat_id, announcement_id, epoch, sender_id,
                                           sender_device_id, created_at_ms);
-  const auto ct = XChaCha20Poly1305Cipher::encrypt(
-      epoch_key, nonce,
-      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(inner_str.data()),
-                               inner_str.size()),
-      aad);
+  const auto ct = XChaCha20Poly1305Cipher::encrypt(epoch_key, nonce, inner_bytes, aad);
   if (!ct.has_value()) {
     return std::nullopt;
   }
@@ -212,25 +243,25 @@ std::optional<OpenedAnnouncement> EncryptedAnnouncementCodec::open_and_verify(
     return std::nullopt;
   }
 
-  try {
-    const auto parsed = nlohmann::json::parse(
-        reinterpret_cast<const char*>(pt->data()),
-        reinterpret_cast<const char*>(pt->data() + pt->size()));
-    if (!parsed.is_object() || !parsed.contains("body") || !parsed["body"].is_string()) {
-      return std::nullopt;
-    }
-    out.body = parsed["body"].get<std::string>();
-    if (parsed.contains("gpg_fpr") && parsed["gpg_fpr"].is_string() &&
-        parsed.contains("gpg_sig") && parsed["gpg_sig"].is_string()) {
-      out.gpg_signature = protocol::GpgSignature{
-          parsed["gpg_fpr"].get<std::string>(),
-          parsed["gpg_sig"].get<std::string>(),
-      };
-    }
-    return out;
-  } catch (...) {
+  size_t pt_off = 0;
+  if (!read_str32(pt->span(), pt_off, out.body) || pt_off >= pt->size()) {
     return std::nullopt;
   }
+  const uint8_t has_gpg = pt->span()[pt_off++];
+  if (has_gpg == 1U) {
+    protocol::GpgSignature gsig;
+    if (!read_str16(pt->span(), pt_off, gsig.key_fingerprint) ||
+        !read_str32(pt->span(), pt_off, gsig.armored_signature)) {
+      return std::nullopt;
+    }
+    out.gpg_signature = std::move(gsig);
+  } else if (has_gpg != 0U) {
+    return std::nullopt;
+  }
+  if (pt_off != pt->size()) {
+    return std::nullopt;
+  }
+  return out;
 }
 
 }  // namespace teleneko::shared::crypto
