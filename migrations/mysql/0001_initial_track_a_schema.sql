@@ -63,6 +63,9 @@ CREATE TABLE IF NOT EXISTS devices (
   revoked_at_ms BIGINT NULL,
   last_seen_ms BIGINT NOT NULL,
   created_at_ms BIGINT NOT NULL,
+  endorsed_by_device_id VARCHAR(40) NOT NULL DEFAULT '',
+  endorsement_sig VARBINARY(64) NULL,
+  endorsed_at_ms BIGINT NOT NULL DEFAULT 0,
   CONSTRAINT fk_devices_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
   INDEX idx_devices_user_active (user_id, revoked_at_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
@@ -301,6 +304,8 @@ CREATE TABLE IF NOT EXISTS user_gpg_keys (
   created_at_ms BIGINT NOT NULL,
   retired_at_ms BIGINT NULL,
   revoked_at_ms BIGINT NULL,
+  handover_from_fingerprint VARCHAR(64) NOT NULL DEFAULT '',
+  handover_sig_armored MEDIUMTEXT NULL,
   PRIMARY KEY (user_id, fingerprint),
   INDEX idx_user_gpg_keys_user_status (user_id, status),
   CONSTRAINT fk_user_gpg_keys_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE

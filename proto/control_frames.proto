@@ -91,6 +91,24 @@ message UserDevicePublicInfo {
   int64 last_seen_ms = 6;        // Last recorded device activity (UTC epoch ms)
   int64 created_at_ms = 7;       // Initial device enrollment timestamp (UTC epoch ms)
   bool is_revoked = 8;           // True when device was revoked (historical sig verification only; never seal new keys)
+  string endorsed_by_device_id = 9; // Optional existing own device d_<uuidv7> that cross-signed this device (KEY-2)
+  bytes endorsement_sig = 10;    // Optional 64-byte Ed25519 cross-signature over canonical_device_endorsement_payload
+  int64 endorsed_at_ms = 11;     // UTC epoch ms when endorsement_sig was produced (0 if unendorsed)
+}
+
+// Existing active device cross-signs another active device belonging to the same user (KEY-2).
+message EndorseDeviceRequest {
+  string target_device_id = 1;   // Target active own device d_<uuidv7>
+  bytes endorsement_sig = 2;     // 64-byte Ed25519 signature by caller's active device key
+  int64 endorsed_at_ms = 3;      // UTC epoch ms bound into canonical_device_endorsement_payload
+}
+
+// Same-account E2EE opaque historical Track A epoch key transfer payload (KEY-3).
+// Server strictly verifies caller and target_device_id share the same user_id and relays blindly.
+message SyncHistoricalKeysPayload {
+  string sender_device_id = 1;   // Populated/verified by server from authenticated session
+  string target_device_id = 2;   // Target active own device d_<uuidv7>
+  bytes sealed_bundle = 3;       // Opaque "TKS1" X25519+XChaCha20-Poly1305+Ed25519 encrypted bundle
 }
 
 message UserDeviceLookupResponse {
@@ -264,6 +282,7 @@ message CommitGpgBindRequest {
   string gpg_key_fingerprint = 1;    // Declared 40-hex (v4) or 64-hex (v5/v6) primary fingerprint
   string gpg_public_key_armored = 2; // Single non-revoked ASCII-armored PGP public key block
   string pop_armored_signature = 3;  // Detached PGP signature over BeginGpgBindResponse.challenge_text
+  string old_key_handover_signature = 4; // Optional detached PGP signature by the prior active GPG key (GPG-4)
 }
 
 message UserGpgKeyItem {
@@ -273,6 +292,8 @@ message UserGpgKeyItem {
   int64 created_at_ms = 4;
   int64 retired_at_ms = 5;
   int64 revoked_at_ms = 6;
+  string handover_from_fingerprint = 7; // Prior fingerprint that signed handover_sig_armored (if any)
+  string handover_sig_armored = 8;      // Optional detached PGP handover signature from prior key (GPG-4)
 }
 
 // Explicitly revoke a hosted GPG key (active or retired).

@@ -212,4 +212,21 @@ std::string compute_track_b_safety_number(
   return out;
 }
 
+std::vector<uint8_t> canonical_device_endorsement_payload(
+    std::string_view user_id,
+    std::string_view endorser_device_id,
+    std::string_view target_device_id,
+    std::span<const uint8_t> target_sign_ed25519_pub,
+    std::span<const uint8_t> target_dh_x25519_pub,
+    int64_t endorsed_at_ms) {
+  protocol::CanonicalSerializer ser("teleneko.v1.device.endorse");
+  ser.write_string(user_id);
+  ser.write_string(endorser_device_id);
+  ser.write_string(target_device_id);
+  ser.write_bytes(target_sign_ed25519_pub);
+  ser.write_bytes(target_dh_x25519_pub);
+  ser.write_i64(endorsed_at_ms);
+  return ser.bytes();
+}
+
 }  // namespace teleneko::shared::crypto

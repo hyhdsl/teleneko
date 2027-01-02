@@ -297,14 +297,29 @@ class AuthenticationService {
   /**
    * @brief Step 2 of GPG public key bind/rotation: inspects armored public key (single valid primary
    *        key matching declared fingerprint), verifies detached PoP signature over the challenge,
-   *        retires any previous active key in `user_gpg_keys`, and activates the new key.
+   *        optionally verifies an old-key handover signature (`GPG-4`), retires any previous active
+   *        key in `user_gpg_keys`, and activates the new key.
    */
   storage::StorageResult<storage::UserGpgKeyRecord> commit_gpg_key_bind(
       std::string_view user_id,
       std::string_view declared_fingerprint,
       std::string_view public_key_armored,
       std::string_view pop_armored_signature,
-      int64_t now_ms);
+      int64_t now_ms,
+      std::string_view old_key_handover_signature = {});
+
+  /**
+   * @brief Verifies and persists a same-account device cross-signature endorsement (`KEY-2`).
+   *
+   * Requires both @p endorser_device_id and @p target_device_id to be distinct active
+   * (non-revoked) devices owned by @p user_id and verifies @p endorsement_sig under
+   * the endorser's registered Ed25519 signing public key.
+   */
+  storage::StorageStatus endorse_own_device(std::string_view user_id,
+                                            std::string_view endorser_device_id,
+                                            std::string_view target_device_id,
+                                            std::span<const uint8_t> endorsement_sig,
+                                            int64_t endorsed_at_ms);
 
   /**
    * @brief Explicitly revokes a user's active or retired hosted GPG public key after verifying

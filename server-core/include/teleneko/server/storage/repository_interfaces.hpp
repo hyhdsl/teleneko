@@ -148,6 +148,8 @@ struct UserGpgKeyRecord {
   int64_t created_at_ms = 0;                    ///< UTC epoch ms when bound.
   std::optional<int64_t> retired_at_ms = std::nullopt; ///< UTC epoch ms when rotated/retired.
   std::optional<int64_t> revoked_at_ms = std::nullopt; ///< UTC epoch ms when explicitly revoked.
+  std::string handover_from_fingerprint = {};   ///< Optional prior fingerprint that signed `handover_sig_armored` (`GPG-4`).
+  std::string handover_sig_armored = {};        ///< Optional detached PGP handover signature from prior key (`GPG-4`).
 };
 
 /**
@@ -162,6 +164,9 @@ struct DeviceRecord {
   std::optional<int64_t> revoked_at_ms;       ///< Revocation timestamp if revoked; `std::nullopt` while active.
   int64_t last_seen_ms = 0;                   ///< Last authentication/activity timestamp (UTC epoch ms).
   int64_t created_at_ms = 0;                  ///< Initial enrollment timestamp (UTC epoch ms).
+  std::string endorsed_by_device_id = {};     ///< Optional existing own device that cross-signed this device (`KEY-2`).
+  std::vector<uint8_t> endorsement_sig = {};  ///< Optional 64-byte Ed25519 cross-signature (`KEY-2`).
+  int64_t endorsed_at_ms = 0;                 ///< UTC epoch ms when `endorsement_sig` was created.
 };
 
 /**
@@ -540,6 +545,12 @@ class ITrackAStore {
   virtual StorageStatus register_device(const DeviceRecord& device) = 0;
   /// @brief Marks a device as revoked at @p revoked_at_ms.
   virtual StorageStatus revoke_device(std::string_view device_id, int64_t revoked_at_ms) = 0;
+  /// @brief Persists an existing own device's Ed25519 cross-signature endorsement onto @p target_device_id (`KEY-2`).
+  virtual StorageStatus set_device_endorsement(std::string_view user_id,
+                                               std::string_view target_device_id,
+                                               std::string_view endorsed_by_device_id,
+                                               std::span<const uint8_t> endorsement_sig,
+                                               int64_t endorsed_at_ms) = 0;
   /// @brief Returns all non-revoked devices enrolled for @p user_id.
   virtual StorageResult<std::vector<DeviceRecord>> list_active_devices(std::string_view user_id) = 0;
   /// @brief Returns all devices (active and revoked) for @p user_id for historical signature verification.

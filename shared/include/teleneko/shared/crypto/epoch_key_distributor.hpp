@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -20,6 +21,36 @@
 #include "teleneko/shared/crypto/secure_byte_buffer.hpp"
 
 namespace teleneko::shared::crypto {
+
+/**
+ * @brief Single historical Track A (`c_<uuidv7>`) epoch key transferred between own devices (`KEY-3`).
+ */
+struct HistoricalEpochKeyEntry {
+  std::string chat_id;                  ///< Canonical Track A chat ID (`c_<uuidv7>`).
+  uint64_t epoch = 1;                   ///< Historical or current epoch number.
+  std::array<uint8_t, 32> epoch_key{};  ///< 256-bit Track A epoch key.
+};
+
+/**
+ * @brief Decrypted and authenticated same-account historical epoch key migration payload (`KEY-3`).
+ */
+struct OpenedHistoricalKeyBundle {
+  std::string sender_device_id;                  ///< Authenticated originating own device (`d_<uuidv7>`).
+  std::string target_device_id;                  ///< Authenticated recipient own device (`d_<uuidv7>`).
+  int64_t created_at_ms = 0;                     ///< Bundle creation timestamp (UTC ms).
+  std::vector<HistoricalEpochKeyEntry> entries;  ///< Decrypted Track A historical epoch keys.
+
+  ~OpenedHistoricalKeyBundle() {
+    for (auto& e : entries) {
+      wipe_memory(e.epoch_key.data(), e.epoch_key.size());
+    }
+  }
+  OpenedHistoricalKeyBundle() = default;
+  OpenedHistoricalKeyBundle(const OpenedHistoricalKeyBundle&) = default;
+  OpenedHistoricalKeyBundle& operator=(const OpenedHistoricalKeyBundle&) = default;
+  OpenedHistoricalKeyBundle(OpenedHistoricalKeyBundle&&) noexcept = default;
+  OpenedHistoricalKeyBundle& operator=(OpenedHistoricalKeyBundle&&) noexcept = default;
+};
 
 /**
  * @brief Single per-device wrapped Track A epoch key entry inside a rotation bundle.
@@ -101,6 +132,36 @@ class EpochKeyDistributor {
    */
   static std::optional<std::vector<DeviceWrappedEpochKey>> decode_device_key_bundle(
       std::span<const uint8_t> encoded);
+
+  /**
+   * @brief End-to-end encrypts and signs a list of historical Track A (`c_<uuidv7>`) epoch keys
+   *        from an existing own device (`d1`) to a new own device (`d2`) (`KEY-3`).
+   *
+   * Wire format (`"TKS1"`, zero JSON dependency):
+   * `magic("TKS1") || eph_x25519_pub(32) || nonce(24) || ed25519_sig(64) || created_at_ms(8) ||
+   *  u16(sender_device_id) || sender_device_id || u16(target_device_id) || target_device_id || ct`.
+   *
+   * Rejects any non-`c_<uuidv7>` `chat_id` to preserve strict Track B isolation.
+   */
+  static std::optional<std::vector<uint8_t>> seal_historical_keys_for_device(
+      std::string_view user_id,
+      std::string_view sender_device_id,
+      const SecureByteBuffer& sender_sign_ed25519_sk,
+      std::string_view target_device_id,
+      std::span<const uint8_t> target_dh_x25519_pub,
+      const std::vector<HistoricalEpochKeyEntry>& entries,
+      int64_t created_at_ms);
+
+  /**
+   * @brief Authenticates (`Ed25519`) and decrypts (`X25519 + HKDF-SHA256 + XChaCha20-Poly1305`)
+   *        a `"TKS1"` historical epoch key migration bundle on the target own device (`KEY-3`).
+   */
+  static std::optional<OpenedHistoricalKeyBundle> open_historical_keys_for_device(
+      std::string_view expected_user_id,
+      std::string_view expected_target_device_id,
+      const SecureByteBuffer& target_dh_x25519_secret,
+      std::span<const uint8_t> expected_sender_sign_ed25519_pub,
+      std::span<const uint8_t> sealed_bundle);
 };
 
 }  // namespace teleneko::shared::crypto

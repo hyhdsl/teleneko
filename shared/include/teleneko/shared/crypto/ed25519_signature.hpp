@@ -180,4 +180,20 @@ std::string compute_track_b_safety_number(
     std::string_view device_b,
     std::span<const uint8_t> sign_pub_b);
 
+/**
+ * @brief Builds the canonical signing preimage for same-account device cross-signature
+ *        endorsement (`"teleneko.v1.device.endorse"`, `KEY-2`).
+ *
+ * Allows an already-trusted active device (`endorser_device_id`) to cryptographically vouch
+ * for a newly enrolled own device (`target_device_id`) and its Ed25519 + X25519 public keys,
+ * enabling peers to distinguish legitimate new devices from server-injected ghost devices.
+ */
+std::vector<uint8_t> canonical_device_endorsement_payload(
+    std::string_view user_id,
+    std::string_view endorser_device_id,
+    std::string_view target_device_id,
+    std::span<const uint8_t> target_sign_ed25519_pub,
+    std::span<const uint8_t> target_dh_x25519_pub,
+    int64_t endorsed_at_ms);
+
 }  // namespace teleneko::shared::crypto

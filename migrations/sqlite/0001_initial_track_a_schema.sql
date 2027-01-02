@@ -63,7 +63,10 @@ CREATE TABLE IF NOT EXISTS devices (
   dh_x25519_pub BLOB NOT NULL,
   revoked_at_ms INTEGER,
   last_seen_ms INTEGER NOT NULL,
-  created_at_ms INTEGER NOT NULL
+  created_at_ms INTEGER NOT NULL,
+  endorsed_by_device_id TEXT NOT NULL DEFAULT '',
+  endorsement_sig BLOB NOT NULL DEFAULT X'',
+  endorsed_at_ms INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_devices_user_active ON devices(user_id, revoked_at_ms);
 
@@ -284,6 +287,8 @@ CREATE TABLE IF NOT EXISTS user_gpg_keys (
   created_at_ms INTEGER NOT NULL,
   retired_at_ms INTEGER,
   revoked_at_ms INTEGER,
+  handover_from_fingerprint TEXT NOT NULL DEFAULT '',
+  handover_sig_armored TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (user_id, fingerprint)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_user_gpg_keys_user_status ON user_gpg_keys(user_id, status);

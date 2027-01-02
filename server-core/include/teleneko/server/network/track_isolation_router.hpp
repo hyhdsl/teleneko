@@ -97,6 +97,16 @@ class TrackIsolationRouter {
       std::vector<uint8_t> payload)>;
 
   /**
+   * @brief Callback pushing an opaque Control frame to a specific online device of @p user_id
+   *        (used for same-account E2EE historical key sync relay `KEY-3`).
+   */
+  using ControlDevicePushFn = std::function<bool(
+      std::string_view user_id,
+      std::string_view target_device_id,
+      shared::protocol::FrameMsgType msg_type,
+      std::vector<uint8_t> payload)>;
+
+  /**
    * @brief Constructs the isolation router with Track A, Track B, and optional CAS media services.
    *
    * @param track_a    Track A persistent chat service (must outlive router).
@@ -170,6 +180,12 @@ class TrackIsolationRouter {
    */
   void set_same_user_other_devices_push_callback(SameUserOtherDevicesPushFn fn);
 
+  /**
+   * @brief Registers a callback pushing an opaque Control frame to a specific online device
+   *        of the same user (wired by `TlsFrameGateway`, used by `ControlSyncHistoricalKeys`).
+   */
+  void set_control_device_push_callback(ControlDevicePushFn fn);
+
  private:
   /**
    * @brief Dispatches validated Track A (`FrameTrack::TrackA`) chat and CAS media frames.
@@ -192,6 +208,7 @@ class TrackIsolationRouter {
   PresenceUpdateFn presence_update_fn_;             ///< Optional RAM-only presence setter.
   PresenceQueryFn presence_query_fn_;               ///< Optional RAM-only presence query callback.
   SameUserOtherDevicesPushFn same_user_push_fn_;    ///< Optional cross-device sync push for same principal.
+  ControlDevicePushFn control_device_push_fn_;      ///< Optional targeted single-device Control push (KEY-3).
 };
 
 }  // namespace teleneko::server::network
