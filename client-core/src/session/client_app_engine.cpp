@@ -49,6 +49,60 @@ using detail::parse_proto;
 using detail::serialize_proto;
 using detail::wipe_string;
 
+bool audit_policies_equal(uint32_t ver_a,
+                          const AuditPolicyConfig& a,
+                          uint32_t ver_b,
+                          const AuditPolicyConfig& b) {
+  if (ver_a != ver_b || a.mode != b.mode || a.auditors.size() != b.auditors.size()) {
+    return false;
+  }
+  auto sorted_a = a.auditors;
+  auto sorted_b = b.auditors;
+  auto cmp = [](const AuditorPublicKey& x, const AuditorPublicKey& y) {
+    if (x.auditor_id != y.auditor_id) return x.auditor_id < y.auditor_id;
+    return x.public_key < y.public_key;
+  };
+  std::sort(sorted_a.begin(), sorted_a.end(), cmp);
+  std::sort(sorted_b.begin(), sorted_b.end(), cmp);
+  for (size_t i = 0; i < sorted_a.size(); ++i) {
+    if (sorted_a[i].auditor_id != sorted_b[i].auditor_id ||
+        sorted_a[i].public_key != sorted_b[i].public_key) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string audit_mode_to_string(AuditPolicyMode mode) {
+  switch (mode) {
+    case AuditPolicyMode::Single: return "single";
+    case AuditPolicyMode::AnyOfN: return "any_of_n";
+    case AuditPolicyMode::AllOfN: return "all_of_n";
+  }
+  return "single";
+}
+
+template <typename AuthRespProto>
+std::vector<shared::crypto::CheckpointKeyRotationCert> parse_checkpoint_rotations(
+    const AuthRespProto& resp) {
+  std::vector<shared::crypto::CheckpointKeyRotationCert> certs;
+  certs.reserve(static_cast<size_t>(resp.checkpoint_key_rotations_size()));
+  for (const auto& c : resp.checkpoint_key_rotations()) {
+    if (c.old_ed25519_pub().size() != 32U || c.new_ed25519_pub().size() != 32U ||
+        c.signed_by_old_key().size() != 64U) {
+      continue;
+    }
+    shared::crypto::CheckpointKeyRotationCert cert;
+    cert.key_version = c.key_version();
+    std::memcpy(cert.old_ed25519_pub.data(), c.old_ed25519_pub().data(), 32U);
+    std::memcpy(cert.new_ed25519_pub.data(), c.new_ed25519_pub().data(), 32U);
+    cert.valid_from_ms = c.valid_from_ms();
+    std::memcpy(cert.signed_by_old_key.data(), c.signed_by_old_key().data(), 64U);
+    certs.push_back(std::move(cert));
+  }
+  return certs;
+}
+
 }  // namespace
 
 ClientAppEngine::ClientAppEngine(config::ClientRuntimeConfig cfg)
@@ -105,6 +159,79 @@ void ClientAppEngine::ensure_device_keys_locked() {
   std::memcpy(device_dh_secret_.data(), dh.secret_key.data(), 32U);
   device_dh_pub_ = dh.public_key;
   device_keys_initialized_ = true;
+}
+
+void ClientAppEngine::purge_chat_local_state_locked(const std::string& chat_id) {
+  if (auto it = chat_epoch_keys_.find(chat_id); it != chat_epoch_keys_.end()) {
+    for (auto& [ep, key] : it->second) {
+      sodium_memzero(key.data(), key.size());
+    }
+    chat_epoch_keys_.erase(it);
+  }
+  chat_synced_seq_.erase(chat_id);
+  chats_.erase(chat_id);
+  typing_state_.erase(chat_id);
+  verified_checkpoints_.erase(chat_id);
+}
+
+bool ClientAppEngine::apply_checkpoint_key_rotations_locked(
+    const std::array<uint8_t, 32>& srv_ckpt,
+    const std::vector<shared::crypto::CheckpointKeyRotationCert>& certs) {
+  const bool had_pin = std::any_of(server_checkpoint_pub_.begin(), server_checkpoint_pub_.end(),
+                                   [](uint8_t b) { return b != 0; });
+  if (!had_pin || server_checkpoint_pub_ == srv_ckpt) {
+    server_checkpoint_pub_ = srv_ckpt;
+    return true;
+  }
+  state::MerkleCheckpointVerifier verifier(server_checkpoint_pub_);
+  bool advanced = true;
+  while (advanced && verifier.pinned_public_key() != srv_ckpt) {
+    advanced = false;
+    for (const auto& cert : certs) {
+      if (cert.old_ed25519_pub == verifier.pinned_public_key() &&
+          verifier.apply_key_rotation_cert(cert)) {
+        advanced = true;
+        if (verifier.pinned_public_key() == srv_ckpt) break;
+      }
+    }
+  }
+  if (verifier.pinned_public_key() == srv_ckpt) {
+    server_checkpoint_pub_ = srv_ckpt;
+    return true;
+  }
+  return false;
+}
+
+void ClientAppEngine::evaluate_audit_policy_pin_locked(const AuditPolicyConfig& policy,
+                                                       uint32_t key_ver) {
+  if (!pinned_audit_policy_.has_value()) {
+    pinned_audit_policy_ = policy;
+    pinned_audit_key_version_ = key_ver;
+    active_audit_policy_ = policy;
+    active_audit_key_version_ = key_ver;
+    pending_audit_policy_.reset();
+    pending_audit_key_version_ = 0;
+    audit_policy_pin_ok_ = true;
+    audit_policy_changed_warning_ = false;
+    return;
+  }
+  if (audit_policies_equal(pinned_audit_key_version_, *pinned_audit_policy_, key_ver, policy)) {
+    active_audit_policy_ = policy;
+    active_audit_key_version_ = key_ver;
+    pending_audit_policy_.reset();
+    pending_audit_key_version_ = 0;
+    audit_policy_pin_ok_ = true;
+    audit_policy_changed_warning_ = false;
+    return;
+  }
+  // DB-1: Unexpected server audit policy mutation — raise warning and block Track A sends
+  // until the user explicitly confirms via confirm_audit_policy_rotation().
+  pending_audit_policy_ = policy;
+  pending_audit_key_version_ = key_ver;
+  audit_policy_pin_ok_ = false;
+  audit_policy_changed_warning_ = true;
+  last_status_message_ =
+      "SECURITY WARNING: server audit policy/TAK public key changed without confirmation";
 }
 
 EngineResult<EmptyOk> ClientAppEngine::connect(std::chrono::milliseconds timeout) {
@@ -190,6 +317,59 @@ EngineResult<EmptyOk> ClientAppEngine::load_vault(const std::filesystem::path& p
     for (const auto& pk : data->pinned_device_keys) {
       known_device_sign_pubs_[pk.user_id + ":" + pk.device_id] = pk.sign_ed25519_pub;
     }
+    // EXT3: Restore DB-1 pinned AuditPolicyConfig.
+    if (data->pinned_audit_policy.has_value()) {
+      AuditPolicyConfig pol;
+      pol.mode = shared::crypto::parse_audit_policy_mode(data->pinned_audit_policy->mode)
+                     .value_or(AuditPolicyMode::Single);
+      for (const auto& aud : data->pinned_audit_policy->auditors) {
+        pol.auditors.push_back(AuditorPublicKey{aud.auditor_id, aud.tak_x25519_pub});
+      }
+      if (shared::crypto::validate_audit_policy_config(pol)) {
+        pinned_audit_policy_ = pol;
+        pinned_audit_key_version_ = data->pinned_audit_policy->audit_key_version;
+        active_audit_policy_ = pol;
+        active_audit_key_version_ = data->pinned_audit_policy->audit_key_version;
+        audit_policy_pin_ok_ = true;
+        audit_policy_changed_warning_ = false;
+      }
+    }
+    // EXT3: Restore DB-2 pinned per-chat Merkle checkpoints.
+    for (const auto& ckpt : data->pinned_merkle_checkpoints) {
+      const auto expected_hash = state::MerkleCheckpointVerifier::compute_checkpoint_hash(
+          ckpt.chat_id, ckpt.checkpoint_seq, ckpt.merkle_root);
+      if (ckpt.checkpoint_hash != expected_hash) {
+        continue;
+      }
+      state::ClientCheckpointView view;
+      view.chat_id = ckpt.chat_id;
+      view.checkpoint_seq = ckpt.checkpoint_seq;
+      view.epoch = ckpt.epoch;
+      view.range_start_seq = ckpt.range_start_seq;
+      view.range_end_seq = ckpt.range_end_seq;
+      view.prev_checkpoint_hash = ckpt.prev_checkpoint_hash;
+      view.merkle_root = ckpt.merkle_root;
+      view.server_sig = ckpt.server_sig;
+      view.created_at_ms = ckpt.created_at_ms;
+      verified_checkpoints_[view.chat_id] = std::move(view);
+    }
+    // EXT3: Restore GPG-4 pinned peer GPG fingerprints.
+    for (const auto& gpg : data->pinned_gpg_keys) {
+      pinned_gpg_keys_[gpg.user_id] = {
+          MessageContentCodec::normalize_gpg_fingerprint(gpg.fingerprint), gpg.pinned_at_ms};
+    }
+    // EXT3: Restore KEY-2 trusted peer active device sets.
+    for (const auto& dev : data->trusted_peer_devices) {
+      trusted_peer_devices_[dev.user_id][dev.device_id] =
+          TrustedPeerDeviceInfo{dev.sign_ed25519_pub, dev.dh_x25519_pub};
+      known_device_sign_pubs_[dev.user_id + ":" + dev.device_id] = dev.sign_ed25519_pub;
+    }
+    // EXT3: Restore KEY-6 multi-SPKI TLS pin set when runtime config did not override it.
+    const auto vault_pins = data->effective_pinned_spki_sha256s();
+    if (!vault_pins.empty() && cfg_.pinned_server_spki_sha256.empty() &&
+        cfg_.pinned_server_spki_sha256s.empty()) {
+      cfg_.pinned_server_spki_sha256s = vault_pins;
+    }
   }
 
   for (const auto& d : data->chat_drafts) {
@@ -213,6 +393,7 @@ EngineResult<EmptyOk> ClientAppEngine::save_vault(const std::filesystem::path& p
     data.device_dh_x25519_secret = device_dh_secret_;
     data.server_checkpoint_ed25519_pub = server_checkpoint_pub_;
     data.pinned_server_spki_sha256 = cfg_.pinned_server_spki_sha256;
+    data.pinned_server_spki_sha256s = cfg_.pinned_server_spki_sha256s;
     for (const auto& [k, pub] : known_device_sign_pubs_) {
       const size_t sep = k.find(':');
       if (sep != std::string::npos && sep > 0 && sep + 1U < k.size()) {
@@ -221,6 +402,45 @@ EngineResult<EmptyOk> ClientAppEngine::save_vault(const std::filesystem::path& p
         pk.device_id = k.substr(sep + 1U);
         pk.sign_ed25519_pub = pub;
         data.pinned_device_keys.push_back(std::move(pk));
+      }
+    }
+    // EXT3: Persist DB-1 pinned AuditPolicyConfig.
+    if (pinned_audit_policy_.has_value()) {
+      storage::VaultPinnedAuditPolicy pol;
+      pol.audit_key_version = pinned_audit_key_version_;
+      pol.mode = audit_mode_to_string(pinned_audit_policy_->mode);
+      pol.auditors.reserve(pinned_audit_policy_->auditors.size());
+      for (const auto& aud : pinned_audit_policy_->auditors) {
+        pol.auditors.push_back(storage::VaultPinnedAuditorKey{aud.auditor_id, aud.public_key});
+      }
+      data.pinned_audit_policy = std::move(pol);
+    }
+    // EXT3: Persist DB-2 verified Merkle checkpoints per Track A chat.
+    for (const auto& [cid, ckpt] : verified_checkpoints_) {
+      storage::VaultPinnedMerkleCheckpoint p;
+      p.chat_id = ckpt.chat_id;
+      p.checkpoint_seq = ckpt.checkpoint_seq;
+      p.epoch = ckpt.epoch;
+      p.range_start_seq = ckpt.range_start_seq;
+      p.range_end_seq = ckpt.range_end_seq;
+      p.prev_checkpoint_hash = ckpt.prev_checkpoint_hash;
+      p.merkle_root = ckpt.merkle_root;
+      p.checkpoint_hash = state::MerkleCheckpointVerifier::compute_checkpoint_hash(
+          ckpt.chat_id, ckpt.checkpoint_seq, ckpt.merkle_root);
+      p.server_sig = ckpt.server_sig;
+      p.created_at_ms = ckpt.created_at_ms;
+      data.pinned_merkle_checkpoints.push_back(std::move(p));
+    }
+    // EXT3: Persist GPG-4 peer GPG fingerprint TOFU pins.
+    for (const auto& [uid, fp_pair] : pinned_gpg_keys_) {
+      data.pinned_gpg_keys.push_back(
+          storage::VaultPinnedGpgKey{uid, fp_pair.first, fp_pair.second});
+    }
+    // EXT3: Persist KEY-2 trusted peer active device sets.
+    for (const auto& [uid, dev_map] : trusted_peer_devices_) {
+      for (const auto& [did, info] : dev_map) {
+        data.trusted_peer_devices.push_back(
+            storage::VaultTrustedPeerDevice{uid, did, info.sign_ed25519_pub, info.dh_x25519_pub});
       }
     }
 
@@ -502,22 +722,19 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login(const std::string& username
                                                   "server returned invalid audit policy config");
   }
 
+  const auto ckpt_certs = parse_checkpoint_rotations(resp);
   AuthSessionInfo info;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    // Enforce TOFU pinning on the server's Merkle checkpoint Ed25519 signing key BEFORE
-    // accepting the session (reject silent server key substitution unless explicitly reset).
+    // Enforce TOFU pinning + KEY-4 signed rotation chain on server Merkle checkpoint key.
     if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
       std::array<uint8_t, 32> srv_ckpt{};
       std::memcpy(srv_ckpt.data(), resp.server_checkpoint_ed25519_pub().data(), 32U);
-      const bool had_pin = std::any_of(server_checkpoint_pub_.begin(), server_checkpoint_pub_.end(),
-                                       [](uint8_t b) { return b != 0; });
-      if (had_pin && server_checkpoint_pub_ != srv_ckpt) {
+      if (!apply_checkpoint_key_rotations_locked(srv_ckpt, ckpt_certs)) {
         return EngineResult<AuthSessionInfo>::failure(
             ProtocolErrorCode::InvalidSignature,
-            "TOFU violation: server Merkle checkpoint Ed25519 public key changed");
+            "TOFU violation: server Merkle checkpoint Ed25519 public key changed without valid rotation cert");
       }
-      server_checkpoint_pub_ = srv_ckpt;
     }
     authenticated_ = true;
     is_guest_ = false;
@@ -527,14 +744,13 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login(const std::string& username
     device_id_ = resp.device_id();
     device_name_ = device_name.empty() ? "teleneko-tui" : device_name;
     known_device_sign_pubs_[user_id_ + ":" + device_id_] = device_sign_pub_;
-    active_audit_key_version_ = key_ver;
-    active_audit_policy_ = std::move(policy);
+    last_status_message_ = "authenticated";
+    evaluate_audit_policy_pin_locked(policy, key_ver);
     stored_creds_.username = username;
     wipe_string(stored_creds_.resume_token);
     stored_creds_.resume_token = resp.session_resume_token();
     stored_creds_.device_name = device_name_;
     stored_creds_.valid = !stored_creds_.resume_token.empty();
-    last_status_message_ = "authenticated";
 
     info.user_id = user_id_;
     info.username = username_;
@@ -543,6 +759,8 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login(const std::string& username
     info.active_audit_key_version = active_audit_key_version_;
     info.audit_policy_mode = active_audit_policy_.mode;
     info.auditor_count = active_audit_policy_.auditors.size();
+    info.audit_policy_pin_ok = audit_policy_pin_ok_;
+    info.audit_policy_changed_warning = audit_policy_changed_warning_;
   }
   notify_ui();
   return EngineResult<AuthSessionInfo>::success(std::move(info));
@@ -582,22 +800,18 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login_with_resume_token(
                                                   "server returned invalid audit policy config");
   }
 
+  const auto ckpt_certs = parse_checkpoint_rotations(resp);
   AuthSessionInfo info;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    // Enforce TOFU pinning on the server's Merkle checkpoint Ed25519 signing key BEFORE
-    // accepting the session (reject silent server key substitution unless explicitly reset).
     if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
       std::array<uint8_t, 32> srv_ckpt{};
       std::memcpy(srv_ckpt.data(), resp.server_checkpoint_ed25519_pub().data(), 32U);
-      const bool had_pin = std::any_of(server_checkpoint_pub_.begin(), server_checkpoint_pub_.end(),
-                                       [](uint8_t b) { return b != 0; });
-      if (had_pin && server_checkpoint_pub_ != srv_ckpt) {
+      if (!apply_checkpoint_key_rotations_locked(srv_ckpt, ckpt_certs)) {
         return EngineResult<AuthSessionInfo>::failure(
             ProtocolErrorCode::InvalidSignature,
-            "TOFU violation: server Merkle checkpoint Ed25519 public key changed");
+            "TOFU violation: server Merkle checkpoint Ed25519 public key changed without valid rotation cert");
       }
-      server_checkpoint_pub_ = srv_ckpt;
     }
     authenticated_ = true;
     is_guest_ = false;
@@ -607,14 +821,13 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login_with_resume_token(
     device_id_ = resp.device_id();
     device_name_ = device_name.empty() ? "teleneko-tui" : device_name;
     known_device_sign_pubs_[user_id_ + ":" + device_id_] = device_sign_pub_;
-    active_audit_key_version_ = key_ver;
-    active_audit_policy_ = std::move(policy);
+    last_status_message_ = "authenticated";
+    evaluate_audit_policy_pin_locked(policy, key_ver);
     stored_creds_.username = username;
     wipe_string(stored_creds_.resume_token);
     stored_creds_.resume_token = resp.session_resume_token();
     stored_creds_.device_name = device_name_;
     stored_creds_.valid = !stored_creds_.resume_token.empty();
-    last_status_message_ = "authenticated";
 
     info.user_id = user_id_;
     info.username = username_;
@@ -623,6 +836,8 @@ EngineResult<AuthSessionInfo> ClientAppEngine::login_with_resume_token(
     info.active_audit_key_version = active_audit_key_version_;
     info.audit_policy_mode = active_audit_policy_.mode;
     info.auditor_count = active_audit_policy_.auditors.size();
+    info.audit_policy_pin_ok = audit_policy_pin_ok_;
+    info.audit_policy_changed_warning = audit_policy_changed_warning_;
   }
   notify_ui();
   return EngineResult<AuthSessionInfo>::success(std::move(info));
@@ -663,22 +878,18 @@ EngineResult<AuthSessionInfo> ClientAppEngine::register_with_invite(
                                                   "server returned invalid audit policy config");
   }
 
+  const auto ckpt_certs = parse_checkpoint_rotations(resp);
   AuthSessionInfo info;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    // Enforce TOFU pinning on the server's Merkle checkpoint Ed25519 signing key BEFORE
-    // accepting the session (reject silent server key substitution unless explicitly reset).
     if (resp.server_checkpoint_ed25519_pub().size() == 32U) {
       std::array<uint8_t, 32> srv_ckpt{};
       std::memcpy(srv_ckpt.data(), resp.server_checkpoint_ed25519_pub().data(), 32U);
-      const bool had_pin = std::any_of(server_checkpoint_pub_.begin(), server_checkpoint_pub_.end(),
-                                       [](uint8_t b) { return b != 0; });
-      if (had_pin && server_checkpoint_pub_ != srv_ckpt) {
+      if (!apply_checkpoint_key_rotations_locked(srv_ckpt, ckpt_certs)) {
         return EngineResult<AuthSessionInfo>::failure(
             ProtocolErrorCode::InvalidSignature,
-            "TOFU violation: server Merkle checkpoint Ed25519 public key changed");
+            "TOFU violation: server Merkle checkpoint Ed25519 public key changed without valid rotation cert");
       }
-      server_checkpoint_pub_ = srv_ckpt;
     }
     authenticated_ = true;
     is_guest_ = false;
@@ -688,14 +899,13 @@ EngineResult<AuthSessionInfo> ClientAppEngine::register_with_invite(
     device_id_ = resp.device_id();
     device_name_ = device_name.empty() ? "teleneko-tui" : device_name;
     known_device_sign_pubs_[user_id_ + ":" + device_id_] = device_sign_pub_;
-    active_audit_key_version_ = key_ver;
-    active_audit_policy_ = std::move(policy);
+    last_status_message_ = "registered";
+    evaluate_audit_policy_pin_locked(policy, key_ver);
     stored_creds_.username = username;
     wipe_string(stored_creds_.resume_token);
     stored_creds_.resume_token = resp.session_resume_token();
     stored_creds_.device_name = device_name_;
     stored_creds_.valid = !stored_creds_.resume_token.empty();
-    last_status_message_ = "registered";
 
     info.user_id = user_id_;
     info.username = username_;
@@ -704,6 +914,8 @@ EngineResult<AuthSessionInfo> ClientAppEngine::register_with_invite(
     info.active_audit_key_version = active_audit_key_version_;
     info.audit_policy_mode = active_audit_policy_.mode;
     info.auditor_count = active_audit_policy_.auditors.size();
+    info.audit_policy_pin_ok = audit_policy_pin_ok_;
+    info.audit_policy_changed_warning = audit_policy_changed_warning_;
   }
   notify_ui();
   return EngineResult<AuthSessionInfo>::success(std::move(info));
@@ -711,6 +923,7 @@ EngineResult<AuthSessionInfo> ClientAppEngine::register_with_invite(
 
 EngineResult<std::vector<ChatSummaryView>> ClientAppEngine::refresh_chats(
     std::chrono::milliseconds timeout) {
+  (void)process_pending_historical_key_bundles(timeout);
   teleneko::proto::track_a::ListChatsRequest req;
   const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAListChats,
                                   serialize_proto(req), timeout);
@@ -725,6 +938,7 @@ EngineResult<std::vector<ChatSummaryView>> ClientAppEngine::refresh_chats(
 
   std::vector<ChatSummaryView> list;
   list.reserve(static_cast<size_t>(resp.chats_size()));
+  std::vector<std::string> departed_chat_ids;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     auto old_chats = std::move(chats_);
@@ -767,10 +981,24 @@ EngineResult<std::vector<ChatSummaryView>> ClientAppEngine::refresh_chats(
       view.slow_mode_max_msgs_per_min = c.slow_mode_max_msgs_per_min();
       view.has_epoch_key = lookup_epoch_key_locked(c.chat_id(), c.current_epoch()).has_value();
       view.needs_epoch_rotation = c.needs_epoch_rotation();
+      view.status = c.status().empty() ? "active" : c.status();
+      view.is_archived = (view.status == "archived");
+      view.archived_at_ms = c.archived_at_ms();
 
       chats_[view.chat_id] = view;
       list.push_back(std::move(view));
     }
+    // BD-9: Any chat we previously belonged to that disappeared from ListChatsResponse
+    // (left or kicked while offline) must have its local cache, drafts, and K_epoch purged.
+    for (const auto& [old_cid, _] : old_chats) {
+      if (chats_.find(old_cid) == chats_.end()) {
+        purge_chat_local_state_locked(old_cid);
+        departed_chat_ids.push_back(old_cid);
+      }
+    }
+  }
+  for (const auto& cid : departed_chat_ids) {
+    message_index_.purge_chat(cid);
   }
   notify_ui();
   return EngineResult<std::vector<ChatSummaryView>>::success(std::move(list));
@@ -781,9 +1009,15 @@ ClientAppEngine::seal_epoch_key_for_users(const std::string& chat_id,
                                           uint64_t epoch,
                                           std::span<const uint8_t> epoch_key,
                                           const std::vector<std::string>& user_ids,
-                                          std::chrono::milliseconds timeout) {
+                                          std::chrono::milliseconds timeout,
+                                          bool allow_unverified_own_devices) {
   if (epoch_key.size() != EpochKeyDistributor::kEpochKeyBytes || user_ids.empty()) {
     return std::nullopt;
+  }
+  std::string self_uid;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    self_uid = user_id_;
   }
   std::unordered_set<std::string> unique_uids;
   for (const auto& uid : user_ids) {
@@ -805,12 +1039,21 @@ ClientAppEngine::seal_epoch_key_for_users(const std::string& chat_id,
     wrapped.reserve(dir.value->devices.size());
     for (const auto& dev : dir.value->devices) {
       if (dev.is_revoked) continue;
+      // KEY-2: Never automatically seal Track A K_epoch to unverified/unendorsed peer devices
+      // (defends against server-side ghost device injection).
+      const bool is_own = (uid == self_uid);
+      if (!dev.trusted && !(is_own && allow_unverified_own_devices)) {
+        continue;
+      }
       const auto sealed = EpochKeyDistributor::seal_for_device(
           chat_id, epoch, dev.device_id, epoch_key, dev.dh_x25519_pub);
       if (!sealed.has_value()) {
         return std::nullopt;
       }
       wrapped.push_back(shared::crypto::DeviceWrappedEpochKey{dev.device_id, *sealed});
+    }
+    if (wrapped.empty()) {
+      return std::nullopt;
     }
     bundles.emplace(uid, EpochKeyDistributor::encode_device_key_bundle(wrapped));
   }
@@ -1060,8 +1303,9 @@ EngineResult<uint32_t> ClientAppEngine::sync_epoch_keys_to_own_devices(
     epoch_key = *key_opt;
   }
 
-  const auto bundles = seal_epoch_key_for_users(chat_id, current_epoch, epoch_key, {self_uid},
-                                                timeout);
+  const auto bundles = seal_epoch_key_for_users(
+      chat_id, current_epoch, epoch_key, {self_uid}, timeout,
+      /*allow_unverified_own_devices=*/true);
   sodium_memzero(epoch_key.data(), epoch_key.size());
   if (!bundles.has_value() || bundles->empty()) {
     return EngineResult<uint32_t>::failure(ProtocolErrorCode::InternalError,
@@ -1095,6 +1339,13 @@ EngineResult<EmptyOk> ClientAppEngine::leave_chat(const std::string& chat_id,
   const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackALeaveChat,
                                   serialize_proto(req), timeout);
   if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  // BD-9: Immediately purge local search index, draft, and Track A K_epoch keys on voluntary leave.
+  message_index_.purge_chat(chat_id);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    purge_chat_local_state_locked(chat_id);
+  }
+  notify_ui();
   (void)refresh_chats(timeout);
   return EngineResult<EmptyOk>::success(EmptyOk{});
 }
@@ -1149,9 +1400,20 @@ EngineResult<SendMessageResult> ClientAppEngine::send_track_a_message(
       return EngineResult<EmptyOk>::failure(ProtocolErrorCode::AuthenticationFailed,
                                             "client is not authenticated");
     }
+    // DB-1: Hard-block Track A sending while an unconfirmed server audit policy mutation is active.
+    if (audit_policy_changed_warning_ || !audit_policy_pin_ok_) {
+      return EngineResult<EmptyOk>::failure(
+          ProtocolErrorCode::Forbidden,
+          "Track A sending blocked: server audit policy/TAK public key changed without confirmation");
+    }
     epoch_out = 1;
     const auto chat_it = chats_.find(chat_id);
     if (chat_it != chats_.end()) {
+      // BD-9: Soft-archived chats are strictly read-only on client and server.
+      if (chat_it->second.is_archived) {
+        return EngineResult<EmptyOk>::failure(ProtocolErrorCode::Forbidden,
+                                              "chat is archived (read-only)");
+      }
       epoch_out = chat_it->second.current_epoch;
     }
     const auto epoch_key = lookup_epoch_key_locked(chat_id, epoch_out);
@@ -1287,6 +1549,7 @@ EngineResult<SyncPageView> ClientAppEngine::sync_chat_latest(const std::string& 
                                                              uint32_t limit,
                                                              bool enforce_auto_sync_window,
                                                              std::chrono::milliseconds timeout) {
+  (void)process_pending_historical_key_bundles(timeout);
   teleneko::proto::track_a::SyncPageRequest req;
   req.set_chat_id(chat_id);
   req.set_before_chat_seq(std::numeric_limits<uint64_t>::max());
@@ -1346,6 +1609,7 @@ EngineResult<SyncPageView> ClientAppEngine::sync_chat_older(const std::string& c
                                                             uint64_t before_chat_seq,
                                                             uint32_t limit,
                                                             std::chrono::milliseconds timeout) {
+  (void)process_pending_historical_key_bundles(timeout);
   teleneko::proto::track_a::SyncPageRequest req;
   req.set_chat_id(chat_id);
   req.set_before_chat_seq(before_chat_seq);
@@ -1396,6 +1660,7 @@ EngineResult<SyncPageView> ClientAppEngine::sync_chat_incremental(
     uint64_t after_chat_seq,
     uint32_t limit,
     std::chrono::milliseconds timeout) {
+  (void)process_pending_historical_key_bundles(timeout);
   teleneko::proto::track_a::SyncPageRequest req;
   req.set_chat_id(chat_id);
   req.set_after_chat_seq(after_chat_seq);
@@ -1695,6 +1960,9 @@ ClientUiSnapshot ClientAppEngine::snapshot() const {
   snap.device_name = device_name_;
   snap.audit_policy_mode = active_audit_policy_.mode;
   snap.active_audit_key_version = active_audit_key_version_;
+  snap.audit_policy_pin_ok = audit_policy_pin_ok_;
+  snap.audit_policy_changed_warning = audit_policy_changed_warning_;
+  snap.unknown_new_device_warning = !untrusted_peer_devices_.empty();
   snap.reconnect_recovery_count = reconnect_recovery_count_;
   snap.last_status_message = last_status_message_;
 
@@ -1960,15 +2228,75 @@ void ClientAppEngine::handle_server_push(const EvtServerPushFrame& push) {
              push.msg_type == FrameMsgType::TrackAEpochRotate) {
     teleneko::proto::track_a::EpochRotateEvent ev;
     if (!parse_proto(push.payload, ev)) return;
+    bool was_kicked = false;
     {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      if (!ev.kicked_principal_id().empty() && ev.kicked_principal_id() == user_id_) {
+        // BD-9: Kicked from chat — immediately purge local epoch keys, drafts, and cache.
+        purge_chat_local_state_locked(ev.chat_id());
+        last_status_message_ = "removed from chat " + ev.chat_id();
+        was_kicked = true;
+      } else {
+        auto it = chats_.find(ev.chat_id());
+        if (it != chats_.end()) {
+          it->second.current_epoch = std::max(it->second.current_epoch, ev.new_epoch());
+          it->second.has_epoch_key =
+              lookup_epoch_key_locked(ev.chat_id(), it->second.current_epoch).has_value();
+        }
+        last_status_message_ = "epoch rotated for " + ev.chat_id();
+      }
+    }
+    if (was_kicked) {
+      message_index_.purge_chat(ev.chat_id());
+    }
+    notify_ui();
+  } else if (push.track == FrameTrack::TrackA &&
+             push.msg_type == FrameMsgType::TrackAArchiveChat) {
+    teleneko::proto::track_a::ArchiveChatResponse ev;
+    if (!parse_proto(push.payload, ev)) return;
+    {
+      // BD-9: Soft-archive marks chat read-only while strictly retaining local cache & K_epoch.
       std::lock_guard<std::mutex> lock(state_mutex_);
       auto it = chats_.find(ev.chat_id());
       if (it != chats_.end()) {
-        it->second.current_epoch = std::max(it->second.current_epoch, ev.new_epoch());
-        it->second.has_epoch_key =
-            lookup_epoch_key_locked(ev.chat_id(), it->second.current_epoch).has_value();
+        it->second.status = ev.status().empty() ? "archived" : ev.status();
+        it->second.is_archived = (it->second.status == "archived");
+        it->second.archived_at_ms = ev.archived_at_ms();
       }
-      last_status_message_ = "epoch rotated for " + ev.chat_id();
+      last_status_message_ = (ev.status() == "archived")
+                                 ? ("chat archived (read-only): " + ev.chat_id())
+                                 : ("chat unarchived: " + ev.chat_id());
+    }
+    notify_ui();
+  } else if (push.track == FrameTrack::Control &&
+             push.msg_type == FrameMsgType::ControlSyncHistoricalKeys) {
+    // KEY-3: Same-account E2EE historical K_epoch transfer relayed blindly by server.
+    teleneko::proto::control::SyncHistoricalKeysPayload ev;
+    if (!parse_proto(push.payload, ev) || ev.sender_device_id().empty() ||
+        ev.sealed_bundle().empty()) {
+      return;
+    }
+    const std::vector<uint8_t> bundle(ev.sealed_bundle().begin(), ev.sealed_bundle().end());
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      const auto kit = known_device_sign_pubs_.find(user_id_ + ":" + ev.sender_device_id());
+      if (kit != known_device_sign_pubs_.end() && device_keys_initialized_ && !user_id_.empty() &&
+          !device_id_.empty()) {
+        SecureByteBuffer dh_sk(device_dh_secret_.size());
+        std::memcpy(dh_sk.data(), device_dh_secret_.data(), device_dh_secret_.size());
+        const auto opened = EpochKeyDistributor::open_historical_keys_for_device(
+            user_id_, device_id_, dh_sk, kit->second, bundle);
+        if (opened.has_value()) {
+          for (const auto& entry : opened->entries) {
+            chat_epoch_keys_[entry.chat_id][entry.epoch] = entry.epoch_key;
+          }
+          last_status_message_ = "imported historical epoch keys from " + ev.sender_device_id();
+        }
+      } else {
+        // Queue until sender device pubkey can be fetched off the Asio event thread.
+        pending_historical_key_bundles_.push_back(
+            PendingHistoricalKeyBundle{ev.sender_device_id(), bundle});
+      }
     }
     notify_ui();
   } else if (push.track == FrameTrack::TrackA &&

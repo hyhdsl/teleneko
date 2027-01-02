@@ -16,6 +16,7 @@
 #include "teleneko/client/session/client_app_engine.hpp"
 #include "teleneko/shared/crypto/aead_cipher.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/epoch_key_distributor.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
 #include "teleneko/shared/protocol/canonical_serializer.hpp"
@@ -192,21 +193,109 @@ EngineResult<UserDeviceDirectoryView> ClientAppEngine::lookup_user_devices(
     dv.is_revoked = d.is_revoked();
     dv.last_seen_ms = d.last_seen_ms();
     dv.created_at_ms = d.created_at_ms();
+    dv.endorsed_by_device_id = d.endorsed_by_device_id();
+    dv.endorsement_sig.assign(d.endorsement_sig().begin(), d.endorsement_sig().end());
+    dv.endorsed_at_ms = d.endorsed_at_ms();
     out.devices.push_back(std::move(dv));
   }
   {
-    // Populate local TOFU cache for Ed25519 device signing keys (reject silent key substitution).
+    // Populate local TOFU cache for Ed25519 device signing keys and enforce KEY-2 peer active
+    // device roster TOFU pinning + cross-signature verification (anti-ghost-device injection).
     std::lock_guard<std::mutex> lock(state_mutex_);
     for (const auto& dv : out.devices) {
       const std::string key = device_pub_cache_key(out.user_id, dv.device_id);
       const auto it = known_device_sign_pubs_.find(key);
-      if (it == known_device_sign_pubs_.end()) {
-        known_device_sign_pubs_.emplace(key, dv.sign_ed25519_pub);
-      } else if (it->second != dv.sign_ed25519_pub) {
+      if (it != known_device_sign_pubs_.end() && it->second != dv.sign_ed25519_pub) {
         return EngineResult<UserDeviceDirectoryView>::failure(
             ProtocolErrorCode::InvalidSignature,
             "TOFU violation: server returned changed Ed25519 signing key for pinned device " +
                 dv.device_id);
+      }
+    }
+
+    const bool is_peer = (!user_id_.empty() && out.user_id != user_id_);
+    if (!is_peer) {
+      for (const auto& dv : out.devices) {
+        known_device_sign_pubs_[device_pub_cache_key(out.user_id, dv.device_id)] =
+            dv.sign_ed25519_pub;
+      }
+    } else {
+      auto& peer_trusted = trusted_peer_devices_[out.user_id];
+      const bool first_use = peer_trusted.empty();
+      if (first_use) {
+        // First-use TOFU: pin the peer's initial active device roster.
+        for (auto& dv : out.devices) {
+          known_device_sign_pubs_[device_pub_cache_key(out.user_id, dv.device_id)] =
+              dv.sign_ed25519_pub;
+          if (!dv.is_revoked) {
+            peer_trusted[dv.device_id] =
+                TrustedPeerDeviceInfo{dv.sign_ed25519_pub, dv.dh_x25519_pub};
+            dv.trusted = true;
+          }
+        }
+        untrusted_peer_devices_.erase(out.user_id);
+      } else {
+        // Subsequent lookups: verify existing device keys and require either prior trust or a
+        // valid Ed25519 cross-signature from an already-trusted device of the same peer (KEY-2).
+        std::vector<std::string> newly_untrusted;
+        // First pass: check pinned devices for silent sign or DH key substitution.
+        for (auto& dv : out.devices) {
+          if (dv.is_revoked) {
+            known_device_sign_pubs_.emplace(device_pub_cache_key(out.user_id, dv.device_id),
+                                            dv.sign_ed25519_pub);
+            continue;
+          }
+          const auto tit = peer_trusted.find(dv.device_id);
+          if (tit != peer_trusted.end()) {
+            if (tit->second.sign_ed25519_pub != dv.sign_ed25519_pub ||
+                tit->second.dh_x25519_pub != dv.dh_x25519_pub) {
+              return EngineResult<UserDeviceDirectoryView>::failure(
+                  ProtocolErrorCode::InvalidSignature,
+                  "TOFU violation: server mutated public keys of trusted peer device " +
+                      dv.device_id);
+            }
+            dv.trusted = true;
+          } else {
+            dv.trusted = false;
+          }
+        }
+        // Second pass (fixed-point): validate cross-signatures from trusted peer devices.
+        bool promoted = true;
+        while (promoted) {
+          promoted = false;
+          for (auto& dv : out.devices) {
+            if (dv.is_revoked || dv.trusted) continue;
+            if (dv.endorsed_by_device_id.empty() || dv.endorsement_sig.size() != 64U) continue;
+            const auto endorser_it = peer_trusted.find(dv.endorsed_by_device_id);
+            if (endorser_it == peer_trusted.end()) continue;
+            const auto preimage = shared::crypto::canonical_device_endorsement_payload(
+                out.user_id, dv.endorsed_by_device_id, dv.device_id, dv.sign_ed25519_pub,
+                dv.dh_x25519_pub, dv.endorsed_at_ms);
+            if (shared::crypto::ed25519_verify(preimage, dv.endorsement_sig,
+                                               endorser_it->second.sign_ed25519_pub)) {
+              peer_trusted[dv.device_id] =
+                  TrustedPeerDeviceInfo{dv.sign_ed25519_pub, dv.dh_x25519_pub};
+              known_device_sign_pubs_[device_pub_cache_key(out.user_id, dv.device_id)] =
+                  dv.sign_ed25519_pub;
+              dv.trusted = true;
+              promoted = true;
+            }
+          }
+        }
+        for (const auto& dv : out.devices) {
+          if (!dv.is_revoked && !dv.trusted) {
+            newly_untrusted.push_back(dv.device_id);
+          }
+        }
+        if (!newly_untrusted.empty()) {
+          out.unknown_new_device_warning = true;
+          out.untrusted_device_ids = newly_untrusted;
+          untrusted_peer_devices_[out.user_id] = std::move(newly_untrusted);
+          last_status_message_ =
+              "SECURITY WARNING: unverified new device(s) detected for " + out.user_id;
+        } else {
+          untrusted_peer_devices_.erase(out.user_id);
+        }
       }
     }
   }
@@ -585,7 +674,14 @@ EngineResult<MediaAttachment> ClientAppEngine::upload_track_a_media(
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     const auto it = chats_.find(chat_id);
-    if (it != chats_.end()) epoch = it->second.current_epoch;
+    if (it != chats_.end()) {
+      // BD-9: Archived chats are strictly read-only (block media upload locally).
+      if (it->second.is_archived) {
+        return EngineResult<MediaAttachment>::failure(ProtocolErrorCode::Forbidden,
+                                                      "chat is archived (read-only)");
+      }
+      epoch = it->second.current_epoch;
+    }
   }
 
   std::array<uint8_t, 32> file_key{};
@@ -732,38 +828,491 @@ EngineResult<state::ClientCheckpointView> ClientAppEngine::verify_chat_checkpoin
   std::memcpy(view.server_sig.data(), resp.server_sig().data(), 64U);
   view.created_at_ms = resp.created_at_ms();
 
+  return verify_checkpoint_against_pin(view);
+}
+
+EngineResult<state::ClientCheckpointView> ClientAppEngine::verify_checkpoint_against_pin(
+    const state::ClientCheckpointView& candidate) {
   std::lock_guard<std::mutex> lock(state_mutex_);
   const state::MerkleCheckpointVerifier verifier(server_checkpoint_pub_);
   std::optional<state::ClientCheckpointView> prev;
-  if (const auto it = verified_checkpoints_.find(chat_id); it != verified_checkpoints_.end()) {
-    if (view.checkpoint_seq == it->second.checkpoint_seq + 1U) {
+  if (const auto it = verified_checkpoints_.find(candidate.chat_id);
+      it != verified_checkpoints_.end()) {
+    if (candidate.checkpoint_seq < it->second.checkpoint_seq) {
+      return EngineResult<state::ClientCheckpointView>::failure(
+          ProtocolErrorCode::InvalidSignature,
+          "DB-2 violation: server checkpoint rollback detected");
+    }
+    if (candidate.checkpoint_seq == it->second.checkpoint_seq) {
+      if (candidate.merkle_root != it->second.merkle_root ||
+          candidate.prev_checkpoint_hash != it->second.prev_checkpoint_hash ||
+          candidate.range_end_seq != it->second.range_end_seq) {
+        return EngineResult<state::ClientCheckpointView>::failure(
+            ProtocolErrorCode::InvalidSignature,
+            "DB-2 violation: server checkpoint root fork/equivocation detected");
+      }
+    } else if (candidate.checkpoint_seq == it->second.checkpoint_seq + 1U) {
       prev = it->second;
-    } else if (view.checkpoint_seq < it->second.checkpoint_seq) {
-      return EngineResult<state::ClientCheckpointView>::failure(
-          ProtocolErrorCode::InvalidSignature, "server checkpoint rollback detected");
-    } else if (view.checkpoint_seq == it->second.checkpoint_seq &&
-               view.merkle_root != it->second.merkle_root) {
-      return EngineResult<state::ClientCheckpointView>::failure(
-          ProtocolErrorCode::InvalidSignature, "server checkpoint equivocation detected");
     }
   }
-  if (!verifier.verify_checkpoint(view, prev)) {
+  if (!verifier.verify_checkpoint(candidate, prev)) {
     return EngineResult<state::ClientCheckpointView>::failure(
         ProtocolErrorCode::InvalidSignature, "Merkle checkpoint signature or hash-chain invalid");
   }
-  verified_checkpoints_[chat_id] = view;
-  return EngineResult<state::ClientCheckpointView>::success(std::move(view));
+  verified_checkpoints_[candidate.chat_id] = candidate;
+  return EngineResult<state::ClientCheckpointView>::success(candidate);
 }
 
 EngineResult<crypto::GpgVerifyResult> ClientAppEngine::verify_message_gpg_signature(
     const std::string& sender_user_id,
     const shared::protocol::StructuredMessageContent& content,
     std::chrono::milliseconds timeout) {
-  const auto prof = get_profile(sender_user_id, "", timeout);
-  if (!prof.ok) return EngineResult<crypto::GpgVerifyResult>::failure(prof.code, prof.error);
+  // GPG-4: Enforce persisted peer GPG fingerprint TOFU pinning before trusting server key.
+  const auto tofu = check_peer_gpg_tofu(sender_user_id, timeout);
+  if (!tofu.ok) return EngineResult<crypto::GpgVerifyResult>::failure(tofu.code, tofu.error);
+  if (tofu.value->tofu_changed_warning) {
+    crypto::GpgVerifyResult blocked;
+    blocked.valid = false;
+    blocked.tofu_changed_warning = true;
+    blocked.status = crypto::GpgVerifyStatus::Invalid;
+    blocked.diagnostic = tofu.value->diagnostic;
+    return EngineResult<crypto::GpgVerifyResult>::success(std::move(blocked));
+  }
   const auto res = crypto::GpgDetachedSigner::verify_message_content(
-      content, prof.value->gpg_public_key_armored, prof.value->gpg_key_fingerprint);
+      content, tofu.value->public_key_armored, tofu.value->observed_fingerprint);
   return EngineResult<crypto::GpgVerifyResult>::success(res);
+}
+
+// ============================================================================
+// Batch 4 Security Pinning, Device Endorsement, Historical Key Sync & Archive
+// ============================================================================
+
+EngineResult<EmptyOk> ClientAppEngine::confirm_audit_policy_rotation() {
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (pending_audit_policy_.has_value()) {
+      pinned_audit_policy_ = *pending_audit_policy_;
+      pinned_audit_key_version_ = pending_audit_key_version_;
+      active_audit_policy_ = *pending_audit_policy_;
+      active_audit_key_version_ = pending_audit_key_version_;
+      pending_audit_policy_.reset();
+      pending_audit_key_version_ = 0;
+    }
+    audit_policy_pin_ok_ = true;
+    audit_policy_changed_warning_ = false;
+    last_status_message_ = "audit policy rotation confirmed";
+  }
+  notify_ui();
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+bool ClientAppEngine::audit_policy_pin_ok() const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return audit_policy_pin_ok_;
+}
+
+bool ClientAppEngine::audit_policy_changed_warning() const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return audit_policy_changed_warning_;
+}
+
+EngineResult<std::vector<UserGpgKeyHistoryItem>> ClientAppEngine::list_user_gpg_keys(
+    const std::string& user_id,
+    const std::string& username,
+    std::chrono::milliseconds timeout) {
+  teleneko::proto::control::ListUserGpgKeysRequest req;
+  req.set_user_id(user_id);
+  req.set_username(username);
+  const auto rpc = send_rpc_frame(FrameTrack::Control, FrameMsgType::ControlListUserGpgKeys,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<std::vector<UserGpgKeyHistoryItem>>::failure(rpc.code, rpc.error);
+  teleneko::proto::control::ListUserGpgKeysResponse resp;
+  if (!parse_proto(rpc.value->payload, resp)) {
+    return EngineResult<std::vector<UserGpgKeyHistoryItem>>::failure(
+        ProtocolErrorCode::BadFrameHeader, "malformed ListUserGpgKeysResponse");
+  }
+  std::vector<UserGpgKeyHistoryItem> out;
+  out.reserve(static_cast<size_t>(resp.keys_size()));
+  for (const auto& k : resp.keys()) {
+    out.push_back(UserGpgKeyHistoryItem{
+        k.fingerprint(), k.public_key_armored(), k.status(), k.created_at_ms(), k.retired_at_ms(),
+        k.revoked_at_ms(), k.handover_from_fingerprint(), k.handover_sig_armored()});
+  }
+  return EngineResult<std::vector<UserGpgKeyHistoryItem>>::success(std::move(out));
+}
+
+EngineResult<PeerGpgTofuCheckResult> ClientAppEngine::check_peer_gpg_tofu(
+    const std::string& user_id,
+    std::chrono::milliseconds timeout) {
+  std::string observed_fpr;
+  std::string observed_pub;
+  std::string handover_from;
+  std::string handover_sig;
+  std::vector<UserGpgKeyHistoryItem> history;
+
+  const auto hist_res = list_user_gpg_keys(user_id, "", timeout);
+  if (hist_res.ok && !hist_res.value->empty()) {
+    history = *hist_res.value;
+    for (const auto& item : history) {
+      if (item.status == "active") {
+        observed_fpr = MessageContentCodec::normalize_gpg_fingerprint(item.fingerprint);
+        observed_pub = item.public_key_armored;
+        handover_from = MessageContentCodec::normalize_gpg_fingerprint(item.handover_from_fingerprint);
+        handover_sig = item.handover_sig_armored;
+        break;
+      }
+    }
+  }
+  if (observed_fpr.empty()) {
+    const auto prof = get_profile(user_id, "", timeout);
+    if (!prof.ok) {
+      return EngineResult<PeerGpgTofuCheckResult>::failure(prof.code, prof.error);
+    }
+    if (!prof.value->gpg_key_fingerprint.empty()) {
+      observed_fpr =
+          MessageContentCodec::normalize_gpg_fingerprint(prof.value->gpg_key_fingerprint);
+      observed_pub = prof.value->gpg_public_key_armored;
+    }
+  }
+
+  PeerGpgTofuCheckResult out;
+  out.observed_fingerprint = observed_fpr;
+  out.public_key_armored = observed_pub;
+  if (observed_fpr.empty()) {
+    out.tofu_status = GpgTofuStatus::Unpinned;
+    out.diagnostic = "peer has no active hosted GPG key";
+    return EngineResult<PeerGpgTofuCheckResult>::success(std::move(out));
+  }
+
+  std::string pinned_fpr;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (const auto it = pinned_gpg_keys_.find(user_id); it != pinned_gpg_keys_.end()) {
+      pinned_fpr = it->second.first;
+    } else {
+      pinned_gpg_keys_[user_id] = {observed_fpr, now_utc_ms()};
+      out.pinned_fingerprint = observed_fpr;
+      out.tofu_status = GpgTofuStatus::Trusted;
+      out.diagnostic = "pinned peer GPG fingerprint via TOFU";
+      return EngineResult<PeerGpgTofuCheckResult>::success(std::move(out));
+    }
+  }
+
+  out.pinned_fingerprint = pinned_fpr;
+  if (pinned_fpr == observed_fpr) {
+    out.tofu_status = GpgTofuStatus::Trusted;
+    out.diagnostic = "peer GPG fingerprint matches persisted Vault TOFU pin";
+    return EngineResult<PeerGpgTofuCheckResult>::success(std::move(out));
+  }
+
+  // Fingerprint changed! Attempt optional old-GPG-key handover proof verification before warning.
+  if (!handover_sig.empty() && handover_from == pinned_fpr) {
+    for (const auto& old_item : history) {
+      if (MessageContentCodec::normalize_gpg_fingerprint(old_item.fingerprint) == pinned_fpr &&
+          old_item.status != "revoked" && !old_item.public_key_armored.empty()) {
+        const auto ho_ver = crypto::GpgDetachedSigner::verify_gpg_key_handover(
+            user_id, pinned_fpr, old_item.public_key_armored, observed_fpr, handover_sig);
+        if (ho_ver.valid) {
+          {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            pinned_gpg_keys_[user_id] = {observed_fpr, now_utc_ms()};
+          }
+          out.pinned_fingerprint = observed_fpr;
+          out.tofu_status = GpgTofuStatus::Trusted;
+          out.tofu_changed_warning = false;
+          out.handover_verified = true;
+          out.diagnostic = "peer GPG key rotation verified via old-key handover proof";
+          return EngineResult<PeerGpgTofuCheckResult>::success(std::move(out));
+        }
+        break;
+      }
+    }
+  }
+
+  out.tofu_status = GpgTofuStatus::ChangedWarning;
+  out.tofu_changed_warning = true;
+  out.diagnostic = "GPG TOFU WARNING: peer fingerprint changed from " + pinned_fpr + " to " +
+                   observed_fpr + " without valid old-key handover proof";
+  return EngineResult<PeerGpgTofuCheckResult>::success(std::move(out));
+}
+
+EngineResult<EmptyOk> ClientAppEngine::confirm_peer_gpg_fingerprint(
+    const std::string& user_id,
+    const std::string& new_fingerprint) {
+  if (!PrefixedUuidV7::parse_expecting(user_id, EntityPrefix::User).has_value() ||
+      !MessageContentCodec::is_valid_gpg_fingerprint(new_fingerprint)) {
+    return EngineResult<EmptyOk>::failure(ProtocolErrorCode::InvalidIdentifier,
+                                          "invalid user_id or GPG fingerprint");
+  }
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    pinned_gpg_keys_[user_id] = {
+        MessageContentCodec::normalize_gpg_fingerprint(new_fingerprint), now_utc_ms()};
+  }
+  notify_ui();
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<EmptyOk> ClientAppEngine::endorse_own_device(
+    const std::string& target_device_id,
+    const std::array<uint8_t, 32>& target_sign_ed25519_pub,
+    const std::array<uint8_t, 32>& target_dh_x25519_pub,
+    std::chrono::milliseconds timeout) {
+  const int64_t endorsed_at_ms = now_utc_ms();
+  teleneko::proto::control::EndorseDeviceRequest req;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!authenticated_ || is_guest_ || device_id_.empty() || !device_keys_initialized_) {
+      return EngineResult<EmptyOk>::failure(
+          ProtocolErrorCode::Forbidden, "registered authenticated device required to endorse");
+    }
+    std::array<uint8_t, 32> pk_tmp{};
+    const auto ed_sk = derive_ed25519_sk(device_sign_seed_, pk_tmp);
+    const auto preimage = shared::crypto::canonical_device_endorsement_payload(
+        user_id_, device_id_, target_device_id, target_sign_ed25519_pub, target_dh_x25519_pub,
+        endorsed_at_ms);
+    const auto sig = shared::crypto::ed25519_sign(preimage, ed_sk);
+    if (!sig.has_value()) {
+      return EngineResult<EmptyOk>::failure(ProtocolErrorCode::InternalError,
+                                            "failed to sign device endorsement");
+    }
+    req.set_target_device_id(target_device_id);
+    req.set_endorsement_sig(sig->data(), sig->size());
+    req.set_endorsed_at_ms(endorsed_at_ms);
+  }
+  const auto rpc = send_rpc_frame(FrameTrack::Control, FrameMsgType::ControlEndorseDevice,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<EmptyOk> ClientAppEngine::trust_peer_device(
+    const std::string& user_id,
+    const std::string& device_id,
+    const std::array<uint8_t, 32>& sign_ed25519_pub,
+    const std::array<uint8_t, 32>& dh_x25519_pub) {
+  if (!PrefixedUuidV7::parse_expecting(user_id, EntityPrefix::User).has_value() ||
+      !PrefixedUuidV7::parse_expecting(device_id, EntityPrefix::Device).has_value()) {
+    return EngineResult<EmptyOk>::failure(ProtocolErrorCode::InvalidIdentifier,
+                                          "invalid user_id or device_id");
+  }
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    trusted_peer_devices_[user_id][device_id] =
+        TrustedPeerDeviceInfo{sign_ed25519_pub, dh_x25519_pub};
+    known_device_sign_pubs_[device_pub_cache_key(user_id, device_id)] = sign_ed25519_pub;
+    if (auto uit = untrusted_peer_devices_.find(user_id); uit != untrusted_peer_devices_.end()) {
+      auto& vec = uit->second;
+      vec.erase(std::remove(vec.begin(), vec.end(), device_id), vec.end());
+      if (vec.empty()) {
+        untrusted_peer_devices_.erase(uit);
+      }
+    }
+  }
+  notify_ui();
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+bool ClientAppEngine::has_unknown_peer_device_warning(std::string_view user_id) const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (user_id.empty()) {
+    return !untrusted_peer_devices_.empty();
+  }
+  const auto it = untrusted_peer_devices_.find(std::string(user_id));
+  return it != untrusted_peer_devices_.end() && !it->second.empty();
+}
+
+EngineResult<std::vector<uint8_t>> ClientAppEngine::export_historical_epoch_keys_for_device(
+    const std::string& target_device_id,
+    const std::array<uint8_t, 32>& target_dh_x25519_pub) const {
+  std::string self_uid;
+  std::string self_did;
+  std::vector<shared::crypto::HistoricalEpochKeyEntry> entries;
+  SecureByteBuffer ed_sk;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!device_keys_initialized_ || user_id_.empty() || device_id_.empty() || is_guest_) {
+      return EngineResult<std::vector<uint8_t>>::failure(
+          ProtocolErrorCode::Forbidden, "registered device identity required to export keys");
+    }
+    self_uid = user_id_;
+    self_did = device_id_;
+    std::array<uint8_t, 32> pk_tmp{};
+    ed_sk = derive_ed25519_sk(device_sign_seed_, pk_tmp);
+    for (const auto& [cid, epoch_map] : chat_epoch_keys_) {
+      for (const auto& [ep, key] : epoch_map) {
+        entries.push_back(shared::crypto::HistoricalEpochKeyEntry{cid, ep, key});
+      }
+    }
+  }
+
+  auto sealed = shared::crypto::EpochKeyDistributor::seal_historical_keys_for_device(
+      self_uid, self_did, ed_sk, target_device_id, target_dh_x25519_pub, entries, now_utc_ms());
+  for (auto& e : entries) {
+    sodium_memzero(e.epoch_key.data(), e.epoch_key.size());
+  }
+  if (!sealed.has_value()) {
+    return EngineResult<std::vector<uint8_t>>::failure(
+        ProtocolErrorCode::InternalError, "failed to seal historical epoch key bundle");
+  }
+  return EngineResult<std::vector<uint8_t>>::success(std::move(*sealed));
+}
+
+EngineResult<size_t> ClientAppEngine::import_historical_epoch_keys_bundle(
+    std::span<const uint8_t> sealed_bundle,
+    const std::array<uint8_t, 32>& sender_sign_ed25519_pub) {
+  std::string self_uid;
+  std::string self_did;
+  SecureByteBuffer dh_sk;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!device_keys_initialized_ || user_id_.empty() || device_id_.empty() || is_guest_) {
+      return EngineResult<size_t>::failure(
+          ProtocolErrorCode::Forbidden, "registered device identity required to import keys");
+    }
+    self_uid = user_id_;
+    self_did = device_id_;
+    dh_sk = SecureByteBuffer(device_dh_secret_.size());
+    std::memcpy(dh_sk.data(), device_dh_secret_.data(), device_dh_secret_.size());
+  }
+
+  const auto opened = shared::crypto::EpochKeyDistributor::open_historical_keys_for_device(
+      self_uid, self_did, dh_sk, sender_sign_ed25519_pub, sealed_bundle);
+  if (!opened.has_value()) {
+    return EngineResult<size_t>::failure(
+        ProtocolErrorCode::InvalidSignature,
+        "historical epoch key bundle authentication or decryption failed");
+  }
+
+  size_t installed = 0;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    for (const auto& entry : opened->entries) {
+      chat_epoch_keys_[entry.chat_id][entry.epoch] = entry.epoch_key;
+      ++installed;
+    }
+  }
+  notify_ui();
+  return EngineResult<size_t>::success(installed);
+}
+
+EngineResult<size_t> ClientAppEngine::send_historical_epoch_keys_to_own_device(
+    const std::string& target_device_id,
+    std::chrono::milliseconds timeout) {
+  std::string self_uid;
+  size_t key_count = 0;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!authenticated_ || is_guest_ || user_id_.empty() || device_id_.empty()) {
+      return EngineResult<size_t>::failure(
+          ProtocolErrorCode::Forbidden, "authenticated registered device required");
+    }
+    self_uid = user_id_;
+    for (const auto& [cid, emap] : chat_epoch_keys_) {
+      key_count += emap.size();
+    }
+  }
+
+  const auto dir = lookup_user_devices(self_uid, "", timeout);
+  if (!dir.ok) {
+    return EngineResult<size_t>::failure(dir.code, dir.error);
+  }
+  std::optional<std::array<uint8_t, 32>> target_dh_pub;
+  for (const auto& d : dir.value->devices) {
+    if (d.device_id == target_device_id && !d.is_revoked) {
+      target_dh_pub = d.dh_x25519_pub;
+      break;
+    }
+  }
+  if (!target_dh_pub.has_value()) {
+    return EngineResult<size_t>::failure(ProtocolErrorCode::NotFound,
+                                         "target own active device not found");
+  }
+
+  const auto bundle = export_historical_epoch_keys_for_device(target_device_id, *target_dh_pub);
+  if (!bundle.ok) {
+    return EngineResult<size_t>::failure(bundle.code, bundle.error);
+  }
+
+  teleneko::proto::control::SyncHistoricalKeysPayload req;
+  req.set_target_device_id(target_device_id);
+  req.set_sealed_bundle(bundle.value->data(), bundle.value->size());
+  const auto rpc = send_rpc_frame(FrameTrack::Control, FrameMsgType::ControlSyncHistoricalKeys,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) {
+    return EngineResult<size_t>::failure(rpc.code, rpc.error);
+  }
+  return EngineResult<size_t>::success(key_count);
+}
+
+EngineResult<size_t> ClientAppEngine::process_pending_historical_key_bundles(
+    std::chrono::milliseconds timeout) {
+  std::vector<PendingHistoricalKeyBundle> queued;
+  std::string self_uid;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (pending_historical_key_bundles_.empty()) {
+      return EngineResult<size_t>::success(0U);
+    }
+    queued.swap(pending_historical_key_bundles_);
+    self_uid = user_id_;
+  }
+
+  if (!self_uid.empty()) {
+    (void)lookup_user_devices(self_uid, "", timeout);
+  }
+
+  size_t total_installed = 0;
+  for (const auto& item : queued) {
+    std::optional<std::array<uint8_t, 32>> sender_pub;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      const auto kit =
+          known_device_sign_pubs_.find(device_pub_cache_key(self_uid, item.sender_device_id));
+      if (kit != known_device_sign_pubs_.end()) {
+        sender_pub = kit->second;
+      }
+    }
+    if (!sender_pub.has_value()) continue;
+    const auto imp = import_historical_epoch_keys_bundle(item.sealed_bundle, *sender_pub);
+    if (imp.ok) {
+      total_installed += *imp.value;
+    }
+  }
+  return EngineResult<size_t>::success(total_installed);
+}
+
+EngineResult<EmptyOk> ClientAppEngine::archive_chat(const std::string& chat_id,
+                                                    bool archived,
+                                                    std::chrono::milliseconds timeout) {
+  teleneko::proto::track_a::ArchiveChatRequest req;
+  req.set_chat_id(chat_id);
+  req.set_archived(archived);
+  const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAArchiveChat,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  teleneko::proto::track_a::ArchiveChatResponse resp;
+  if (!parse_proto(rpc.value->payload, resp)) {
+    return EngineResult<EmptyOk>::failure(ProtocolErrorCode::BadFrameHeader,
+                                          "malformed ArchiveChatResponse");
+  }
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto it = chats_.find(chat_id);
+    if (it != chats_.end()) {
+      it->second.status = resp.status().empty() ? (archived ? "archived" : "active") : resp.status();
+      it->second.is_archived = (it->second.status == "archived");
+      it->second.archived_at_ms = resp.archived_at_ms();
+    }
+  }
+  notify_ui();
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+size_t ClientAppEngine::count_local_epoch_keys(std::string_view chat_id) const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  const auto it = chat_epoch_keys_.find(std::string(chat_id));
+  return it == chat_epoch_keys_.end() ? 0U : it->second.size();
 }
 
 // ============================================================================
