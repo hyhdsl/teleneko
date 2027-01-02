@@ -643,7 +643,7 @@ StorageResult<UserRecord> MysqlTrackAStore::find_user_by_username(std::string_vi
 
 StorageStatus MysqlTrackAStore::update_user_totp_step(std::string_view user_id, int64_t last_step) {
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto st = exec_unlocked(
+  auto st = exec_unlocked(
       "UPDATE users SET totp_last_step=" + std::to_string(last_step) +
       " WHERE user_id=" + quote_str_unlocked(user_id) +
       " AND totp_last_step < " + std::to_string(last_step));
@@ -743,7 +743,7 @@ StorageStatus MysqlTrackAStore::compare_and_swap_user_recovery_codes_json(
     std::string_view expected_old_json,
     std::string_view new_json) {
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto st = exec_unlocked(
+  auto st = exec_unlocked(
       "UPDATE users SET recovery_codes_hash_json=" + quote_str_unlocked(new_json) +
       " WHERE user_id=" + quote_str_unlocked(user_id) +
       " AND recovery_codes_hash_json = CAST(" + quote_str_unlocked(expected_old_json) +
@@ -1428,7 +1428,7 @@ MysqlTrackAStore::list_checkpoint_key_rotations() {
     if (new_b.size() == 32U) std::copy(new_b.begin(), new_b.end(), cert.new_ed25519_pub.begin());
     cert.valid_from_ms = field_i64(row, 3);
     if (sig_b.size() == 64U) std::copy(sig_b.begin(), sig_b.end(), cert.signed_by_old_key.begin());
-    out.push_back(std::move(cert));
+    out.push_back(cert);
   }
   return StorageResult<std::vector<shared::crypto::CheckpointKeyRotationCert>>::success(
       std::move(out));

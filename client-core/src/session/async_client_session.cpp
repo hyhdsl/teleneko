@@ -243,7 +243,8 @@ void AsyncClientSession::begin_connect() {
 
   resolver_.async_resolve(
       cfg_.host, std::to_string(cfg_.port),
-      [this, s](const asio::error_code& ec, asio::ip::tcp::resolver::results_type endpoints) {
+      [this, s](const asio::error_code& ec,
+                const asio::ip::tcp::resolver::results_type& endpoints) {
         if (stop_requested_.load(std::memory_order_acquire) || stream_.get() != s.get()) return;
         if (ec) {
           handle_transport_error("DNS resolve failed: " + ec.message());

@@ -19,6 +19,8 @@ option(TELENEKO_ENABLE_VIDEO_PREVIEW "Enable optional LGPL FFmpeg in-memory vide
 option(TELENEKO_WERROR "Treat compiler warnings as errors on teleneko targets" OFF)
 option(TELENEKO_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
 option(TELENEKO_ENABLE_TSAN "Enable ThreadSanitizer (GCC/Clang; mutually exclusive with ASan/UBSan)" OFF)
+option(TELENEKO_ENABLE_COVERAGE "Enable GCC/Clang line and branch coverage instrumentation (gcovr)" OFF)
+option(TELENEKO_BUILD_FUZZERS "Build libFuzzer targets under tests/fuzz (requires Clang)" OFF)
 
 if(TELENEKO_BUILD_SERVER AND NOT TELENEKO_IS_LINUX)
   message(FATAL_ERROR "server-core and server-cli are supported on x86-64 Linux only.")
@@ -47,13 +49,28 @@ else()
     target_compile_options(teleneko_project_options INTERFACE
       -Wno-stringop-overflow -Wno-restrict -Wno-mismatched-new-delete)
   endif()
+  # Standalone Asio 1.22 (Debian 12) checks <experimental/coroutine> under Clang instead of
+  # C++20 <coroutine>; explicitly enable standard C++20 coroutine support for Clang builds.
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_definitions(teleneko_project_options INTERFACE
+      ASIO_HAS_CO_AWAIT=1
+      ASIO_HAS_STD_COROUTINE=1)
+  endif()
   if(TELENEKO_WERROR)
     target_compile_options(teleneko_project_options INTERFACE -Werror)
   endif()
   if(TELENEKO_ENABLE_SANITIZERS AND TELENEKO_ENABLE_TSAN)
     message(FATAL_ERROR "TELENEKO_ENABLE_SANITIZERS and TELENEKO_ENABLE_TSAN are mutually exclusive.")
   endif()
-  if(TELENEKO_ENABLE_SANITIZERS)
+  if(TELENEKO_BUILD_FUZZERS)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      message(FATAL_ERROR "TELENEKO_BUILD_FUZZERS requires Clang (-DCMAKE_CXX_COMPILER=clang++).")
+    endif()
+    target_compile_options(teleneko_project_options INTERFACE
+      -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
+    target_link_options(teleneko_project_options INTERFACE
+      -fsanitize=address,undefined -fno-omit-frame-pointer)
+  elseif(TELENEKO_ENABLE_SANITIZERS)
     target_compile_options(teleneko_project_options INTERFACE
       -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(teleneko_project_options INTERFACE
@@ -63,6 +80,10 @@ else()
       -fsanitize=thread -fno-omit-frame-pointer -Wno-tsan -Wno-mismatched-new-delete)
     target_link_options(teleneko_project_options INTERFACE
       -fsanitize=thread -fno-omit-frame-pointer)
+  endif()
+  if(TELENEKO_ENABLE_COVERAGE)
+    target_compile_options(teleneko_project_options INTERFACE --coverage -O0 -g)
+    target_link_options(teleneko_project_options INTERFACE --coverage)
   endif()
 endif()
 
@@ -118,4 +139,8 @@ endif()
 if(TELENEKO_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(TELENEKO_BUILD_FUZZERS)
+  add_subdirectory(tests/fuzz)
 endif()

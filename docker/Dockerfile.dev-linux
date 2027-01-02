@@ -29,4 +29,17 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     libcli11-dev \
     libgtest-dev
 
+# Batch 6 L1/L2/L3 audit toolchain (Clang, clang-tidy, libFuzzer runtime, gcovr, OpenSSL CLI).
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+    clang \
+    clang-tidy \
+    libclang-rt-14-dev \
+    libfuzzer-14-dev \
+    gcovr \
+    python3 \
+    openssl \
+    ccache
+
 WORKDIR /workspace

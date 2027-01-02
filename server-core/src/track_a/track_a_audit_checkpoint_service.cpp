@@ -23,10 +23,7 @@
 namespace teleneko::server::track_a {
 
 using shared::identity::EntityPrefix;
-using shared::identity::PermissionBit;
 using shared::identity::PrefixedUuidV7;
-using shared::identity::has_permission;
-using shared::identity::role_to_string;
 using shared::protocol::CanonicalSerializer;
 using shared::protocol::ProtocolErrorCode;
 
@@ -201,7 +198,7 @@ storage::StorageStatus TrackAChatService::record_audit_event(
   ser.write_i64(rec.created_at_ms);
   rec.entry_hash = shared::crypto::sha256_digest(ser.span());
 
-  const auto st = store_.append_audit_log(rec);
+  auto st = store_.append_audit_log(rec);
   if (st.ok()) {
     last_audit_hash_ = rec.entry_hash;
   }

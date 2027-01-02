@@ -1354,7 +1354,10 @@ TEST(Batch1BoundaryTests, BD5JoinedEpochHistoryMediaCutoffAndPendingRejection) {
         u.user_id, res.value->device_id, std::move(kp));
   };
 
-  const auto [alice_id, alice_dev, alice_kp] = make_user("bd5_alice");
+  const auto alice = make_user("bd5_alice");
+  const auto& alice_id = std::get<0>(alice);
+  const auto& alice_dev = std::get<1>(alice);
+  const auto& alice_kp = std::get<2>(alice);
   const auto [bob_id, bob_dev, bob_kp] = make_user("bd5_bob");
   const auto [carol_id, carol_dev, carol_kp] = make_user("bd5_carol");
 

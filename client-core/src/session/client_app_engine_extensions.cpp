@@ -28,8 +28,6 @@ namespace teleneko::client::session {
 namespace {
 
 using shared::crypto::AuditPolicyConfig;
-using shared::crypto::AuditPolicyMode;
-using shared::crypto::AuditorPublicKey;
 using shared::crypto::Ed25519KeyPair;
 using shared::crypto::SecureByteBuffer;
 using shared::crypto::X25519KeyPair;

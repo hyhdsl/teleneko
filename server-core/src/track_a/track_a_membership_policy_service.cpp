@@ -28,7 +28,6 @@ using shared::identity::PrefixedUuidV7;
 using shared::identity::has_permission;
 using shared::identity::role_rank;
 using shared::identity::role_to_string;
-using shared::protocol::CanonicalSerializer;
 using shared::protocol::ProtocolErrorCode;
 
 size_t TrackAChatService::seal_fresh_epoch_key_for_active_members(
@@ -590,7 +589,7 @@ TrackAChatService::lookup_user_devices(std::string_view user_id,
   UserDeviceLookupResult out;
   out.user_id = user_res.value->user_id;
   out.username = user_res.value->username;
-  out.devices = std::move(*devs.value);
+  out.devices = *devs.value;
   return storage::StorageResult<UserDeviceLookupResult>::success(std::move(out));
 }
 
@@ -948,7 +947,7 @@ storage::StorageStatus TrackAChatService::rename_chat(std::string_view chat_id,
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
                                          "actor lacks ManageChatProfile permission to rename chat");
   }
-  const auto st = store_.rename_chat(chat_id, new_title);
+  auto st = store_.rename_chat(chat_id, new_title);
   if (st.ok()) {
     (void)record_audit_event(actor_user_id, "admin", "TRACK_A_CHAT_RENAMED",
                              std::string(chat_id), std::string(chat_id), "{}", now_ms);
@@ -974,7 +973,7 @@ storage::StorageStatus TrackAChatService::archive_chat(std::string_view chat_id,
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
                                          "actor lacks ArchiveChat permission");
   }
-  const auto st = store_.set_chat_status(chat_id, "archived", now_ms);
+  auto st = store_.set_chat_status(chat_id, "archived", now_ms);
   if (st.ok()) {
     (void)record_audit_event(actor_user_id, "admin", "TRACK_A_CHAT_ARCHIVED",
                              std::string(chat_id), std::string(chat_id), "{}", now_ms);
@@ -1000,7 +999,7 @@ storage::StorageStatus TrackAChatService::unarchive_chat(std::string_view chat_i
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
                                          "actor lacks ArchiveChat permission");
   }
-  const auto st = store_.set_chat_status(chat_id, "active", std::nullopt);
+  auto st = store_.set_chat_status(chat_id, "active", std::nullopt);
   if (st.ok()) {
     (void)record_audit_event(actor_user_id, "admin", "TRACK_A_CHAT_UNARCHIVED",
                              std::string(chat_id), std::string(chat_id), "{}", now_ms);
@@ -1034,8 +1033,8 @@ storage::StorageStatus TrackAChatService::transfer_ownership(std::string_view ch
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
                                          "cannot transfer ownership of a direct chat");
   }
-  const auto st = store_.transfer_chat_ownership_atomic(chat_id, current_owner_id,
-                                                        new_owner_user_id, now_ms);
+  auto st = store_.transfer_chat_ownership_atomic(chat_id, current_owner_id,
+                                                  new_owner_user_id, now_ms);
   if (st.ok()) {
     (void)record_audit_event(current_owner_id, "admin", "TRACK_A_OWNERSHIP_TRANSFERRED",
                              std::string(chat_id), std::string(new_owner_user_id), "{}", now_ms);
@@ -1072,8 +1071,8 @@ storage::StorageStatus TrackAChatService::mute_member(std::string_view chat_id,
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
                                          "cannot mute a member with equal or higher role");
   }
-  const auto st = store_.set_member_muted_until(chat_id, target_principal_id,
-                                                muted_until_ms < 0 ? 0 : muted_until_ms, now_ms);
+  auto st = store_.set_member_muted_until(chat_id, target_principal_id,
+                                          muted_until_ms < 0 ? 0 : muted_until_ms, now_ms);
   if (st.ok()) {
     (void)record_audit_event(
         actor_user_id, "admin",
@@ -1125,7 +1124,7 @@ storage::StorageStatus TrackAChatService::set_chat_slow_mode(std::string_view ch
     return storage::StorageStatus::error(ProtocolErrorCode::Forbidden,
                                          "actor lacks ManageChatPolicy permission to configure chat slow mode");
   }
-  const auto st = store_.update_chat_slow_mode(chat_id, max_msgs_per_min);
+  auto st = store_.update_chat_slow_mode(chat_id, max_msgs_per_min);
   if (st.ok()) {
     (void)record_audit_event(
         actor_user_id, "admin", "TRACK_A_CHAT_SLOW_MODE_UPDATED",

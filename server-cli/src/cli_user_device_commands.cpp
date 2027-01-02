@@ -22,14 +22,8 @@ namespace {
 
 using shared::crypto::Ed25519KeyPair;
 using shared::crypto::TotpAuthenticator;
-using shared::identity::ChatRole;
 using shared::identity::EntityPrefix;
 using shared::identity::PrefixedUuidV7;
-using shared::identity::default_permission_mask;
-using shared::identity::role_to_string;
-using server::storage::ChatMemberRecord;
-using server::storage::ChatRecord;
-using server::storage::UserRecord;
 
 std::string resolve_user_id_unlocked(server::storage::ITrackAStore& store,
                                      std::string_view user_id,
