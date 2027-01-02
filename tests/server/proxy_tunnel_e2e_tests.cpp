@@ -253,7 +253,6 @@ class LoopbackTestProxy {
     }
 
     void start_relay() {
-      owner.established_.fetch_add(1);
       pump_c2u();
       pump_u2c();
     }
@@ -331,6 +330,9 @@ class LoopbackTestProxy {
                   const uint8_t target_method = need_auth ? 0x02U : 0x00U;
                   const bool offered = std::find(methods->begin(), methods->end(),
                                                  target_method) != methods->end();
+                  if (!offered) {
+                    self->owner.auth_failures_.fetch_add(1);
+                  }
                   auto reply = std::make_shared<std::array<uint8_t, 2>>(
                       std::array<uint8_t, 2>{0x05U,
                                              offered ? target_method : static_cast<uint8_t>(0xFFU)});
@@ -338,7 +340,6 @@ class LoopbackTestProxy {
                       self->client_sock, asio::buffer(*reply),
                       [self, reply, offered, need_auth](const asio::error_code& wec, std::size_t) {
                         if (wec || !offered) {
-                          if (!offered) self->owner.auth_failures_.fetch_add(1);
                           self->close_both();
                           return;
                         }
@@ -385,13 +386,15 @@ class LoopbackTestProxy {
                                                pbuf->size());
                         const bool ok = (user == self->owner.expected_user_ &&
                                          pass == self->owner.expected_pass_);
+                        if (!ok) {
+                          self->owner.auth_failures_.fetch_add(1);
+                        }
                         auto resp = std::make_shared<std::array<uint8_t, 2>>(
                             std::array<uint8_t, 2>{0x01U, static_cast<uint8_t>(ok ? 0x00U : 0x01U)});
                         asio::async_write(
                             self->client_sock, asio::buffer(*resp),
                             [self, resp, ok](const asio::error_code& wec, std::size_t) {
                               if (wec || !ok) {
-                                if (!ok) self->owner.auth_failures_.fetch_add(1);
                                 self->close_both();
                                 return;
                               }
@@ -472,6 +475,9 @@ class LoopbackTestProxy {
             asio::async_connect(
                 self->upstream_sock, eps,
                 [self](const asio::error_code& cec, const asio::ip::tcp::endpoint&) {
+                  if (!cec) {
+                    self->owner.established_.fetch_add(1);
+                  }
                   auto rep = std::make_shared<std::array<uint8_t, 10>>(
                       std::array<uint8_t, 10>{0x05U, static_cast<uint8_t>(cec ? 0x05U : 0x00U),
                                               0x00U, 0x01U, 127, 0, 0, 1, 0, 0});
@@ -571,6 +577,7 @@ class LoopbackTestProxy {
                                       });
                     return;
                   }
+                  self->owner.established_.fetch_add(1);
                   auto resp = std::make_shared<std::string>(
                       "HTTP/1.1 200 Connection Established\r\n\r\n");
                   asio::async_write(
