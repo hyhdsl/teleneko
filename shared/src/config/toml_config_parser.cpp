@@ -1,6 +1,11 @@
 /**
  * @file toml_config_parser.cpp
  * @brief Implementation of the zero-dependency TOML v1.0 subset parser.
+ *
+ * Parses flat and sectioned TOML documents in a single linear pass over lines,
+ * normalizing CRLF endings, stripping unquoted `#` comments, rejecting
+ * unsupported escape sequences or malformed numeric tokens, and enforcing
+ * integer range bounds on narrowed accessors (`get_u16`, `get_u32`).
  */
 
 #include "teleneko/shared/config/toml_config_parser.hpp"
@@ -83,6 +88,7 @@ bool parse_quoted_string(std::string_view raw, std::string& out, std::string& er
     return false;
   }
   if (raw.front() == '\'' && raw.back() == '\'') {
+    // Literal single-quoted string: copy inner bytes verbatim without escape handling.
     out.assign(raw.substr(1, raw.size() - 2));
     return true;
   }
@@ -92,6 +98,7 @@ bool parse_quoted_string(std::string_view raw, std::string& out, std::string& er
   }
   out.clear();
   out.reserve(raw.size() - 2);
+  // Basic double-quoted string: decode only the supported 5-escape subset; reject unknown escapes.
   for (size_t i = 1; i + 1 < raw.size(); ++i) {
     const char c = raw[i];
     if (c == '\\') {
@@ -129,6 +136,7 @@ bool parse_int_value(std::string_view raw, int64_t& out) {
   for (size_t i = 0; i < raw.size(); ++i) {
     const char c = raw[i];
     if (c == '_') {
+      // TOML forbids leading or trailing numeric underscores.
       if (i == 0 || i + 1 == raw.size()) return false;
       continue;
     }
@@ -137,10 +145,12 @@ bool parse_int_value(std::string_view raw, int64_t& out) {
   try {
     size_t consumed = 0;
     const long long val = std::stoll(cleaned, &consumed, 10);
+    // Reject partial parses such as "123abc" or floating-point "12.34".
     if (consumed != cleaned.size()) return false;
     out = static_cast<int64_t>(val);
     return true;
   } catch (...) {
+    // Catch std::invalid_argument and std::out_of_range (64-bit overflow).
     return false;
   }
 }

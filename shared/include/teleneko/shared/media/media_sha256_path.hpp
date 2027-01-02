@@ -6,6 +6,10 @@
  * (`blobs/<xx>/<yy>/<sha256>`). By keying storage strictly on content digest rather than
  * `chat_id` (`c_<uuidv7>`), filesystem metadata does not leak chat membership or topology,
  * and strict hex validation eliminates path-traversal attacks.
+ *
+ * @note Track isolation: Used exclusively by Track A Content-Addressed Storage (CAS) media
+ *       and avatars. Track B ephemeral media is strictly RAM-only and never touches disk.
+ * @note Thread-safety: All functions are stateless, pure transformations and thread-safe.
  */
 
 #pragma once

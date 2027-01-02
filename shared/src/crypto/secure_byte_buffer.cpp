@@ -1,6 +1,13 @@
 /**
  * @file secure_byte_buffer.cpp
  * @brief Implementation of SecureByteBuffer and compiler-resistant memory zeroization.
+ *
+ * Secret-memory zeroization boundary:
+ * - Every destruction, explicit `wipe()`, or move-assignment overwrite invokes
+ *   `wipe_memory()`, which applies BOTH `sodium_memzero()` and `OPENSSL_cleanse()`
+ *   to defeat dead-store elimination across GCC/Clang/MSVC optimizers.
+ * - Equality checks use `sodium_memcmp()` for constant-time comparison (after
+ *   length matching) to avoid timing side channels on MACs, keys, or OTPs.
  */
 
 #include "teleneko/shared/crypto/secure_byte_buffer.hpp"
@@ -51,6 +58,7 @@ SecureByteBuffer::SecureByteBuffer(SecureByteBuffer&& other) noexcept
 
 SecureByteBuffer& SecureByteBuffer::operator=(SecureByteBuffer&& other) noexcept {
   if (this != &other) {
+    // Scrub previously owned secret bytes before releasing/replacing the underlying storage.
     wipe();
     data_ = std::move(other.data_);
   }
@@ -80,6 +88,7 @@ bool SecureByteBuffer::constant_time_equals(std::span<const uint8_t> other) cons
   if (data_.empty()) {
     return true;
   }
+  // Constant-time bytewise comparison avoids early-exit timing leaks.
   return sodium_memcmp(data_.data(), other.data(), data_.size()) == 0;
 }
 

@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """L3 external black-box TLS 1.3 / zero-ticket / SPKI verification script.
 
-Probes a live Teleneko TLS gateway using the external `openssl` CLI and asserts:
+Probes a live Teleneko TLS gateway using the external `openssl` CLI (decoupled
+from Teleneko's own client TLS stack) and asserts four transport invariants:
   1. TLS 1.2 connections are strictly rejected (`tls12_rejected == True`).
   2. TLS 1.3 connections succeed (`tls13_accepted == True`).
-  3. Zero TLS 1.3 NewSessionTicket messages are emitted (`new_session_ticket_count == 0`).
-  4. Wire-presented leaf certificate SPKI SHA-256 matches `--expected-spki` (if provided).
+  3. Zero TLS 1.3 NewSessionTicket messages are emitted (`new_session_ticket_count == 0`),
+     enforcing no-resumption / zero-0-RTT forward secrecy on the wire.
+  4. Wire-presented leaf certificate SPKI SHA-256 matches `--expected-spki`
+     (if provided), verifying certificate pinning configuration.
+
+Exit-code contract:
+  - 0: All four L3 transport assertions passed.
+  - 1: One or more assertions failed (tail of OpenSSL probe output printed to stderr).
 """
 
 import argparse
@@ -16,6 +23,7 @@ import sys
 
 
 def run_openssl(args: list[str], stdin_bytes: bytes = b"", timeout: float = 10.0) -> subprocess.CompletedProcess:
+    """Execute an `openssl` subcommand with bounded timeout and captured pipes."""
     return subprocess.run(
         ["openssl", *args],
         input=stdin_bytes,
@@ -26,6 +34,7 @@ def run_openssl(args: list[str], stdin_bytes: bytes = b"", timeout: float = 10.0
 
 
 def compute_spki_sha256(cert_pem: bytes) -> str:
+    """Extract DER SubjectPublicKeyInfo from a PEM leaf certificate and return its SHA-256 hex digest."""
     pub = run_openssl(["x509", "-pubkey", "-noout"], stdin_bytes=cert_pem)
     if pub.returncode != 0:
         raise RuntimeError(f"openssl x509 -pubkey failed: {pub.stderr.decode(errors='replace')}")
@@ -36,11 +45,13 @@ def compute_spki_sha256(cert_pem: bytes) -> str:
 
 
 def extract_leaf_pem(text: str) -> bytes | None:
+    """Return the first PEM-encoded certificate block from `openssl s_client` output."""
     m = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.S)
     return m.group(0).encode("ascii") if m else None
 
 
 def main() -> int:
+    """CLI entry point executing black-box TLS 1.2 rejection, TLS 1.3 ticket, and SPKI probes."""
     parser = argparse.ArgumentParser(description="L3 external black-box TLS 1.3/zero-ticket/SPKI verifier.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
@@ -90,6 +101,7 @@ def main() -> int:
         not args.expected_spki or observed_spki.lower() == args.expected_spki.lower()
     )
 
+    # Emit machine-parseable key=value diagnostics for CI log inspection.
     print(f"tls12_rejected={str(tls12_rejected).lower()}")
     print(f"tls13_accepted={str(tls13_accepted).lower()}")
     print(f"new_session_ticket_count={new_session_ticket_count}")

@@ -2,6 +2,16 @@
  * @file gpg_detached_signer.cpp
  * @brief Cross-platform isolated `gpg` subprocess wrapper with timeout kills, safe Windows path
  *        resolution, strict `--status-fd` parsing, and public key inspection.
+ *
+ * Security & sandboxing invariants:
+ * - Zero shell execution: invokes `CreateProcessA` (Windows) or `fork` + `execv` (POSIX) directly
+ *   with an explicit absolute binary path resolved outside CWD (defends against Windows CWD hijacking).
+ * - Ephemeral `0700` `GNUPGHOME`: every verification and key inspection runs in a unique RAII
+ *   temporary directory removed on scope exit so untrusted keys never pollute the host keyring.
+ * - Hard wall-clock timeouts: kills hung or pinentry-blocked `gpg` processes via `TerminateProcess`
+ *   (Windows) or `SIGKILL` + `waitpid` (POSIX) after `timeout_ms`.
+ * - Strict `--status-fd` classification: `REVKEYSIG` is rejected unconditionally in all modes;
+ *   `EXPKEYSIG`/`EXPSIG` are rejected in `Live` mode and accepted only in `Historical` mode.
  */
 
 #include "teleneko/shared/crypto/gpg_detached_signer.hpp"
@@ -35,9 +45,11 @@ namespace {
 
 using protocol::MessageContentCodec;
 
+/// RAII temporary `GNUPGHOME` directory created with mode `0700` on POSIX and wiped on destruction.
 struct EphemeralGpgDir {
   std::filesystem::path dir;
   explicit EphemeralGpgDir(const char* prefix) {
+    // Combine monotonic timestamp and atomic sequence so concurrent calls never collide.
     static std::atomic<uint64_t> seq{0};
     const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto id = seq.fetch_add(1U, std::memory_order_relaxed);
@@ -46,6 +58,7 @@ struct EphemeralGpgDir {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
 #if !defined(_WIN32)
+    // Restrict permissions to owner-only so GnuPG does not warn or expose staged files.
     ::chmod(dir.c_str(), 0700);
 #endif
   }
@@ -55,6 +68,7 @@ struct EphemeralGpgDir {
   }
 };
 
+/// Writes raw bytes to a staged file inside the ephemeral directory in binary mode.
 bool write_file_bytes(const std::filesystem::path& path, std::string_view data) {
   std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
   if (!ofs) return false;
@@ -65,6 +79,7 @@ bool write_file_bytes(const std::filesystem::path& path, std::string_view data) 
   return static_cast<bool>(ofs);
 }
 
+/// Splits a GnuPG `--with-colons` output line into colon-separated fields (preserving empty fields).
 std::vector<std::string> split_colon_fields(std::string_view line) {
   std::vector<std::string> out;
   size_t start = 0;
@@ -80,6 +95,7 @@ std::vector<std::string> split_colon_fields(std::string_view line) {
   return out;
 }
 
+/// Resolves the safe `gpg` binary path and invokes it directly with bounded timeout.
 GpgSubprocessResult run_gpg(const std::vector<std::string>& args,
                             std::optional<std::string_view> stdin_payload = std::nullopt,
                             uint32_t timeout_ms = GpgDetachedSigner::kDefaultTimeoutMs) {
@@ -187,6 +203,8 @@ GpgSubprocessResult GpgDetachedSigner::run_executable_with_timeout(
   }
   const uint32_t effective_timeout_ms = (timeout_ms == 0U) ? kDefaultTimeoutMs : timeout_ms;
 #if defined(_WIN32)
+  // Create inheritable stdout/stdin pipes, then clear HANDLE_FLAG_INHERIT on the parent-owned
+  // ends so EOF propagates cleanly once the child closes its descriptors.
   SECURITY_ATTRIBUTES sa{};
   sa.nLength = sizeof(sa);
   sa.bInheritHandle = TRUE;
@@ -267,6 +285,7 @@ GpgSubprocessResult GpgDetachedSigner::run_executable_with_timeout(
     CloseHandle(read_pipe);
   });
 
+  // Enforce hard wall-clock deadline; TerminateProcess unblocks reader/writer threads on hang.
   const DWORD wait_rc = WaitForSingleObject(pi.hProcess, static_cast<DWORD>(effective_timeout_ms));
   if (wait_rc == WAIT_TIMEOUT) {
     res.timed_out = true;
@@ -305,6 +324,7 @@ GpgSubprocessResult GpgDetachedSigner::run_executable_with_timeout(
     return res;
   }
   if (pid == 0) {
+    // Child process: wire stdin/stdout pipes, discard stderr to /dev/null, and exec directly (no shell).
     if (in_pipe[0] >= 0) {
       ::dup2(in_pipe[0], STDIN_FILENO);
       ::close(in_pipe[0]);
@@ -329,6 +349,7 @@ GpgSubprocessResult GpgDetachedSigner::run_executable_with_timeout(
     }
     argv.push_back(nullptr);
     ::execv(prog.c_str(), argv.data());
+    // Exit 127 signals execv failure to parent (distinguished from normal gpg non-zero exits).
     ::_exit(127);
   }
 
@@ -537,6 +558,8 @@ GpgPublicKeyInspection GpgDetachedSigner::parse_colon_public_key_listing(
   GpgPublicKeyInspection out;
   std::istringstream iss{std::string(listing_output)};
   std::string line;
+  // State machine over GnuPG --with-colons output:
+  // capture ONLY the `fpr:` record immediately following a primary `pub:` record (ignore `sub:` keys).
   bool awaiting_primary_fpr = false;
   while (std::getline(iss, line)) {
     if (!line.empty() && line.back() == '\r') {
@@ -771,6 +794,7 @@ GpgVerifyResult GpgDetachedSigner::verify_with_hosted_key_status(
     std::string_view hosted_fingerprint,
     std::string_view key_status,
     uint32_t timeout_ms) {
+  // Short-circuit immediately for database-revoked hosted keys without even invoking gpg.
   if (key_status == "revoked") {
     GpgVerifyResult out;
     out.valid = false;
@@ -778,6 +802,7 @@ GpgVerifyResult GpgDetachedSigner::verify_with_hosted_key_status(
     out.diagnostic = "hosted OpenPGP key is revoked";
     return out;
   }
+  // Retired keys verify under Historical mode so pre-rotation messages remain verifiable.
   const GpgVerifyMode mode =
       (key_status == "retired") ? GpgVerifyMode::Historical : GpgVerifyMode::Live;
   auto res = verify_detached(payload, armored_signature, hosted_public_key_armored,
@@ -867,6 +892,7 @@ GpgVerifyResult GpgDetachedSigner::verify_message_content_v2(
 std::string GpgDetachedSigner::canonical_gpg_handover_text(std::string_view user_id,
                                                            std::string_view old_fingerprint,
                                                            std::string_view new_fingerprint) {
+  // Domain-separated GPG-4 key rotation statement signed by the outgoing active GPG key.
   std::string out;
   out.reserve(96U + user_id.size() + old_fingerprint.size() + new_fingerprint.size());
   out += "teleneko.v1.gpg.handover\nuser_id=";

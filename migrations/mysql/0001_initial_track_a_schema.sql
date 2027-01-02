@@ -1,12 +1,38 @@
--- teleneko Track A initial schema (MySQL 8.0+ InnoDB dialect)
--- Track B (s_<uuidv7>) intentionally has ZERO tables in this database.
+-- =============================================================================
+-- teleneko Track A Initial Schema (MySQL 8.0+ InnoDB Dialect — 22 Tables)
+-- =============================================================================
+-- Architectural & Security Invariants:
+-- 1. Track B Zero-Table Isolation: Track B volatile 1-to-1 Double-Ratchet
+--    sessions (s_<uuidv7>) intentionally have ZERO tables, columns, or indexes
+--    in this database. All Track B state lives strictly in RAM.
+-- 2. Binary Collation & InnoDB ACID: Every table uses ENGINE=InnoDB with
+--    utf8mb4_0900_bin for exact case/byte-sensitive identifier, emoji, and
+--    checksum comparisons alongside transactional foreign-key enforcement.
+-- 3. Dual-Key E2EE & Forensic Retention: Recalled Track A envelopes move into
+--    messages_retained (guarded by ON DELETE RESTRICT on recall_events) while
+--    CAS objects in media_blobs are guarded by ON DELETE RESTRICT on
+--    chat_media_refs until garbage-collection eligibility is satisfied.
+-- 4. Tamper-Evident Audit & Key Lifecycle: merkle_checkpoints, audit_logs,
+--    user_gpg_keys (GPG-4 handover history), and checkpoint_key_rotations
+--    (KEY-4 delegation certs) maintain verifiable cryptographic continuity.
+-- 5. Schema Parity: All 22 tables mirror migrations/sqlite/0001_initial_track_a_schema.sql.
+-- =============================================================================
 
+-- -----------------------------------------------------------------------------
+-- 1. Migration Tracking & Global L1 Tenant Policy
+-- -----------------------------------------------------------------------------
+
+-- Table 1/22: Tracks applied SQL migrations and their SHA-256 file checksums
+-- to detect drift or tampered migration scripts at server boot.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version VARCHAR(64) PRIMARY KEY,
   checksum_sha256 CHAR(64) NOT NULL,
   applied_at_ms BIGINT NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 2/22: Singleton L1 tenant policy row (policy_id = 1) governing guest
+-- leases, retention bounds, @all quotas, self-recall window, and active Track A
+-- offline auditor policy ("single" | "any_of_n" | "all_of_n").
 CREATE TABLE IF NOT EXISTS server_policies (
   policy_id TINYINT UNSIGNED PRIMARY KEY CHECK (policy_id = 1),
   guest_enabled TINYINT(1) NOT NULL DEFAULT 0,
@@ -25,6 +51,8 @@ CREATE TABLE IF NOT EXISTS server_policies (
   CHECK (audit_policy_mode IN ('single', 'any_of_n', 'all_of_n'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 3/22: Immutable versioned history of Track A audit key configurations
+-- so offline auditors can resolve historical audit_key_version values.
 CREATE TABLE IF NOT EXISTS audit_key_history (
   audit_key_version INT UNSIGNED PRIMARY KEY CHECK (audit_key_version >= 1),
   mode VARCHAR(16) NOT NULL,
@@ -34,6 +62,14 @@ CREATE TABLE IF NOT EXISTS audit_key_history (
   CHECK (mode IN ('single', 'any_of_n', 'all_of_n'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- -----------------------------------------------------------------------------
+-- 2. Principals, Enrolled Devices & Ephemeral Guest Leases
+-- -----------------------------------------------------------------------------
+
+-- Table 4/22: Registered user accounts (u_<uuidv7>) storing Argon2id password
+-- hashes, encrypted TOTP seeds (totp_secret_enc) + replay watermark
+-- (totp_last_step) + hashed single-use recovery codes, public profile metadata,
+-- active GPG binding cache, and DM privacy policy.
 CREATE TABLE IF NOT EXISTS users (
   user_id VARCHAR(40) PRIMARY KEY CHECK (user_id LIKE 'u_%'),
   username VARCHAR(128) NOT NULL UNIQUE,
@@ -54,6 +90,10 @@ CREATE TABLE IF NOT EXISTS users (
   INDEX idx_users_avatar (avatar_sha256)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 5/22: Enrolled per-user devices (d_<uuidv7>) holding Ed25519 signing
+-- and X25519 key-agreement public keys, soft-revocation timestamp (kept for
+-- historical signature verification), and optional KEY-2 cross-device
+-- endorsement signature from an existing trusted device of the same user.
 CREATE TABLE IF NOT EXISTS devices (
   device_id VARCHAR(40) PRIMARY KEY CHECK (device_id LIKE 'd_%'),
   user_id VARCHAR(40) NOT NULL,
@@ -70,6 +110,8 @@ CREATE TABLE IF NOT EXISTS devices (
   INDEX idx_devices_user_active (user_id, revoked_at_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 6/22: Time-bounded ephemeral guest leases (g_<uuidv7>) permitted on
+-- Track A only when enabled by server_policies.guest_enabled.
 CREATE TABLE IF NOT EXISTS guest_leases (
   guest_id VARCHAR(40) PRIMARY KEY CHECK (guest_id LIKE 'g_%'),
   display_name VARCHAR(128) NOT NULL,
@@ -81,6 +123,14 @@ CREATE TABLE IF NOT EXISTS guest_leases (
   INDEX idx_guest_leases_expires (expires_at_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- -----------------------------------------------------------------------------
+-- 3. Track A Chats, RBAC Membership, Messages & Recall Retention
+-- -----------------------------------------------------------------------------
+
+-- Table 7/22: Track A chat rooms (c_<uuidv7>) across direct, group,
+-- public_channel, and private_room types, including active epoch counter,
+-- signed encrypted announcement, L2 policy overrides (bounded by L1), soft
+-- archive state, and client-side rekey flag (needs_epoch_rotation).
 CREATE TABLE IF NOT EXISTS chats (
   chat_id VARCHAR(40) PRIMARY KEY CHECK (chat_id LIKE 'c_%'),
   chat_type ENUM('direct', 'group', 'public_channel', 'private_room') NOT NULL,
@@ -102,6 +152,9 @@ CREATE TABLE IF NOT EXISTS chats (
   needs_epoch_rotation TINYINT(1) NOT NULL DEFAULT 0
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 8/22: Per-chat membership, RBAC role/permission_mask, opaque client-
+-- sealed epoch key bundle (wrapped_epoch_key_for_devices), read cursor, and
+-- mute timestamps. CHECK strictly forbids granting privileged roles to guests.
 CREATE TABLE IF NOT EXISTS chat_members (
   chat_id VARCHAR(40) NOT NULL,
   principal_id VARCHAR(40) NOT NULL CHECK (principal_id LIKE 'u_%' OR principal_id LIKE 'g_%'),
@@ -120,6 +173,10 @@ CREATE TABLE IF NOT EXISTS chat_members (
   INDEX idx_chat_members_principal (principal_id, join_state)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 9/22: Track A encrypted message log ordered by UNIQUE(chat_id, chat_seq).
+-- Stores DualKeyEnvelope blobs, sender Ed25519 signature, and Merkle leaf hash.
+-- On recall, is_recalled becomes 1 and live payload columns are nulled while
+-- the original envelope is preserved in messages_retained.
 CREATE TABLE IF NOT EXISTS messages (
   message_id VARCHAR(40) PRIMARY KEY CHECK (message_id LIKE 'm_%'),
   chat_id VARCHAR(40) NOT NULL,
@@ -147,6 +204,8 @@ CREATE TABLE IF NOT EXISTS messages (
   CONSTRAINT fk_messages_chat FOREIGN KEY (chat_id) REFERENCES chats(chat_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 10/22: Per-(chat, user, UTC day) counter enforcing @all daily quota
+-- limits configured at L1 (server_policies) or L2 (chats).
 CREATE TABLE IF NOT EXISTS mention_all_daily_usage (
   chat_id VARCHAR(40) NOT NULL,
   sender_id VARCHAR(40) NOT NULL CHECK (sender_id LIKE 'u_%'),
@@ -157,6 +216,9 @@ CREATE TABLE IF NOT EXISTS mention_all_daily_usage (
   CONSTRAINT fk_mention_all_chat FOREIGN KEY (chat_id) REFERENCES chats(chat_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 11/22: Signed recall tombstones (r_<uuidv7>) recording who recalled a
+-- message and anchoring the recall into the chat's Merkle audit chain.
+-- At most one recall event exists per target_message_id.
 CREATE TABLE IF NOT EXISTS recall_events (
   recall_event_id VARCHAR(40) PRIMARY KEY CHECK (recall_event_id LIKE 'r_%'),
   chat_id VARCHAR(40) NOT NULL,
@@ -172,6 +234,9 @@ CREATE TABLE IF NOT EXISTS recall_events (
   CONSTRAINT fk_recall_msg FOREIGN KEY (target_message_id) REFERENCES messages(message_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 12/22: Forensic retention vault holding the original DualKeyEnvelope
+-- of recalled Track A messages for offline auditor inspection until retention
+-- expiry. ON DELETE RESTRICT prevents deleting a referenced recall_event.
 CREATE TABLE IF NOT EXISTS messages_retained (
   message_id VARCHAR(40) PRIMARY KEY CHECK (message_id LIKE 'm_%'),
   chat_id VARCHAR(40) NOT NULL,
@@ -193,6 +258,7 @@ CREATE TABLE IF NOT EXISTS messages_retained (
   CONSTRAINT fk_retained_recall FOREIGN KEY (recall_event_id) REFERENCES recall_events(recall_event_id) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 13/22: Per-chat pinned message flags toggled by authorized moderators.
 CREATE TABLE IF NOT EXISTS pinned_messages (
   chat_id VARCHAR(40) NOT NULL,
   message_id VARCHAR(40) NOT NULL,
@@ -204,6 +270,12 @@ CREATE TABLE IF NOT EXISTS pinned_messages (
   CONSTRAINT fk_pinned_msg FOREIGN KEY (message_id) REFERENCES messages(message_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- -----------------------------------------------------------------------------
+-- 4. Merkle Audit Checkpoints, CAS Media & Hash-Chained Audit Logs
+-- -----------------------------------------------------------------------------
+
+-- Table 14/22: Server-signed Merkle checkpoints (k_<uuidv7>) sealing contiguous
+-- [range_start_seq, range_end_seq] message slices and chaining prev_checkpoint_hash.
 CREATE TABLE IF NOT EXISTS merkle_checkpoints (
   checkpoint_id VARCHAR(40) PRIMARY KEY CHECK (checkpoint_id LIKE 'k_%'),
   chat_id VARCHAR(40) NOT NULL,
@@ -219,6 +291,9 @@ CREATE TABLE IF NOT EXISTS merkle_checkpoints (
   CONSTRAINT fk_ckpt_chat FOREIGN KEY (chat_id) REFERENCES chats(chat_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 15/22: Track A Content-Addressed Storage (CAS) object catalog keyed by
+-- 64-hex SHA-256 digest of the encrypted blob (or avatar). gc_eligible_after_ms
+-- coordinates grace-period garbage collection once all references are purgeable.
 CREATE TABLE IF NOT EXISTS media_blobs (
   sha256_hex CHAR(64) PRIMARY KEY,
   size_bytes BIGINT UNSIGNED NOT NULL,
@@ -230,6 +305,9 @@ CREATE TABLE IF NOT EXISTS media_blobs (
   INDEX idx_media_blobs_uploader (uploader_user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 16/22: Join table linking Track A messages to CAS media_blobs and
+-- tracking visibility lifecycle (ACTIVE -> RECALLED_RETAINED -> PURGEABLE).
+-- ON DELETE RESTRICT prevents GC from unlinking a blob still referenced here.
 CREATE TABLE IF NOT EXISTS chat_media_refs (
   ref_id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
   chat_id VARCHAR(40) NOT NULL,
@@ -245,6 +323,9 @@ CREATE TABLE IF NOT EXISTS chat_media_refs (
   CONSTRAINT fk_media_ref_blob FOREIGN KEY (sha256_hex) REFERENCES media_blobs(sha256_hex) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 17/22: Append-only SHA-256 hash-chained operational audit log
+-- (a_<uuidv7>) recording security-relevant Track A / admin / CLI actions.
+-- Never logs Track B message content or private keys.
 CREATE TABLE IF NOT EXISTS audit_logs (
   audit_id VARCHAR(40) PRIMARY KEY CHECK (audit_id LIKE 'a_%'),
   actor_id VARCHAR(40) NOT NULL,
@@ -261,6 +342,12 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   INDEX idx_audit_logs_actor_created (actor_id, created_at_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- -----------------------------------------------------------------------------
+-- 5. Invites, Reactions, User Blocks, Hosted GPG Keys & Checkpoint Rotations
+-- -----------------------------------------------------------------------------
+
+-- Table 18/22: Admin-issued self-registration invite tokens (i_<uuidv7>).
+-- Only SHA-256 hashes of plaintext tokens are stored (never raw tokens).
 CREATE TABLE IF NOT EXISTS invite_tokens (
   invite_id VARCHAR(40) PRIMARY KEY CHECK (invite_id LIKE 'i_%'),
   token_hash_sha256 CHAR(64) NOT NULL UNIQUE,
@@ -274,6 +361,7 @@ CREATE TABLE IF NOT EXISTS invite_tokens (
   INDEX idx_invite_tokens_expires (expires_at_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 19/22: Per-message emoji reactions keyed by (chat, message, principal, emoji).
 CREATE TABLE IF NOT EXISTS message_reactions (
   chat_id VARCHAR(40) NOT NULL,
   message_id VARCHAR(40) NOT NULL,
@@ -286,6 +374,7 @@ CREATE TABLE IF NOT EXISTS message_reactions (
   CONSTRAINT fk_reactions_msg FOREIGN KEY (message_id) REFERENCES messages(message_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 20/22: Directional user block list (self-blocking forbidden by CHECK).
 CREATE TABLE IF NOT EXISTS user_blocks (
   blocker_user_id VARCHAR(40) NOT NULL,
   blocked_user_id VARCHAR(40) NOT NULL,
@@ -296,6 +385,9 @@ CREATE TABLE IF NOT EXISTS user_blocks (
   CONSTRAINT fk_blocks_blocked FOREIGN KEY (blocked_user_id) REFERENCES users(user_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 21/22: Full hosted OpenPGP/GPG key lifecycle history per user
+-- (active / retired / revoked) plus optional GPG-4 handover signatures linking
+-- rotated keys for continuous historical message authorship verification.
 CREATE TABLE IF NOT EXISTS user_gpg_keys (
   user_id VARCHAR(40) NOT NULL,
   fingerprint VARCHAR(64) NOT NULL,
@@ -311,6 +403,8 @@ CREATE TABLE IF NOT EXISTS user_gpg_keys (
   CONSTRAINT fk_user_gpg_keys_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Table 22/22: Signed KEY-4 checkpoint signing key rotation certificates
+-- (version >= 2) allowing clients to verify Ed25519 checkpoint key handoffs.
 CREATE TABLE IF NOT EXISTS checkpoint_key_rotations (
   key_version INT UNSIGNED PRIMARY KEY CHECK (key_version >= 2),
   old_ed25519_pub VARBINARY(32) NOT NULL,

@@ -1,6 +1,18 @@
 /**
  * @file dual_key_envelope.cpp
  * @brief Implementation of Track A DualKeyEnvelope sealing and single-/multi-auditor unsealing.
+ *
+ * Cryptographic & wire invariants:
+ * - Content encryption: 256-bit random DEK (held in `SecureByteBuffer`) + XChaCha20-Poly1305
+ *   with canonical AAD `Canonical("teleneko.v1.track_a.aad", chat_id, message_id, epoch, audit_key_version)`.
+ * - Group wrap: XChaCha20-Poly1305(group_sender_wrap_key, DEK, AAD).
+ * - Offline audit wrap:
+ *   - v1 (`Single`, 92 bytes): `eph_x25519_pub(32) || iv(12) || aes256gcm_ct(32) || tag(16)`.
+ *   - v2 (`AnyOfN` / `AllOfN`): `"TNMA"(4) || ver(1)=2 || mode(1) || count(1) || count * [key_id(8) || slot(92)]`.
+ * - Each audit slot derives its AES-256-GCM wrap key via HKDF-SHA256 with 64-byte contributory
+ *   salt `eph_pk || tak_pk` and domain-separated info/AAD binding `(mode, slot_index, total_slots)`.
+ * - `AllOfN` XOR secret sharing uses `SecureByteBuffer` for every share and reconstructed DEK so
+ *   no partial share or reconstructed key ever lingers unzeroized on the heap.
  */
 
 #include "teleneko/shared/crypto/dual_key_envelope.hpp"
@@ -239,6 +251,7 @@ std::optional<ParsedMultiAuditHeader> parse_audit_blob_header(
   return ParsedMultiAuditHeader{static_cast<AuditPolicyMode>(mode_raw), count};
 }
 
+/// Validates an auditor label (`1..64` ASCII `[a-zA-Z0-9._-]`).
 bool is_valid_auditor_id(std::string_view id) noexcept {
   if (id.empty() || id.size() > 64) {
     return false;
@@ -253,6 +266,7 @@ bool is_valid_auditor_id(std::string_view id) noexcept {
   return true;
 }
 
+/// Rejects degenerate all-zero 32-byte X25519 public keys (invalid low-order point).
 bool is_all_zero_key(const std::array<uint8_t, 32>& key) noexcept {
   return std::all_of(key.begin(), key.end(), [](uint8_t b) { return b == 0; });
 }
@@ -576,6 +590,7 @@ std::optional<AuditDecryptedShare> decrypt_audit_dek_share_offline(
     return share;
   }
 
+  // Match the 8-byte truncated SHA-256 key ID to locate this auditor's slot before attempting DH/GCM.
   const auto my_key_id = compute_auditor_key_id(tak_pub);
   const std::span<const uint8_t> blob = envelope.wrapped_dek_audit;
   for (uint8_t i = 0; i < header->count; ++i) {
@@ -632,7 +647,8 @@ std::optional<SecureByteBuffer> open_dual_key_envelope_from_audit_shares(
     return std::nullopt;
   }
 
-  // AllOfN: require all N distinct slot shares (0 .. N-1) with no duplicates.
+  // AllOfN: require all N distinct slot shares (0 .. N-1) with no duplicates,
+  // XOR-combining into a self-wiping SecureByteBuffer before decrypting content.
   if (shares.size() != header->count) {
     return std::nullopt;
   }

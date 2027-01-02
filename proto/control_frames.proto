@@ -1,22 +1,39 @@
+// =============================================================================
+// control_frames.proto — Control Track (Track 0x00) Wire Payloads
+// =============================================================================
+// Defines authentication, device enrollment/revocation/endorsement, E2EE
+// historical key sync, user profile, RAM-only presence, block lists, TOTP 2FA,
+// and Proof-of-Possession OpenPGP/GPG key lifecycle messages.
+//
+// Track isolation:
+// - Carried exclusively inside binary frames with FrameTrack::kControl (0x00).
+// - Establishes authenticated principal identity (registered user u_<uuidv7>
+//   plus enrolled device d_<uuidv7>, or ephemeral Track A guest g_<uuidv7>)
+//   before Track A (0x01) or Track B (0x02) frames are permitted.
+// - Never carries Track A message ciphertexts or Track B Double Ratchet data.
+// =============================================================================
+
 syntax = "proto3";
 
 package teleneko.proto.control;
 
 // Error response payload for any track or control operation.
 message ErrorResponse {
-  uint32 error_code = 1;
-  string message = 2;
-  string correlation_id = 3;
+  uint32 error_code = 1;         // Canonical ProtocolErrorCode numeric value
+  string message = 2;            // Sanitized human-readable diagnostic (no secrets)
+  string correlation_id = 3;     // Request/server correlation identifier for tracing
 }
 
 // Registered user login request (step 1 or combined with TOTP code).
+// Supports either password authentication or a single-use rotating RAM-only
+// session_resume_token for seamless reconnects.
 message LoginRequest {
-  string username = 1;
-  bytes password_proof = 2;
+  string username = 1;           // Account username (case-preserving ASCII)
+  bytes password_proof = 2;      // User password bytes verified via Argon2id (empty when resuming)
   string device_id = 3;          // d_<uuidv7> (optional on initial enrollment)
-  string device_name = 4;
-  bytes device_sign_ed25519_pub = 5;
-  bytes device_dh_x25519_pub = 6;
+  string device_name = 4;        // Human-readable device label stored on enrollment
+  bytes device_sign_ed25519_pub = 5; // 32-byte Ed25519 device signing public key
+  bytes device_dh_x25519_pub = 6;    // 32-byte X25519 device key-agreement public key
   string totp_code = 7;          // 6-digit TOTP or recovery code when 2FA enabled
   string session_resume_token = 8; // Optional single-use rotating token for reconnect without replaying TOTP/password
 }
@@ -28,51 +45,60 @@ message AuditorPublicKeyInfo {
 }
 
 // Signed delegation certificate for smooth checkpoint_ed25519.key rotation (KEY-4).
+// Allows clients pinning an older checkpoint signing key to verify a newer key
+// without an out-of-band manual trust reset.
 message CheckpointKeyRotationCertPayload {
-  uint32 key_version = 1;
-  bytes old_ed25519_pub = 2;
-  bytes new_ed25519_pub = 3;
-  int64 valid_from_ms = 4;
-  bytes signed_by_old_key = 5;
+  uint32 key_version = 1;        // Monotonically increasing checkpoint signing key version
+  bytes old_ed25519_pub = 2;     // 32-byte previous checkpoint Ed25519 public key
+  bytes new_ed25519_pub = 3;     // 32-byte successor checkpoint Ed25519 public key
+  int64 valid_from_ms = 4;       // UTC epoch ms from which new_ed25519_pub is authoritative
+  bytes signed_by_old_key = 5;   // 64-byte Ed25519 signature by old_ed25519_pub over canonical cert
 }
 
+// Authentication acknowledgement returning active Track A audit trust anchors,
+// checkpoint signing key, optional rotation certs, and next resume token.
 message LoginResponse {
   string user_id = 1;            // u_<uuidv7>
   string device_id = 2;          // d_<uuidv7>
-  bool totp_required = 3;
-  uint32 active_audit_key_version = 4;
-  bytes active_tak_x25519_pub = 5;
-  bytes server_checkpoint_ed25519_pub = 6;
+  bool totp_required = 3;        // True when server demands a second factor before completing login
+  uint32 active_audit_key_version = 4; // Active Track A audit key version for DualKeyEnvelope
+  bytes active_tak_x25519_pub = 5;     // 32-byte active Track A auditor X25519 pubkey ("single" mode)
+  bytes server_checkpoint_ed25519_pub = 6; // 32-byte server Merkle checkpoint Ed25519 pubkey
   string audit_policy_mode = 7;  // "single" | "any_of_n" | "all_of_n"
-  repeated AuditorPublicKeyInfo active_audit_auditors = 8;
+  repeated AuditorPublicKeyInfo active_audit_auditors = 8; // Full auditor key set for multi-auditor modes
   string session_resume_token = 9; // Single-use rotating RAM-only reconnect token (24h TTL)
-  repeated CheckpointKeyRotationCertPayload checkpoint_key_rotations = 10;
+  repeated CheckpointKeyRotationCertPayload checkpoint_key_rotations = 10; // Chain of KEY-4 rotation certs
 }
 
 // Guest lease request (Track A only, gated by server_policies.guest_enabled).
+// Guests are strictly prohibited from Track B and administrative operations.
 message GuestLeaseRequest {
-  string display_name = 1;
-  bytes ephemeral_ed25519_pub = 2;
+  string display_name = 1;       // Ephemeral UTF-8 guest display label
+  bytes ephemeral_ed25519_pub = 2; // 32-byte ephemeral Ed25519 signing pubkey for this lease
   bytes ephemeral_x25519_pub = 3; // Optional 32-byte ephemeral X25519 pubkey for Track A epoch key sealing
 }
 
+// Guest lease acknowledgement carrying time-bounded identity and Track A audit keys.
 message GuestLeaseResponse {
   string guest_id = 1;           // g_<uuidv7>
-  int64 expires_at_ms = 2;
-  uint32 active_audit_key_version = 3;
-  bytes active_tak_x25519_pub = 4;
+  int64 expires_at_ms = 2;       // UTC epoch ms lease expiration deadline
+  uint32 active_audit_key_version = 3; // Active Track A audit key version
+  bytes active_tak_x25519_pub = 4;     // 32-byte active Track A auditor X25519 pubkey
   string audit_policy_mode = 5;  // "single" | "any_of_n" | "all_of_n"
-  repeated AuditorPublicKeyInfo active_audit_auditors = 6;
+  repeated AuditorPublicKeyInfo active_audit_auditors = 6; // Multi-auditor public key set
 }
 
+// Revoke one of the caller's own enrolled devices (terminates active sessions
+// and prevents future sealing of Track A epoch keys or Track B binds to it).
 message DeviceRevokeRequest {
   string target_device_id = 1;   // d_<uuidv7>
-  string totp_code = 2;
+  string totp_code = 2;          // Required when TOTP 2FA is enabled on the account
 }
 
+// Bidirectional liveness probe on the Control track to detect stale TLS/proxy links.
 message Heartbeat {
-  int64 client_time_ms = 1;
-  uint64 seq = 2;
+  int64 client_time_ms = 1;      // Client-observed UTC epoch ms
+  uint64 seq = 2;                // Monotonically increasing client heartbeat sequence number
 }
 
 // Lookup registered devices & public keys for a user (used before Track B bind, group sealing, or historical sig verification).
@@ -82,12 +108,13 @@ message UserDeviceLookupRequest {
   bool include_revoked = 3;      // When true, also return revoked devices (read-only historical Ed25519 verification)
 }
 
+// Public key directory entry for a single registered user device.
 message UserDevicePublicInfo {
   string device_id = 1;          // d_<uuidv7>
-  string device_name = 2;
+  string device_name = 2;        // Human-readable device display label
   bytes sign_ed25519_pub = 3;    // 32 bytes
   bytes dh_x25519_pub = 4;       // 32 bytes
-  bool is_online = 5;
+  bool is_online = 5;            // True if the device currently holds an active TLS connection
   int64 last_seen_ms = 6;        // Last recorded device activity (UTC epoch ms)
   int64 created_at_ms = 7;       // Initial device enrollment timestamp (UTC epoch ms)
   bool is_revoked = 8;           // True when device was revoked (historical sig verification only; never seal new keys)
@@ -111,22 +138,24 @@ message SyncHistoricalKeysPayload {
   bytes sealed_bundle = 3;       // Opaque "TKS1" X25519+XChaCha20-Poly1305+Ed25519 encrypted bundle
 }
 
+// Result of UserDeviceLookupRequest listing all matching devices for a user.
 message UserDeviceLookupResponse {
   string user_id = 1;            // u_<uuidv7>
-  string username = 2;
-  repeated UserDevicePublicInfo devices = 3;
+  string username = 2;           // Unique account username
+  repeated UserDevicePublicInfo devices = 3; // Active (and optionally revoked) devices
 }
 
 // Authenticated registered user self-service password change.
 message ChangePasswordRequest {
-  bytes current_password_proof = 1;
-  bytes new_password_proof = 2;
+  bytes current_password_proof = 1; // Current password verified against stored Argon2id hash
+  bytes new_password_proof = 2;     // Replacement password (min 8 bytes; re-hashed with Argon2id)
   string totp_code = 3;          // Required when TOTP 2FA is enabled on the account
 }
 
+// Confirmation of a completed password update.
 message ChangePasswordResponse {
   string user_id = 1;            // u_<uuidv7>
-  int64 updated_at_ms = 2;
+  int64 updated_at_ms = 2;       // Server UTC epoch ms when password hash was updated
 }
 
 // Invite-token gated self-service user registration (sent as initial Control frame).
@@ -139,16 +168,17 @@ message RegisterWithInviteRequest {
   bytes device_dh_x25519_pub = 6;    // 32-byte X25519 key-agreement public key
 }
 
+// Registration acknowledgement mirroring LoginResponse trust anchors and session resume token.
 message RegisterWithInviteResponse {
   string user_id = 1;            // Newly assigned u_<uuidv7>
   string device_id = 2;          // Newly enrolled d_<uuidv7>
-  uint32 active_audit_key_version = 3;
-  bytes active_tak_x25519_pub = 4;
-  bytes server_checkpoint_ed25519_pub = 5;
+  uint32 active_audit_key_version = 3; // Active Track A audit key version
+  bytes active_tak_x25519_pub = 4;     // 32-byte active Track A auditor X25519 pubkey
+  bytes server_checkpoint_ed25519_pub = 5; // 32-byte server Merkle checkpoint Ed25519 pubkey
   string audit_policy_mode = 6;  // "single" | "any_of_n" | "all_of_n"
-  repeated AuditorPublicKeyInfo active_audit_auditors = 7;
+  repeated AuditorPublicKeyInfo active_audit_auditors = 7; // Multi-auditor public key set
   string session_resume_token = 8; // Single-use rotating RAM-only reconnect token (24h TTL)
-  repeated CheckpointKeyRotationCertPayload checkpoint_key_rotations = 9;
+  repeated CheckpointKeyRotationCertPayload checkpoint_key_rotations = 9; // KEY-4 rotation cert chain
 }
 
 // Public user profile update request (registered users only).
@@ -189,23 +219,27 @@ message PresenceQueryRequest {
   repeated string user_ids = 1;  // u_<uuidv7>
 }
 
+// Single user's RAM-only presence status entry.
 message PresenceItem {
   string user_id = 1;            // u_<uuidv7>
   string status = 2;             // "online" | "busy" | "away" | "offline" (invisible is reported as "offline")
 }
 
+// Batch RAM-only presence query result.
 message PresenceQueryResponse {
   repeated PresenceItem items = 1;
 }
 
 // Manage caller's user block list ("block" | "unblock" | "list").
+// Blocking prevents direct chats, Track B binds, and direct interaction from blocked users.
 message BlockUserRequest {
   string action = 1;             // "block" | "unblock" | "list"
   string target_user_id = 2;     // Required for "block" / "unblock" (u_<uuidv7>)
 }
 
+// Complete current block list for the authenticated caller.
 message BlockUserResponse {
-  repeated string blocked_user_ids = 1;
+  repeated string blocked_user_ids = 1; // Blocked u_<uuidv7> identifiers
 }
 
 // Prefix/substring search over active registered users (capped at 20 results).
@@ -214,24 +248,27 @@ message SearchUsersRequest {
   uint32 limit = 2;              // Max results (clamped to 1..20)
 }
 
+// Public directory summary for one matched user.
 message UserSearchItem {
   string user_id = 1;            // u_<uuidv7>
   string username = 2;
   string display_name = 3;
-  string avatar_sha256 = 4;
+  string avatar_sha256 = 4;      // Optional 64-hex CAS avatar blob digest
 }
 
+// Search results matching SearchUsersRequest.
 message SearchUsersResponse {
   repeated UserSearchItem users = 1;
 }
 
 // Step 1 of two-step TOTP enrollment or secret rotation (pending in RAM with 5-minute TTL).
 message BeginTotpSetupRequest {
-  bytes current_password_proof = 1;
+  bytes current_password_proof = 1;  // Account password proof required for security-sensitive 2FA change
   string current_totp_code = 2;      // Required when TOTP is already enabled (6-digit TOTP or recovery code)
   string issuer = 3;                 // Optional authenticator app issuer label (defaults to "Teleneko")
 }
 
+// Provisioning material returned by step 1 of TOTP enrollment/rotation.
 message BeginTotpSetupResponse {
   string secret_base32 = 1;          // RFC 4648 unpadded Base32 seed
   string otpauth_uri = 2;            // Standard otpauth://totp/... provisioning URI
@@ -243,38 +280,41 @@ message ConfirmTotpSetupRequest {
   string totp_code = 1;              // 6-digit TOTP generated from the pending secret
 }
 
+// Confirmation of TOTP activation with one-time plaintext recovery codes.
 message ConfirmTotpSetupResponse {
-  bool totp_enabled = 1;
+  bool totp_enabled = 1;             // Always true on successful confirmation
   repeated string recovery_codes = 2; // Fresh single-use recovery codes shown once
 }
 
 // Disable TOTP 2FA and zero all stored TOTP state & recovery codes.
 message DisableTotpRequest {
-  bytes current_password_proof = 1;
+  bytes current_password_proof = 1;  // Account password proof
   string totp_code = 2;              // Current 6-digit TOTP or single-use recovery code
 }
 
 // Regenerate single-use recovery codes (requires totp_enabled == true).
 message RegenerateRecoveryCodesRequest {
-  bytes current_password_proof = 1;
+  bytes current_password_proof = 1;  // Account password proof
   string totp_code = 2;              // Current 6-digit TOTP code
   uint32 count = 3;                  // Desired count (defaults to 8)
 }
 
+// Newly generated recovery codes (replacing all previous unused codes).
 message RegenerateRecoveryCodesResponse {
-  repeated string recovery_codes = 1;
+  repeated string recovery_codes = 1; // Plaintext recovery codes displayed once
 }
 
 // Step 1 of Proof-of-Possession GPG public key bind or rotation.
 message BeginGpgBindRequest {
-  bytes current_password_proof = 1;
+  bytes current_password_proof = 1;  // Account password proof
   string totp_code = 2;              // Required when TOTP is enabled
 }
 
+// Server-issued single-use challenge text to be detach-signed by the user's GPG private key.
 message BeginGpgBindResponse {
   string nonce = 1;                  // Hex one-time challenge nonce
   string challenge_text = 2;         // Exact UTF-8 challenge text to detach-sign with the GPG private key
-  int64 expires_at_ms = 3;
+  int64 expires_at_ms = 3;           // UTC epoch ms expiry for CommitGpgBindRequest
 }
 
 // Step 2 of Proof-of-Possession GPG public key bind or rotation.
@@ -285,31 +325,33 @@ message CommitGpgBindRequest {
   string old_key_handover_signature = 4; // Optional detached PGP signature by the prior active GPG key (GPG-4)
 }
 
+// Hosted OpenPGP key lifecycle record (supports historical message verification after rotation).
 message UserGpgKeyItem {
-  string fingerprint = 1;
-  string public_key_armored = 2;
+  string fingerprint = 1;            // Uppercase 40-hex (v4) or 64-hex (v5/v6) OpenPGP fingerprint
+  string public_key_armored = 2;     // ASCII-armored PGP public key block
   string status = 3;                 // "active" | "retired" | "revoked"
-  int64 created_at_ms = 4;
-  int64 retired_at_ms = 5;
-  int64 revoked_at_ms = 6;
+  int64 created_at_ms = 4;           // UTC epoch ms when key was bound
+  int64 retired_at_ms = 5;           // UTC epoch ms when key was superseded by rotation (0 if never)
+  int64 revoked_at_ms = 6;           // UTC epoch ms when key was explicitly revoked (0 if never)
   string handover_from_fingerprint = 7; // Prior fingerprint that signed handover_sig_armored (if any)
   string handover_sig_armored = 8;      // Optional detached PGP handover signature from prior key (GPG-4)
 }
 
 // Explicitly revoke a hosted GPG key (active or retired).
 message RevokeGpgKeyRequest {
-  string gpg_key_fingerprint = 1;
-  bytes current_password_proof = 2;
-  string totp_code = 3;
+  string gpg_key_fingerprint = 1;    // Target 40-hex or 64-hex OpenPGP fingerprint
+  bytes current_password_proof = 2;  // Account password proof
+  string totp_code = 3;              // Required when TOTP is enabled
 }
 
 // Fetch a registered user's complete hosted GPG key history.
 message ListUserGpgKeysRequest {
-  string user_id = 1;
-  string username = 2;
+  string user_id = 1;                // Optional canonical u_<uuidv7>
+  string username = 2;               // Optional unique username fallback when user_id is empty
 }
 
+// Complete hosted OpenPGP key history for the requested user.
 message ListUserGpgKeysResponse {
-  string user_id = 1;
-  repeated UserGpgKeyItem keys = 2;
+  string user_id = 1;                // u_<uuidv7>
+  repeated UserGpgKeyItem keys = 2;  // All active, retired, and revoked hosted GPG keys
 }

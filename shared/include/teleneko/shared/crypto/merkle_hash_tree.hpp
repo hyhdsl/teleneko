@@ -6,6 +6,9 @@
  * root hash. Uses distinct domain tags and leading prefix bytes (`0x00` for leaves, `0x01` for
  * interior nodes) and promotes odd trailing nodes without duplication to prevent second-preimage
  * and leaf-extension attacks.
+ *
+ * @note Track isolation: Used strictly for Track A (`c_<uuidv7>`) audit checkpoints. Track B
+ *       volatile sessions (`s_<uuidv7>`) never generate Merkle leaves or checkpoints.
  */
 
 #pragma once

@@ -138,22 +138,34 @@ class TotpAuthenticator {
 
   /**
    * @brief Returns `true` if @p stored_blob carries the `"TKT1"` encrypted TOTP envelope header.
+   * @param stored_blob Raw bytes loaded from `users.totp_secret_enc`.
+   * @return `true` if `stored_blob` begins with `"TKT1"` and meets the minimum envelope size.
    */
   static bool is_encrypted_totp_secret(std::span<const uint8_t> stored_blob) noexcept;
 
   /**
    * @brief Encodes raw bytes as uppercase unpadded RFC 4648 Base32 (standard TOTP seed format).
+   * @param data Raw secret bytes to encode.
+   * @return Uppercase unpadded Base32 ASCII string.
    */
   static std::string base32_encode(std::span<const uint8_t> data);
 
   /**
    * @brief Decodes an RFC 4648 Base32 string (case-insensitive, optional `=` padding/spaces)
    *        into a self-wiping SecureByteBuffer.
+   * @param encoded Base32-encoded TOTP secret string.
+   * @return Decoded secret bytes in a SecureByteBuffer, or `std::nullopt` on invalid characters.
    */
   static std::optional<SecureByteBuffer> base32_decode(std::string_view encoded);
 
   /**
    * @brief Builds a standard `otpauth://totp/...` provisioning URI for authenticator apps.
+   * @param issuer       Service/tenant issuer label (URL-encoded in label and query).
+   * @param account_name User account label (URL-encoded in label).
+   * @param secret       Raw TOTP shared secret bytes encoded as Base32 in the `secret=` query parameter.
+   * @param digits       OTP digit count (default `kDefaultDigits` = 6).
+   * @param period_sec   Time-step interval in seconds (default `kDefaultPeriodSec` = 30).
+   * @return Standard RFC-compatible `otpauth://totp/` URI string.
    */
   static std::string build_otpauth_uri(std::string_view issuer,
                                        std::string_view account_name,

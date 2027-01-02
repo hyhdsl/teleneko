@@ -1,37 +1,59 @@
+// =============================================================================
+// media_frames.proto — Track A Content-Addressed Storage (CAS) Media Payloads
+// =============================================================================
+// Defines chunked upload and download messages for encrypted Track A media
+// blobs and user avatars stored under the server's SHA-256 sharded CAS store.
+//
+// Track isolation & security invariants:
+// - Strictly Track A (FrameTrack::kTrackA, 0x01) ONLY; NEVER used by Track B.
+//   Track B streams ephemeral media exclusively in RAM via
+//   teleneko.proto.track_b.EphemeralMediaChunkFrame.
+// - All chat media blobs are client-encrypted (XChaCha20-Poly1305) BEFORE
+//   upload; sha256_hex hashes the ciphertext blob, and file keys/nonces travel
+//   only inside the E2EE MessageContentPayload.
+// - Avatars (is_avatar == true) are bounded (<= 1 MiB) and accessible without
+//   a chat_id for registered user profiles.
+// =============================================================================
+
 syntax = "proto3";
 
 package teleneko.proto.media;
 
-// Track A CAS media upload/download frames. Never used by Track B.
+// Track A CAS media upload chunk request. Server verifies sequential offsets,
+// quota/size ceilings, and final SHA-256 integrity before committing to CAS.
 message MediaUploadChunkRequest {
-  string chat_id = 1;            // c_<uuidv7>
-  uint64 epoch = 2;
+  string chat_id = 1;            // c_<uuidv7> (required when !is_avatar; ignored for avatars)
+  uint64 epoch = 2;              // Track A chat epoch associated with the encrypted attachment
   string sha256_hex = 3;         // 64 lowercase hex chars of encrypted blob
-  uint64 total_size_bytes = 4;
-  uint64 chunk_offset = 5;
-  bytes chunk_data = 6;
-  string mime_hint = 7;
+  uint64 total_size_bytes = 4;   // Declared total ciphertext size in bytes (bounded by server policy)
+  uint64 chunk_offset = 5;       // Zero-based byte offset of chunk_data within the blob
+  bytes chunk_data = 6;          // Raw chunk bytes (ciphertext for chat media; avatar bytes when is_avatar)
+  string mime_hint = 7;          // Optional advisory MIME type hint for storage metadata
   bool is_avatar = 8;            // True for controlled avatar upload (no chat_id required; <= 1 MiB)
 }
 
+// Server acknowledgement after accepting a media upload chunk.
 message MediaUploadChunkAck {
-  string sha256_hex = 1;
-  uint64 accepted_offset = 2;
-  bool upload_complete = 3;
+  string sha256_hex = 1;         // 64 lowercase hex digest of the upload target
+  uint64 accepted_offset = 2;    // Cumulative accepted byte offset (next expected chunk_offset)
+  bool upload_complete = 3;      // True once all bytes are received and SHA-256 matches sha256_hex
 }
 
+// Track A CAS media range download request. Server verifies active chat
+// membership (or avatar visibility) before streaming bytes from CAS.
 message MediaDownloadRequest {
-  string chat_id = 1;            // c_<uuidv7>
-  string sha256_hex = 2;
-  uint64 offset = 3;
-  uint32 max_bytes = 4;
+  string chat_id = 1;            // c_<uuidv7> (required for chat media; empty when is_avatar)
+  string sha256_hex = 2;         // 64 lowercase hex digest of requested CAS object
+  uint64 offset = 3;             // Zero-based starting byte offset
+  uint32 max_bytes = 4;          // Maximum bytes requested in this chunk (clamped by server cap)
   bool is_avatar = 5;            // True to download a registered user's avatar CAS blob without chat_id
 }
 
+// Server response carrying one chunk of a Track A CAS object.
 message MediaDownloadChunkResponse {
-  string sha256_hex = 1;
-  uint64 offset = 2;
-  uint64 total_size_bytes = 3;
-  bytes chunk_data = 4;
-  bool is_final_chunk = 5;
+  string sha256_hex = 1;         // 64 lowercase hex digest of the CAS object
+  uint64 offset = 2;             // Byte offset of chunk_data in the full object
+  uint64 total_size_bytes = 3;   // Total byte length of the CAS object
+  bytes chunk_data = 4;          // Raw bytes at [offset, offset + len(chunk_data))
+  bool is_final_chunk = 5;       // True when offset + len(chunk_data) == total_size_bytes
 }

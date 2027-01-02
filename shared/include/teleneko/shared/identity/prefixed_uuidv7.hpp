@@ -122,11 +122,12 @@ class PrefixedUuidV7 {
   bool operator==(const PrefixedUuidV7& other) const noexcept = default;
 
  private:
+  /// @brief Private constructor enforcing validated prefix, raw bytes, and canonical text invariants.
   PrefixedUuidV7(EntityPrefix prefix, std::array<uint8_t, 16> bytes, std::string canonical);
 
-  EntityPrefix prefix_;
-  std::array<uint8_t, 16> bytes_;
-  std::string canonical_;
+  EntityPrefix prefix_;             ///< Validated domain-separation entity prefix.
+  std::array<uint8_t, 16> bytes_;   ///< Raw 16-byte RFC 9562 UUIDv7 payload.
+  std::string canonical_;           ///< Canonical 38-character lowercase `"<p>_<uuidv7>"` string.
 };
 
 }  // namespace teleneko::shared::identity

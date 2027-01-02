@@ -1,6 +1,18 @@
 /**
  * @file binary_frame_header.cpp
  * @brief Big-endian wire encoding and strict validation for BinaryFrameHeader.
+ *
+ * Wire layout (16 bytes, big-endian):
+ *   [0..3]   "TNK1" magic
+ *   [4]      protocol version (0x01)
+ *   [5]      FrameTrack (0x00 Control | 0x01 TrackA | 0x02 TrackB)
+ *   [6..7]   FrameMsgType (uint16_be; must belong to declared track)
+ *   [8..9]   FrameFlags bitmask (uint16_be)
+ *   [10..11] request_id (uint16_be; 0 = unsolicited server push)
+ *   [12..15] payload_len (uint32_be; bounded per track/type before allocation)
+ *
+ * Atomic output invariant: `decode()` commits to `out_header` only after every
+ * structural, version, cross-track, and payload-cap validation check passes.
  */
 
 #include "teleneko/shared/protocol/binary_frame_header.hpp"
@@ -82,6 +94,7 @@ ProtocolErrorCode BinaryFrameHeader::decode(std::span<const uint8_t, kEncodedSiz
     return ProtocolErrorCode::PayloadTooLarge;
   }
 
+  // Commit decoded fields only after all validation gates succeed so out_header stays intact on error.
   out_header.version = version;
   out_header.track = track;
   out_header.msg_type = msg_type;

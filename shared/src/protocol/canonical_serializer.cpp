@@ -1,6 +1,14 @@
 /**
  * @file canonical_serializer.cpp
  * @brief Implementation of CanonicalSerializer big-endian transcript encoding.
+ *
+ * Produces deterministic, injective byte streams for Ed25519 signing, AEAD AAD,
+ * HKDF info, and Merkle tree preimages:
+ * - Domain tag terminated by `0x00` isolates distinct protocol transcripts.
+ * - Multi-byte integers are serialized big-endian (signed via two's-complement bit pattern).
+ * - Variable-length slices/strings are prefixed by `uint32_be(len)` to prevent
+ *   concatenation boundary collisions (`"ab"+"c"` vs `"a"+"bc"`).
+ * - String sets are sorted lexicographically before encoding for order-independence.
  */
 
 #include "teleneko/shared/protocol/canonical_serializer.hpp"
@@ -35,10 +43,12 @@ void CanonicalSerializer::write_u64(uint64_t value) {
 }
 
 void CanonicalSerializer::write_i64(int64_t value) {
+  // Two's-complement bit-preserving cast guarantees cross-platform determinism for negative timestamps.
   write_u64(static_cast<uint64_t>(value));
 }
 
 void CanonicalSerializer::write_bytes(std::span<const uint8_t> data) {
+  // Guard against silent 32-bit length truncation on 64-bit platforms.
   if (data.size() > std::numeric_limits<uint32_t>::max()) {
     throw std::length_error("CanonicalSerializer: byte slice exceeds uint32_t max");
   }

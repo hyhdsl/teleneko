@@ -1,6 +1,15 @@
 /**
  * @file ed25519_signature.cpp
  * @brief Implementation of libsodium Ed25519 signing/verification and canonical Track A/B preimages.
+ *
+ * Domain-separated transcripts constructed here:
+ * - `"teleneko.v1.track_a.msg"`         : Track A message envelope + sorted CAS media refs.
+ * - `"teleneko.v1.track_b.bind.offer"`  : Track B initiator ephemeral X25519 binding.
+ * - `"teleneko.v2.track_b.bind.accept"` : Track B responder full-transcript binding (anti-MitM).
+ * - `"teleneko.v1.track_b.safety_*"`    : Order-independent 60-digit Track B Safety Number.
+ * - `"teleneko.v1.device.endorse"`      : KEY-2 same-account device cross-signature endorsement.
+ *
+ * Secret-key zeroization: All Ed25519 64-byte secret keys reside inside `SecureByteBuffer`.
  */
 
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
@@ -178,6 +187,7 @@ std::string compute_track_b_safety_number(
   };
   auto ep1 = encode_endpoint(user_a, device_a, sign_pub_a);
   auto ep2 = encode_endpoint(user_b, device_b, sign_pub_b);
+  // Canonical lexicographic ordering guarantees symmetry: safety_number(A, B) == safety_number(B, A).
   if (ep2 < ep1) {
     std::swap(ep1, ep2);
   }
@@ -193,6 +203,7 @@ std::string compute_track_b_safety_number(
   d2.write_bytes(ep2);
   const auto h2 = sha256_digest(d2.span());
 
+  // Stitch 60 bytes (32 from h1 + first 28 from h2), then fold each 5-byte big-endian chunk mod 10^5.
   std::array<uint8_t, 60> raw{};
   std::copy(h1.begin(), h1.end(), raw.begin());
   std::copy(h2.begin(), h2.begin() + 28, raw.begin() + 32);

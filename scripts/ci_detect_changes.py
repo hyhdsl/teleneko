@@ -1,11 +1,30 @@
 #!/usr/bin/env python3
 """Branch-protection-safe CI change classifier for teleneko.
 
-Computes job-level outputs (`linux_changed`, `windows_changed`) from the git diff
-between base and head so GitHub Actions can skip heavy C++ compilation jobs on
-docs-only or platform-unrelated changes while keeping required branch-protection
-status checks satisfied (`skipped` satisfies required checks; top-level
-`paths-ignore` does not).
+Computes job-level outputs (`linux_changed`, `windows_changed`, `reason`) from
+the git diff between base and head so GitHub Actions can skip heavy C++
+compilation jobs on docs-only or platform-unrelated changes while keeping
+required branch-protection status checks satisfied (`skipped` satisfies
+required checks; top-level `paths-ignore` does not).
+
+Path classification rules (evaluated top-to-bottom):
+  1. Documentation and static media assets (`.md`, `.pdf`, `.png`, root
+     `LICENSE`/`.gitleaks.toml`/`.clang-format`, `.github/` templates) are
+     ignored unless their basename is in `NEVER_DOC_BASENAMES` (`CMakeLists.txt`,
+     `requirements.txt`, `constraints.txt`).
+  2. `scripts/ci_detect_changes.py` itself triggers BOTH Linux and Windows CI.
+  3. Server/deployment/Linux-tooling prefixes (`server-core/`, `server-cli/`,
+     `migrations/`, `docker/`, `deploy/`, `config/`, `tests/server/`,
+     `tests/fuzz/`, `ci/`, `.clang-tidy`, `scripts/*`) trigger Linux CI only.
+  4. `.github/workflows/ci-windows-client.yml` triggers Windows CI only.
+  5. Fail-safe default: any shared, client, proto, root CMake, or unrecognized
+     path triggers BOTH Linux and Windows CI. Non-diff events, missing commits,
+     or empty diffs also fail-safe to full CI.
+
+Exit-code contract:
+  - 0: Classification completed (including fail-safe fallback) or `--self-test`
+       passed all built-in assertions.
+  - 1: `--self-test` failed one or more classification assertions.
 """
 
 from __future__ import annotations
@@ -17,8 +36,10 @@ import subprocess
 import sys
 from typing import Iterable, Tuple
 
+# GitHub sends an all-zero base SHA for newly created branches or non-diff events.
 ZERO_SHA = "0" * 40
 
+# File extensions treated as pure documentation or static assets (no C++ rebuild).
 DOC_AND_STATIC_EXTS = frozenset({
     ".md",
     ".markdown",
@@ -39,6 +60,7 @@ DOC_AND_STATIC_EXTS = frozenset({
     ".avif",
 })
 
+# Root-level repository metadata/config files that never affect compiled C++ binaries.
 DOC_ONLY_ROOT_FILES = frozenset({
     "license",
     "notice",
@@ -52,17 +74,20 @@ DOC_ONLY_ROOT_FILES = frozenset({
     ".clang-format",
 })
 
+# Basenames that look like `.txt` files but MUST always trigger builds.
 NEVER_DOC_BASENAMES = frozenset({
     "cmakelists.txt",
     "requirements.txt",
     "constraints.txt",
 })
 
+# Exact paths that only affect Linux CI workflows or Linux static analysis.
 LINUX_ONLY_EXACT = frozenset({
     ".clang-tidy",
     ".github/workflows/ci-linux-server-client.yml",
 })
 
+# Directory prefixes scoped exclusively to the Linux server/fuzz/deployment stack.
 LINUX_ONLY_PREFIXES = (
     "server-core/",
     "server-cli/",
@@ -75,16 +100,19 @@ LINUX_ONLY_PREFIXES = (
     "ci/",
 )
 
+# Exact paths that only affect the Windows client CI workflow.
 WINDOWS_ONLY_EXACT = frozenset({
     ".github/workflows/ci-windows-client.yml",
 })
 
+# Classifier script itself must always be verified across both platforms.
 SHARED_SCRIPT_EXACT = frozenset({
     "scripts/ci_detect_changes.py",
 })
 
 
 def normalize_path(raw: str) -> str:
+    """Normalize a git diff path to a clean relative POSIX path."""
     p = raw.strip().replace("\\", "/")
     while p.startswith("./"):
         p = p[2:]
@@ -92,10 +120,12 @@ def normalize_path(raw: str) -> str:
 
 
 def is_doc_or_static(path: str) -> bool:
+    """Return True if `path` is documentation, repo metadata, or a static asset."""
     p = normalize_path(path)
     p_lower = p.lower()
     base_lower = posixpath.basename(p_lower)
 
+    # Guard against treating build/dependency manifests (e.g. CMakeLists.txt) as docs.
     if base_lower in NEVER_DOC_BASENAMES:
         return False
 
@@ -145,6 +175,7 @@ def classify_path(path: str) -> Tuple[bool, bool]:
 
 
 def classify_changes(paths: Iterable[str]) -> Tuple[bool, bool, str]:
+    """Aggregate per-path CI requirements into `(linux_needed, windows_needed, reason)`."""
     normalized = [normalize_path(p) for p in paths if normalize_path(p)]
     if not normalized:
         # Empty commit or empty diff: fail-safe to run full CI so intentional triggers work.
@@ -169,7 +200,12 @@ def classify_changes(paths: Iterable[str]) -> Tuple[bool, bool, str]:
 
 
 def git_changed_files(event: str, base: str, head: str) -> Tuple[bool, list[str], str]:
-    """Returns (ok, files, reason). On ok=False, caller must fail-safe to full CI."""
+    """Query `git diff --name-only base head` safely.
+
+    Returns `(ok, files, reason)`. On `ok=False` (non-diff trigger, missing
+    commit in shallow clone, zero base SHA, or git error), the caller MUST
+    fail-safe to running full CI on both platforms.
+    """
     if event not in {"pull_request", "push"}:
         return (False, [], f"non_diff_event:{event or 'unknown'}")
 
@@ -201,6 +237,7 @@ def git_changed_files(event: str, base: str, head: str) -> Tuple[bool, list[str]
 
 
 def write_outputs(path: str, linux_changed: bool, windows_changed: bool, reason: str) -> None:
+    """Append GitHub Actions step outputs to `path` (if provided) and mirror to stdout."""
     lines = [
         f"linux_changed={'true' if linux_changed else 'false'}",
         f"windows_changed={'true' if windows_changed else 'false'}",
@@ -215,6 +252,10 @@ def write_outputs(path: str, linux_changed: bool, windows_changed: bool, reason:
 
 
 def run_self_test() -> int:
+    """Execute built-in unit assertions covering all path classification categories.
+
+    Returns 0 when all assertions pass, or 1 on the first mismatch.
+    """
     cases = [
         ("docs_md_only", ["README.md", "SECURITY.md", "DISCLAIMER.md"], (False, False)),
         ("docs_office_pdf_images", ["docs/spec.docx", "docs/manual.pdf", "docs/arch.png", "notes.txt"], (False, False)),
@@ -243,6 +284,7 @@ def run_self_test() -> int:
 
 
 def main() -> int:
+    """CLI entry point parsing CI refs and writing GitHub Actions outputs."""
     parser = argparse.ArgumentParser(description="Classify changed files for teleneko CI path filtering.")
     parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", ""), help="GitHub event name")
     parser.add_argument("--base", default="", help="Base git commit SHA")
@@ -256,6 +298,7 @@ def main() -> int:
 
     ok, files, err_reason = git_changed_files(args.event, args.base, args.head)
     if not ok:
+        # Fail-safe: never skip required builds when git history is incomplete.
         print(f"[ci_detect_changes] Fallback to full CI ({err_reason}).")
         write_outputs(args.github_output, True, True, f"fallback:{err_reason}")
         return 0
