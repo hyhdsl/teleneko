@@ -429,7 +429,9 @@ TEST(Batch6L3ForensicsTest, TrackBActiveSessionSigkillLeavesZeroCanaryHitsOnDisk
       ::dup2(log_fd, STDERR_FILENO);
       ::close(log_fd);
     }
-    (void)::chdir(tmp.dir.c_str());
+    if (::chdir(tmp.dir.c_str()) != 0) {
+      ::_exit(126);
+    }
     ::execl(server_bin.string().c_str(), server_bin.string().c_str(),
             "--config", toml_path.string().c_str(), static_cast<char*>(nullptr));
     ::_exit(127);
