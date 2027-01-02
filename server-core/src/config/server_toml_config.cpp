@@ -5,6 +5,8 @@
 #include "teleneko/server/config/server_toml_config.hpp"
 
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 
 #include "teleneko/shared/config/toml_config_parser.hpp"
 
@@ -16,6 +18,20 @@ namespace {
 std::string env_str(const char* name) {
   const char* v = std::getenv(name);
   return v != nullptr ? std::string(v) : std::string();
+}
+
+// Reads a single secret from a 0600 file (e.g. systemd LoadCredential), trimming trailing CR/LF.
+std::string read_secret_file_best_effort(const std::string& path) {
+  if (path.empty()) return {};
+  std::ifstream ifs(path);
+  if (!ifs) return {};
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  std::string s = oss.str();
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) {
+    s.pop_back();
+  }
+  return s;
 }
 
 }  // namespace
@@ -63,6 +79,9 @@ bool load_server_config_toml(const std::filesystem::path& path,
   // [maintenance] section for automated Track A retention pruning & Merkle checkpoints.
   if (auto v = parsed.get_bool("maintenance.enabled")) out_cfg.maintenance_enabled = *v;
   if (auto v = parsed.get_u32("maintenance.interval_sec")) out_cfg.maintenance_interval_sec = *v;
+  if (auto v = parsed.get_string("maintenance.audit_anchor_file")) {
+    out_cfg.maintenance_audit_anchor_file = *v;
+  }
 
   // [control_plane] section for the HTTP/1.1 review & MCP server.
   if (auto v = parsed.get_string("control_plane.bind")) out_cfg.control_bind = *v;
@@ -73,6 +92,9 @@ bool load_server_config_toml(const std::filesystem::path& path,
   }
   if (auto v = parsed.get_string("control_plane.mcp_bearer_token")) {
     out_cfg.control_mcp_bearer_token = *v;
+  }
+  if (auto v = parsed.get_string("control_plane.admin_bearer_token")) {
+    out_cfg.control_admin_bearer_token = *v;
   }
   if (auto v = parsed.get_string("control_plane.tls_cert_pem")) out_cfg.control_tls_cert_pem = *v;
   if (auto v = parsed.get_string("control_plane.tls_key_pem")) out_cfg.control_tls_key_pem = *v;
@@ -113,6 +135,9 @@ void apply_server_config_env(ServerRuntimeConfig& cfg) {
   }
   if (auto v = env_str("TELENEKO_MYSQL_USER"); !v.empty()) cfg.mysql_user = v;
   if (auto v = env_str("TELENEKO_MYSQL_PASSWORD"); !v.empty()) cfg.mysql_password = v;
+  if (auto v = read_secret_file_best_effort(env_str("TELENEKO_MYSQL_PASSWORD_FILE")); !v.empty()) {
+    cfg.mysql_password = v;
+  }
   if (auto v = env_str("TELENEKO_MYSQL_DB"); !v.empty()) cfg.mysql_db = v;
   if (auto v = env_str("TELENEKO_MYSQL_REQUIRE_TLS"); !v.empty()) {
     cfg.mysql_require_tls = (v == "1" || v == "true" || v == "TRUE" || v == "yes");
@@ -129,11 +154,32 @@ void apply_server_config_env(ServerRuntimeConfig& cfg) {
     try { cfg.tls_max_messages_per_minute = static_cast<uint32_t>(std::stoul(v)); } catch (...) {}
   }
   if (auto v = env_str("TELENEKO_CONTROL_TOKEN"); !v.empty()) cfg.control_bearer_token = v;
+  if (auto v = read_secret_file_best_effort(env_str("TELENEKO_CONTROL_TOKEN_FILE")); !v.empty()) {
+    cfg.control_bearer_token = v;
+  }
   if (auto v = env_str("TELENEKO_CONTROL_REVIEW_TOKEN"); !v.empty()) {
+    cfg.control_review_bearer_token = v;
+  }
+  if (auto v = read_secret_file_best_effort(env_str("TELENEKO_CONTROL_REVIEW_TOKEN_FILE"));
+      !v.empty()) {
     cfg.control_review_bearer_token = v;
   }
   if (auto v = env_str("TELENEKO_CONTROL_MCP_TOKEN"); !v.empty()) {
     cfg.control_mcp_bearer_token = v;
+  }
+  if (auto v = read_secret_file_best_effort(env_str("TELENEKO_CONTROL_MCP_TOKEN_FILE"));
+      !v.empty()) {
+    cfg.control_mcp_bearer_token = v;
+  }
+  if (auto v = env_str("TELENEKO_CONTROL_ADMIN_TOKEN"); !v.empty()) {
+    cfg.control_admin_bearer_token = v;
+  }
+  if (auto v = read_secret_file_best_effort(env_str("TELENEKO_CONTROL_ADMIN_TOKEN_FILE"));
+      !v.empty()) {
+    cfg.control_admin_bearer_token = v;
+  }
+  if (auto v = env_str("TELENEKO_AUDIT_ANCHOR_FILE"); !v.empty()) {
+    cfg.maintenance_audit_anchor_file = v;
   }
   if (auto v = env_str("TELENEKO_CONTROL_TLS_CERT"); !v.empty()) cfg.control_tls_cert_pem = v;
   if (auto v = env_str("TELENEKO_CONTROL_TLS_KEY"); !v.empty()) cfg.control_tls_key_pem = v;

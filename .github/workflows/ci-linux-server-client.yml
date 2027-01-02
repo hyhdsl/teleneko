@@ -133,6 +133,7 @@ jobs:
           TELENEKO_MYSQL_PORT: "3306"
           TELENEKO_MYSQL_USER: teleneko
           TELENEKO_MYSQL_PASSWORD: teleneko_test_pass
+          TELENEKO_MYSQL_ROOT_PASSWORD: rootpass
           TELENEKO_MYSQL_DB: teleneko_test
         run: |
           ./build/linux-gcc-release/tests/teleneko_server_core_tests --gtest_filter="LiveMysqlTrackAStoreTest.*"

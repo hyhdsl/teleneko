@@ -6,11 +6,17 @@
 
 #include "cli_context.hpp"
 
+#include <asio.hpp>
+#include <asio/ssl.hpp>
+#include <fcntl.h>
+#include <openssl/evp.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <nlohmann/json.hpp>
 #include <sstream>
 
 #include "teleneko/server/storage/mysql/mysql_track_a_store.hpp"
@@ -95,6 +101,31 @@ bool StoreConnectionConfig::apply_config_and_env_defaults(std::string* error_out
     if (!require_totp_kek) {
       if (auto v = parsed.get_bool("keys.require_totp_kek"); v && *v) require_totp_kek = true;
     }
+    if (control_admin_token.empty()) {
+      if (auto v = parsed.get_string("control_plane.admin_bearer_token"); v && !v->empty()) {
+        control_admin_token = *v;
+      } else if (auto v2 = parsed.get_string("control_plane.bearer_token"); v2 && !v2->empty()) {
+        control_admin_token = *v2;
+      }
+    }
+  }
+  if (!mysql_password_file.empty()) {
+    std::string s_err;
+    auto pw = read_secret_file_trimmed(mysql_password_file, &s_err);
+    if (!pw.has_value()) {
+      if (error_out) *error_out = s_err;
+      return false;
+    }
+    mysql_password = std::move(*pw);
+  }
+  if (!control_admin_token_file.empty()) {
+    std::string s_err;
+    auto tok = read_secret_file_trimmed(control_admin_token_file, &s_err);
+    if (!tok.has_value()) {
+      if (error_out) *error_out = s_err;
+      return false;
+    }
+    control_admin_token = std::move(*tok);
   }
   return true;
 }
@@ -124,6 +155,10 @@ void StoreConnectionConfig::apply_env_defaults() {
   if (mysql_password.empty()) {
     mysql_password = env_or_empty("TELENEKO_MYSQL_PASSWORD");
   }
+  if (mysql_password_file.empty()) {
+    const auto v = env_or_empty("TELENEKO_MYSQL_PASSWORD_FILE");
+    if (!v.empty()) mysql_password_file = v;
+  }
   if (const auto v = env_or_empty("TELENEKO_MYSQL_DB"); !v.empty() && mysql_db == "teleneko") {
     mysql_db = v;
   }
@@ -149,6 +184,27 @@ void StoreConnectionConfig::apply_env_defaults() {
     if (const auto v = env_or_empty("TELENEKO_REQUIRE_TOTP_KEK"); !v.empty()) {
       require_totp_kek = (v == "1" || v == "true" || v == "TRUE" || v == "yes");
     }
+  }
+  if (operator_id == "cli_operator") {
+    if (const auto v = env_or_empty("TELENEKO_OPERATOR_ID"); !v.empty()) {
+      operator_id = v;
+    }
+  }
+  if (control_url.empty()) {
+    control_url = env_or_empty("TELENEKO_CONTROL_URL");
+  }
+  if (control_admin_token.empty()) {
+    control_admin_token = env_or_empty("TELENEKO_CONTROL_ADMIN_TOKEN");
+    if (control_admin_token.empty()) {
+      control_admin_token = env_or_empty("TELENEKO_CONTROL_TOKEN");
+    }
+  }
+  if (control_admin_token_file.empty()) {
+    const auto v = env_or_empty("TELENEKO_CONTROL_ADMIN_TOKEN_FILE");
+    if (!v.empty()) control_admin_token_file = v;
+  }
+  if (control_tls_ca_pem.empty()) {
+    control_tls_ca_pem = env_or_empty("TELENEKO_CONTROL_TLS_CA");
   }
 }
 
@@ -215,6 +271,249 @@ std::optional<shared::identity::ChatRole> parse_chat_role(std::string_view role_
   if (role_str == "member") return ChatRole::Member;
   if (role_str == "guest") return ChatRole::Guest;
   return std::nullopt;
+}
+
+std::optional<std::string> read_secret_file_trimmed(const std::filesystem::path& path,
+                                                    std::string* error_out) {
+  std::ifstream ifs(path);
+  if (!ifs) {
+    if (error_out) *error_out = "failed to open secret file: " + path.string();
+    return std::nullopt;
+  }
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  std::string val = oss.str();
+  while (!val.empty() && (val.back() == '\n' || val.back() == '\r')) {
+    val.pop_back();
+  }
+  if (val.empty()) {
+    if (error_out) *error_out = "secret file is empty: " + path.string();
+    return std::nullopt;
+  }
+  return val;
+}
+
+std::optional<std::string> read_secret_line_trimmed(std::istream& in, std::string* error_out) {
+  std::string line;
+  if (!std::getline(in, line)) {
+    if (error_out) *error_out = "failed to read secret from stdin";
+    return std::nullopt;
+  }
+  while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+    line.pop_back();
+  }
+  if (line.empty()) {
+    if (error_out) *error_out = "secret read from stdin is empty";
+    return std::nullopt;
+  }
+  return line;
+}
+
+bool write_bytes_atomic_0600(const std::filesystem::path& path,
+                             std::span<const uint8_t> data,
+                             std::string* error_out) {
+  std::error_code ec;
+  if (path.has_parent_path()) {
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+      if (error_out) *error_out = "failed to create parent directories: " + ec.message();
+      return false;
+    }
+  }
+  const std::filesystem::path tmp_path =
+      path.string() + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+  const int fd = ::open(tmp_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+  if (fd < 0) {
+    if (error_out) *error_out = "failed to open temporary file for writing: " + tmp_path.string();
+    return false;
+  }
+  (void)::fchmod(fd, 0600);
+  size_t written_total = 0;
+  while (written_total < data.size()) {
+    const ssize_t n =
+        ::write(fd, data.data() + written_total, data.size() - written_total);
+    if (n <= 0) {
+      ::close(fd);
+      std::filesystem::remove(tmp_path, ec);
+      if (error_out) *error_out = "write failed for " + path.string();
+      return false;
+    }
+    written_total += static_cast<size_t>(n);
+  }
+  const bool synced = (::fsync(fd) == 0);
+  ::close(fd);
+  if (!synced) {
+    std::filesystem::remove(tmp_path, ec);
+    if (error_out) *error_out = "fsync failed for " + path.string();
+    return false;
+  }
+  std::filesystem::rename(tmp_path, path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp_path, ec);
+    if (error_out) *error_out = "atomic rename failed: " + ec.message();
+    return false;
+  }
+  (void)::chmod(path.c_str(), 0600);
+  return true;
+}
+
+std::optional<std::string> sha256_file_hex(const std::filesystem::path& path,
+                                           uint64_t* size_out,
+                                           std::string* error_out) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs) {
+    if (error_out) *error_out = "failed to open file for SHA-256: " + path.string();
+    return std::nullopt;
+  }
+  EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+  if (ctx == nullptr) {
+    if (error_out) *error_out = "EVP_MD_CTX_new failed";
+    return std::nullopt;
+  }
+  bool ok = (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1);
+  uint64_t total = 0;
+  std::array<char, 16384> buf{};
+  while (ok && ifs) {
+    ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    const std::streamsize got = ifs.gcount();
+    if (got > 0) {
+      total += static_cast<uint64_t>(got);
+      ok = (EVP_DigestUpdate(ctx, buf.data(), static_cast<size_t>(got)) == 1);
+    }
+  }
+  std::array<uint8_t, 32> digest{};
+  unsigned int dlen = 0;
+  if (ok) {
+    ok = (EVP_DigestFinal_ex(ctx, digest.data(), &dlen) == 1 && dlen == 32U);
+  }
+  EVP_MD_CTX_free(ctx);
+  if (!ok) {
+    if (error_out) *error_out = "SHA-256 hashing failed for " + path.string();
+    return std::nullopt;
+  }
+  if (size_out) *size_out = total;
+  return bytes_to_hex(digest);
+}
+
+bool notify_control_plane_invalidate_session(const StoreConnectionConfig& cfg,
+                                             std::string_view user_id,
+                                             std::string_view device_id,
+                                             size_t* invalidated_out,
+                                             std::string* error_out) {
+  if (invalidated_out) *invalidated_out = 0U;
+  if (cfg.control_url.empty()) {
+    return true;
+  }
+
+  // Parse http://host:port or https://host:port
+  std::string_view url = cfg.control_url;
+  bool use_tls = false;
+  if (url.rfind("https://", 0) == 0) {
+    use_tls = true;
+    url.remove_prefix(8);
+  } else if (url.rfind("http://", 0) == 0) {
+    url.remove_prefix(7);
+  } else {
+    if (error_out) *error_out = "control_url must start with http:// or https://";
+    return false;
+  }
+  if (const auto slash = url.find('/'); slash != std::string_view::npos) {
+    url = url.substr(0, slash);
+  }
+  std::string host;
+  std::string port = use_tls ? "443" : "80";
+  if (const auto colon = url.rfind(':'); colon != std::string_view::npos) {
+    host = std::string(url.substr(0, colon));
+    port = std::string(url.substr(colon + 1));
+  } else {
+    host = std::string(url);
+  }
+  if (host.empty() || port.empty()) {
+    if (error_out) *error_out = "invalid --control-url host/port";
+    return false;
+  }
+
+  nlohmann::json body_json = {{"user_id", std::string(user_id)}};
+  if (!device_id.empty()) {
+    body_json["device_id"] = std::string(device_id);
+  }
+  const std::string body = body_json.dump();
+
+  std::ostringstream req;
+  req << "POST /v1/admin/sessions/invalidate HTTP/1.1\r\n"
+      << "Host: " << host << ":" << port << "\r\n"
+      << "Content-Type: application/json\r\n"
+      << "Content-Length: " << body.size() << "\r\n";
+  if (!cfg.control_admin_token.empty()) {
+    req << "Authorization: Bearer " << cfg.control_admin_token << "\r\n";
+  }
+  req << "Connection: close\r\n\r\n" << body;
+  const std::string req_str = req.str();
+
+  try {
+    asio::io_context io;
+    asio::ip::tcp::resolver resolver(io);
+    const auto endpoints = resolver.resolve(host, port);
+    std::string raw_resp;
+
+    auto read_all = [&](auto& stream) {
+      asio::write(stream, asio::buffer(req_str));
+      asio::error_code ec;
+      std::array<char, 4096> buf{};
+      while (true) {
+        const size_t n = stream.read_some(asio::buffer(buf), ec);
+        if (n > 0) raw_resp.append(buf.data(), n);
+        if (ec) break;
+      }
+    };
+
+    if (use_tls) {
+      asio::ssl::context ssl_ctx(asio::ssl::context::tlsv13_client);
+      if (!cfg.control_tls_ca_pem.empty()) {
+        ssl_ctx.load_verify_file(cfg.control_tls_ca_pem);
+        ssl_ctx.set_verify_mode(asio::ssl::verify_peer);
+      } else {
+        ssl_ctx.set_default_verify_paths();
+      }
+      asio::ssl::stream<asio::ip::tcp::socket> tls_sock(io, ssl_ctx);
+      asio::connect(tls_sock.lowest_layer(), endpoints);
+      tls_sock.handshake(asio::ssl::stream_base::client);
+      read_all(tls_sock);
+    } else {
+      asio::ip::tcp::socket sock(io);
+      asio::connect(sock, endpoints);
+      read_all(sock);
+    }
+
+    const auto hdr_end = raw_resp.find("\r\n\r\n");
+    if (hdr_end == std::string::npos) {
+      if (error_out) *error_out = "malformed HTTP response from control plane";
+      return false;
+    }
+    const std::string status_line = raw_resp.substr(0, raw_resp.find("\r\n"));
+    int http_code = 0;
+    {
+      std::istringstream iss(status_line);
+      std::string http_ver;
+      iss >> http_ver >> http_code;
+    }
+    const std::string resp_body = raw_resp.substr(hdr_end + 4);
+    if (http_code != 200) {
+      if (error_out) {
+        *error_out = "control plane returned HTTP " + std::to_string(http_code) + ": " + resp_body;
+      }
+      return false;
+    }
+    const auto parsed = nlohmann::json::parse(resp_body, nullptr, false);
+    if (parsed.is_object() && parsed.contains("invalidated_sessions") &&
+        parsed["invalidated_sessions"].is_number_unsigned()) {
+      if (invalidated_out) *invalidated_out = parsed["invalidated_sessions"].get<size_t>();
+    }
+    return true;
+  } catch (const std::exception& ex) {
+    if (error_out) *error_out = std::string("control-plane request failed: ") + ex.what();
+    return false;
+  }
 }
 
 std::unique_ptr<server::storage::ITrackAStore> open_track_a_store(

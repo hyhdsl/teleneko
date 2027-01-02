@@ -927,6 +927,103 @@ StorageResult<GuestLeaseRecord> SqliteTrackAStore::find_valid_guest(std::string_
   return StorageResult<GuestLeaseRecord>::success(std::move(r));
 }
 
+StorageResult<std::vector<GuestLeaseRecord>> SqliteTrackAStore::list_guest_leases(
+    bool include_expired,
+    int64_t now_ms,
+    uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql = include_expired
+                        ? "SELECT guest_id, display_name, ephemeral_ed25519_pub, ephemeral_x25519_pub, "
+                          "issued_at_ms, expires_at_ms, revoked_at_ms "
+                          "FROM guest_leases ORDER BY issued_at_ms DESC, guest_id DESC LIMIT ?"
+                        : "SELECT guest_id, display_name, ephemeral_ed25519_pub, ephemeral_x25519_pub, "
+                          "issued_at_ms, expires_at_ms, revoked_at_ms "
+                          "FROM guest_leases WHERE revoked_at_ms IS NULL AND expires_at_ms > ? "
+                          "ORDER BY issued_at_ms DESC, guest_id DESC LIMIT ?";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageResult<std::vector<GuestLeaseRecord>>::failure(ProtocolErrorCode::InternalError,
+                                                                 sqlite3_errmsg(db_));
+  }
+  if (include_expired) {
+    sqlite3_bind_int64(g.stmt, 1, static_cast<int64_t>(limit));
+  } else {
+    sqlite3_bind_int64(g.stmt, 1, now_ms);
+    sqlite3_bind_int64(g.stmt, 2, static_cast<int64_t>(limit));
+  }
+  std::vector<GuestLeaseRecord> out;
+  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    GuestLeaseRecord r;
+    r.guest_id = col_text(g.stmt, 0);
+    r.display_name = col_text(g.stmt, 1);
+    r.ephemeral_ed25519_pub = col_fixed_blob<32>(g.stmt, 2);
+    if (sqlite3_column_type(g.stmt, 3) != SQLITE_NULL && sqlite3_column_bytes(g.stmt, 3) == 32) {
+      r.ephemeral_x25519_pub = col_fixed_blob<32>(g.stmt, 3);
+    }
+    r.issued_at_ms = sqlite3_column_int64(g.stmt, 4);
+    r.expires_at_ms = sqlite3_column_int64(g.stmt, 5);
+    if (sqlite3_column_type(g.stmt, 6) != SQLITE_NULL) {
+      r.revoked_at_ms = sqlite3_column_int64(g.stmt, 6);
+    }
+    out.push_back(std::move(r));
+  }
+  return StorageResult<std::vector<GuestLeaseRecord>>::success(std::move(out));
+}
+
+StorageStatus SqliteTrackAStore::revoke_guest_lease(std::string_view guest_id,
+                                                    int64_t revoked_at_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
+    return st;
+  }
+  int changed = 0;
+  {
+    StmtGuard g;
+    const char* sql =
+        "UPDATE guest_leases SET revoked_at_ms = COALESCE(revoked_at_ms, ?) WHERE guest_id = ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageStatus::error(ProtocolErrorCode::InternalError, std::move(err));
+    }
+    sqlite3_bind_int64(g.stmt, 1, revoked_at_ms);
+    bind_text(g.stmt, 2, guest_id);
+    if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageStatus::error(ProtocolErrorCode::InternalError, std::move(err));
+    }
+    changed = sqlite3_changes(db_);
+  }
+  if (changed == 0) {
+    (void)exec_sql_unlocked("ROLLBACK;");
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "guest lease not found");
+  }
+  {
+    StmtGuard upd;
+    const char* sql =
+        "UPDATE chat_members SET join_state = 'left', wrapped_epoch_key_for_devices = NULL, "
+        "updated_at_ms = ? WHERE join_state = 'active' AND principal_id = ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &upd.stmt, nullptr) != SQLITE_OK) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageStatus::error(ProtocolErrorCode::InternalError, std::move(err));
+    }
+    sqlite3_bind_int64(upd.stmt, 1, revoked_at_ms);
+    bind_text(upd.stmt, 2, guest_id);
+    if (sqlite3_step(upd.stmt) != SQLITE_DONE) {
+      std::string err = sqlite3_errmsg(db_);
+      (void)exec_sql_unlocked("ROLLBACK;");
+      return StorageStatus::error(ProtocolErrorCode::InternalError, std::move(err));
+    }
+  }
+  if (auto cst = exec_sql_unlocked("COMMIT;"); !cst.ok()) {
+    (void)exec_sql_unlocked("ROLLBACK;");
+    return cst;
+  }
+  return StorageStatus::success();
+}
+
 StorageResult<uint64_t> SqliteTrackAStore::prune_expired_guest_leases(int64_t now_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {

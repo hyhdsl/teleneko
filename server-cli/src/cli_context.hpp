@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <istream>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -62,6 +63,7 @@ struct StoreConnectionConfig {
   uint16_t mysql_port = 3306;              ///< MySQL 8.0 TCP port (default 3306).
   std::string mysql_user = "teleneko";     ///< MySQL 8.0 username.
   std::string mysql_password;              ///< MySQL 8.0 password.
+  std::filesystem::path mysql_password_file; ///< Optional 0600 MySQL password file (`--mysql-password-file` / `TELENEKO_MYSQL_PASSWORD_FILE`).
   std::string mysql_db = "teleneko";       ///< MySQL 8.0 schema/database name.
   bool mysql_require_tls = false;          ///< Enforce TLS for MySQL 8.0 transport (`--mysql-require-tls`).
   std::string mysql_ssl_ca_pem;            ///< Optional PEM CA bundle for MySQL 8.0 server verification.
@@ -70,6 +72,11 @@ struct StoreConnectionConfig {
   bool mysql_ssl_verify_server_cert = true;///< Verify MySQL server certificate when `mysql_ssl_ca_pem` is set.
   std::filesystem::path totp_kek_file;     ///< Optional 32-byte hex KEK file (`--totp-kek-file` / `TELENEKO_TOTP_KEK_FILE`).
   bool require_totp_kek = false;           ///< When true, refuse writing plaintext TOTP secrets without a KEK file (`--require-totp-kek` / `TELENEKO_REQUIRE_TOTP_KEK`).
+  std::string operator_id = "cli_operator";///< Global operator ID recorded in `audit_logs` (`--operator-id` / `TELENEKO_OPERATOR_ID`).
+  std::string control_url;                 ///< Optional live daemon control-plane base URL (`--control-url` / `TELENEKO_CONTROL_URL`).
+  std::string control_admin_token;         ///< Optional Bearer token for `/v1/admin/*` (`--control-admin-token`).
+  std::filesystem::path control_admin_token_file; ///< Optional 0600 file supplying admin Bearer token (`--control-admin-token-file`).
+  std::string control_tls_ca_pem;          ///< Optional PEM CA bundle for verifying HTTPS control plane.
 
   /** @brief Returns `true` when MySQL backend is selected (`mysql_host` is non-empty). */
   bool uses_mysql() const noexcept { return !mysql_host.empty(); }
@@ -119,6 +126,44 @@ std::optional<shared::crypto::SecureByteBuffer> hex_to_secure_bytes(std::string_
  * @brief Parses a CLI role name (`owner|admin|moderator|member|guest`) into ChatRole.
  */
 std::optional<shared::identity::ChatRole> parse_chat_role(std::string_view role_str);
+
+/**
+ * @brief Reads a single secret from @p path, trimming trailing CR/LF characters.
+ * @return Non-empty secret string, or `std::nullopt` if unreadable or empty.
+ */
+std::optional<std::string> read_secret_file_trimmed(const std::filesystem::path& path,
+                                                    std::string* error_out = nullptr);
+
+/**
+ * @brief Reads one line from @p in (e.g., stdin) and trims trailing CR/LF.
+ */
+std::optional<std::string> read_secret_line_trimmed(std::istream& in,
+                                                    std::string* error_out = nullptr);
+
+/**
+ * @brief Atomically writes @p data to @p path with POSIX mode `0600` (`fsync` + `rename`).
+ */
+bool write_bytes_atomic_0600(const std::filesystem::path& path,
+                             std::span<const uint8_t> data,
+                             std::string* error_out = nullptr);
+
+/**
+ * @brief Computes lowercase 64-char SHA-256 hex digest and byte size of a file on disk.
+ */
+std::optional<std::string> sha256_file_hex(const std::filesystem::path& path,
+                                           uint64_t* size_out = nullptr,
+                                           std::string* error_out = nullptr);
+
+/**
+ * @brief Invokes `POST /v1/admin/sessions/invalidate` on the live daemon configured in `cfg.control_url`.
+ *
+ * When `cfg.control_url` is empty, returns `true` with `*invalidated_out = 0` (no-op).
+ */
+bool notify_control_plane_invalidate_session(const StoreConnectionConfig& cfg,
+                                             std::string_view user_id,
+                                             std::string_view device_id,
+                                             size_t* invalidated_out = nullptr,
+                                             std::string* error_out = nullptr);
 
 /**
  * @brief Opens either a SQLite3 or MySQL 8.0 Track A store according to `cfg`.

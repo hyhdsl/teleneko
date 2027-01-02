@@ -127,6 +127,11 @@ CliExitCode run_cmd_user_create(const UserCreateOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_USER_CREATED", std::nullopt, u.user_id,
+      nlohmann::json{{"username", u.username}, {"totp_enabled", u.totp_enabled}}.dump(), now);
+
   std::vector<std::string> recovery_codes;
   if (opts.enable_totp && opts.recovery_code_count > 0) {
     server::auth::AuthenticationService auth(*store);
@@ -278,8 +283,9 @@ CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts,
                                     const OutputStyle& style,
                                     std::ostream& out,
                                     std::ostream& err) {
-  if (opts.user_id.empty() || (opts.status != "active" && opts.status != "disabled")) {
-    err << style.err_tag() << "--user-id and --status (active|disabled) are required\n";
+  if (opts.user_id.empty() ||
+      (opts.status != "active" && opts.status != "disabled" && opts.status != "locked")) {
+    err << style.err_tag() << "--user-id and --status (active|disabled|locked) are required\n";
     return CliExitCode::InvalidArguments;
   }
   std::string open_err;
@@ -295,10 +301,34 @@ CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  const int64_t now = current_utc_ms();
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_USER_STATUS_UPDATED", std::nullopt, opts.user_id,
+      nlohmann::json{{"status", opts.status}}.dump(), now);
+
+  size_t invalidated_sessions = 0;
+  if (opts.status != "active" && !opts.conn.control_url.empty()) {
+    std::string ctrl_err;
+    if (!notify_control_plane_invalidate_session(
+            opts.conn, opts.user_id, "", &invalidated_sessions, &ctrl_err)) {
+      err << style.err_tag() << "live session invalidation failed: " << ctrl_err << "\n";
+      return CliExitCode::RuntimeError;
+    }
+  }
+
   if (style.json_output) {
-    out << nlohmann::json{{"user_id", opts.user_id}, {"status", opts.status}}.dump(2) << "\n";
+    out << nlohmann::json{{"user_id", opts.user_id},
+                          {"status", opts.status},
+                          {"invalidated_sessions", invalidated_sessions}}
+               .dump(2)
+        << "\n";
   } else {
-    out << style.ok_tag() << "Updated user " << opts.user_id << " status -> " << opts.status << "\n";
+    out << style.ok_tag() << "Updated user " << opts.user_id << " status -> " << opts.status;
+    if (!opts.conn.control_url.empty() && opts.status != "active") {
+      out << " (invalidated " << invalidated_sessions << " live session(s))";
+    }
+    out << "\n";
   }
   return CliExitCode::Ok;
 }
@@ -321,7 +351,7 @@ CliExitCode run_cmd_user_set_dm_policy(const UserSetDmPolicyOptions& opts,
   }
 
   server::track_a::TrackAChatService svc(*store, shared::crypto::Ed25519KeyPair::generate());
-  const auto res = svc.set_user_dm_policy(opts.user_id, opts.dm_policy, "cli_admin", "cli",
+  const auto res = svc.set_user_dm_policy(opts.user_id, opts.dm_policy, opts.operator_id, "cli",
                                           current_utc_ms());
   if (!res.ok()) {
     err << style.err_tag() << "update user dm_policy failed: " << res.status.message << "\n";
@@ -577,6 +607,124 @@ CliExitCode run_cmd_user_totp_rotate_kek(const UserTotpRotateKekOptions& opts,
   return CliExitCode::Ok;
 }
 
+CliExitCode run_cmd_user_gpg_list(const UserGpgListOptions& opts,
+                                  const OutputStyle& style,
+                                  std::ostream& out,
+                                  std::ostream& err) {
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  std::string resolve_err;
+  const std::string uid = resolve_user_id_unlocked(*store, opts.user_id, opts.username, &resolve_err);
+  if (uid.empty()) {
+    err << style.err_tag() << resolve_err << "\n";
+    return opts.user_id.empty() && opts.username.empty() ? CliExitCode::InvalidArguments
+                                                         : CliExitCode::RuntimeError;
+  }
+  const auto keys = store->list_user_gpg_keys(uid);
+  if (!keys.ok()) {
+    err << style.err_tag() << "list user GPG keys failed: " << keys.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  if (style.json_output) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& k : *keys.value) {
+      nlohmann::json item = {
+          {"user_id", k.user_id},
+          {"fingerprint", k.fingerprint},
+          {"status", k.status},
+          {"created_at_ms", k.created_at_ms},
+      };
+      if (k.retired_at_ms.has_value()) item["retired_at_ms"] = *k.retired_at_ms;
+      else item["retired_at_ms"] = nullptr;
+      if (k.revoked_at_ms.has_value()) item["revoked_at_ms"] = *k.revoked_at_ms;
+      else item["revoked_at_ms"] = nullptr;
+      arr.push_back(std::move(item));
+    }
+    out << arr.dump(2) << "\n";
+  } else {
+    out << "FINGERPRINT\tSTATUS\tCREATED_AT_MS\tREVOKED_AT_MS\n";
+    for (const auto& k : *keys.value) {
+      out << k.fingerprint << "\t" << k.status << "\t" << k.created_at_ms << "\t"
+          << (k.revoked_at_ms.has_value() ? std::to_string(*k.revoked_at_ms) : "-") << "\n";
+    }
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_user_gpg_revoke(const UserGpgRevokeOptions& opts,
+                                    const OutputStyle& style,
+                                    std::ostream& out,
+                                    std::ostream& err) {
+  if (!PrefixedUuidV7::parse_expecting(opts.user_id, EntityPrefix::User).has_value() ||
+      opts.fingerprint.empty()) {
+    err << style.err_tag() << "--user-id (u_<uuidv7>) and --fingerprint are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string norm_fpr;
+  norm_fpr.reserve(opts.fingerprint.size());
+  for (char c : opts.fingerprint) {
+    if (c == ' ' || c == ':' || c == '-') continue;
+    if (c >= 'a' && c <= 'f') c = static_cast<char>(c - 'a' + 'A');
+    if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) {
+      err << style.err_tag() << "invalid hexadecimal OpenPGP --fingerprint\n";
+      return CliExitCode::InvalidArguments;
+    }
+    norm_fpr.push_back(c);
+  }
+  if (norm_fpr.size() != 40U) {
+    err << style.err_tag() << "--fingerprint must be a 40-hex v4 OpenPGP fingerprint\n";
+    return CliExitCode::InvalidArguments;
+  }
+
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  const auto existing = store->find_user_gpg_key(opts.user_id, norm_fpr);
+  if (!existing.ok()) {
+    err << style.err_tag() << "hosted GPG key not found for user: " << norm_fpr << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const int64_t now = current_utc_ms();
+  if (auto st = store->update_user_gpg_key_status(opts.user_id, norm_fpr, "revoked", now);
+      !st.ok()) {
+    err << style.err_tag() << "failed to revoke GPG key: " << st.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  // If this fingerprint is the user's currently active hosted key on `users`, clear it.
+  if (const auto user = store->find_user_by_id(opts.user_id);
+      user.ok() && user.value->gpg_key_fingerprint == norm_fpr) {
+    (void)store->update_user_profile(opts.user_id, user.value->display_name,
+                                     user.value->avatar_sha256, user.value->bio, "", "");
+  }
+
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_USER_GPG_REVOKED", std::nullopt, opts.user_id,
+      nlohmann::json{{"fingerprint", norm_fpr}}.dump(), now);
+
+  if (style.json_output) {
+    out << nlohmann::json{{"user_id", opts.user_id},
+                          {"fingerprint", norm_fpr},
+                          {"status", "revoked"},
+                          {"revoked_at_ms", now}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Revoked hosted GPG key " << norm_fpr << " for user "
+        << opts.user_id << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
 CliExitCode run_cmd_device_list(const DeviceListOptions& opts,
                                 const OutputStyle& style,
                                 std::ostream& out,
@@ -596,7 +744,8 @@ CliExitCode run_cmd_device_list(const DeviceListOptions& opts,
                                                          : CliExitCode::RuntimeError;
   }
 
-  const auto devs = store->list_active_devices(uid);
+  const auto devs = opts.include_revoked ? store->list_all_devices(uid)
+                                         : store->list_active_devices(uid);
   if (!devs.ok()) {
     err << style.err_tag() << "list devices failed: " << devs.status.message << "\n";
     return CliExitCode::RuntimeError;
@@ -605,19 +754,24 @@ CliExitCode run_cmd_device_list(const DeviceListOptions& opts,
   if (style.json_output) {
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& d : *devs.value) {
-      arr.push_back({
+      nlohmann::json item = {
           {"device_id", d.device_id},
           {"user_id", d.user_id},
           {"device_name", d.device_name},
+          {"revoked", d.revoked_at_ms.has_value()},
           {"last_seen_ms", d.last_seen_ms},
           {"created_at_ms", d.created_at_ms},
-      });
+      };
+      if (d.revoked_at_ms.has_value()) item["revoked_at_ms"] = *d.revoked_at_ms;
+      else item["revoked_at_ms"] = nullptr;
+      arr.push_back(std::move(item));
     }
     out << arr.dump(2) << "\n";
   } else {
-    out << "DEVICE_ID\tNAME\tLAST_SEEN_MS\n";
+    out << "DEVICE_ID\tNAME\tSTATUS\tLAST_SEEN_MS\n";
     for (const auto& d : *devs.value) {
-      out << d.device_id << "\t" << d.device_name << "\t" << d.last_seen_ms << "\n";
+      out << d.device_id << "\t" << d.device_name << "\t"
+          << (d.revoked_at_ms.has_value() ? "revoked" : "active") << "\t" << d.last_seen_ms << "\n";
     }
   }
   return CliExitCode::Ok;
@@ -651,16 +805,112 @@ CliExitCode run_cmd_device_revoke(const DeviceRevokeOptions& opts,
   const auto rot = track_a.rotate_epochs_after_device_revocation(opts.user_id, opts.device_id, now);
   const size_t rotated_chats = rot.ok() ? rot.value->size() : 0U;
 
+  (void)track_a.record_audit_event(
+      opts.operator_id, "cli", "CLI_DEVICE_REVOKED", std::nullopt, opts.device_id,
+      nlohmann::json{{"user_id", opts.user_id}, {"rotated_chats", rotated_chats}}.dump(), now);
+
+  size_t invalidated_sessions = 0;
+  if (!opts.conn.control_url.empty()) {
+    std::string ctrl_err;
+    if (!notify_control_plane_invalidate_session(
+            opts.conn, opts.user_id, opts.device_id, &invalidated_sessions, &ctrl_err)) {
+      err << style.err_tag() << "live session invalidation failed: " << ctrl_err << "\n";
+      return CliExitCode::RuntimeError;
+    }
+  }
+
   if (style.json_output) {
     out << nlohmann::json{{"user_id", opts.user_id},
                           {"device_id", opts.device_id},
                           {"revoked", true},
-                          {"rotated_chats", rotated_chats}}
+                          {"rotated_chats", rotated_chats},
+                          {"invalidated_sessions", invalidated_sessions}}
                .dump(2)
         << "\n";
   } else {
     out << style.ok_tag() << "Revoked device " << opts.device_id << " for user " << opts.user_id
-        << " (rotated " << rotated_chats << " active chat(s))\n";
+        << " (rotated " << rotated_chats << " active chat(s)";
+    if (!opts.conn.control_url.empty()) {
+      out << ", invalidated " << invalidated_sessions << " live session(s)";
+    }
+    out << ")\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_device_revoke_all(const DeviceRevokeAllOptions& opts,
+                                      const OutputStyle& style,
+                                      std::ostream& out,
+                                      std::ostream& err) {
+  if (!PrefixedUuidV7::parse_expecting(opts.user_id, EntityPrefix::User).has_value()) {
+    err << style.err_tag() << "invalid --user-id (expected u_<uuidv7>)\n";
+    return CliExitCode::InvalidArguments;
+  }
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+  const auto existing_user = store->find_user_by_id(opts.user_id);
+  if (!existing_user.ok()) {
+    err << style.err_tag() << "user not found: " << opts.user_id << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const auto active_devs = store->list_active_devices(opts.user_id);
+  if (!active_devs.ok()) {
+    err << style.err_tag() << "list active devices failed: " << active_devs.status.message << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  const int64_t now = current_utc_ms();
+  server::auth::AuthenticationService auth(*store);
+  server::track_a::TrackAChatService track_a(*store, Ed25519KeyPair::generate());
+  std::vector<std::string> revoked_ids;
+  size_t rotated_chats = 0;
+  for (const auto& d : *active_devs.value) {
+    if (auto st = auth.revoke_user_device(opts.user_id, d.device_id, now); !st.ok()) {
+      err << style.err_tag() << "failed to revoke device " << d.device_id << ": " << st.message
+          << "\n";
+      return CliExitCode::RuntimeError;
+    }
+    revoked_ids.push_back(d.device_id);
+  }
+  if (!revoked_ids.empty()) {
+    const auto rot =
+        track_a.rotate_epochs_after_device_revocation(opts.user_id, revoked_ids.back(), now);
+    rotated_chats = rot.ok() ? rot.value->size() : 0U;
+  }
+
+  (void)track_a.record_audit_event(
+      opts.operator_id, "cli", "CLI_DEVICE_REVOKE_ALL", std::nullopt, opts.user_id,
+      nlohmann::json{{"revoked_count", revoked_ids.size()},
+                     {"rotated_chats", rotated_chats}}
+          .dump(),
+      now);
+
+  size_t invalidated_sessions = 0;
+  if (!opts.conn.control_url.empty()) {
+    std::string ctrl_err;
+    if (!notify_control_plane_invalidate_session(
+            opts.conn, opts.user_id, "", &invalidated_sessions, &ctrl_err)) {
+      err << style.err_tag() << "live session invalidation failed: " << ctrl_err << "\n";
+      return CliExitCode::RuntimeError;
+    }
+  }
+
+  if (style.json_output) {
+    out << nlohmann::json{{"user_id", opts.user_id},
+                          {"revoked_count", revoked_ids.size()},
+                          {"revoked_device_ids", revoked_ids},
+                          {"rotated_chats", rotated_chats},
+                          {"invalidated_sessions", invalidated_sessions}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Revoked " << revoked_ids.size() << " active device(s) for user "
+        << opts.user_id << " (rotated " << rotated_chats << " active chat(s))\n";
   }
   return CliExitCode::Ok;
 }

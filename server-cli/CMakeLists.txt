@@ -10,6 +10,7 @@ add_library(teleneko_server_cli_lib STATIC
   src/cli_chat_commands.cpp
   src/cli_policy_audit_commands.cpp
   src/cli_invite_commands.cpp
+  src/cli_keys_ops_commands.cpp
   src/cli_commands.cpp
   src/interactive_shell_repl.cpp
 )
@@ -20,12 +21,16 @@ target_include_directories(teleneko_server_cli_lib PUBLIC
 
 target_compile_definitions(teleneko_server_cli_lib PRIVATE
   TELENEKO_MIGRATIONS_DIR="${CMAKE_SOURCE_DIR}/migrations"
+  ASIO_STANDALONE
+  ASIO_NO_DEPRECATED
 )
 
 target_link_libraries(teleneko_server_cli_lib
   PUBLIC
     teleneko_server_track_a
     teleneko_server_hardening
+    OpenSSL::SSL
+    OpenSSL::Crypto
     CLI11::CLI11
   PRIVATE
     teleneko_project_options

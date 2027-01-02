@@ -25,14 +25,15 @@ CliExitCode run_cmd_invite_create(const InviteCreateOptions& opts,
   }
   server::auth::AuthenticationService auth(*store);
   const int64_t now = current_utc_ms();
-  const auto res = auth.issue_invite_token("cli", opts.max_uses, opts.ttl_sec, opts.note, now);
+  const auto res =
+      auth.issue_invite_token(opts.operator_id, opts.max_uses, opts.ttl_sec, opts.note, now);
   if (!res.ok()) {
     err << style.err_tag() << "failed to create invite token: " << res.status.message << "\n";
     return CliExitCode::RuntimeError;
   }
   server::track_a::TrackAChatService chat_svc(*store, shared::crypto::Ed25519KeyPair::generate());
   (void)chat_svc.record_audit_event(
-      "cli", "cli", "CLI_INVITE_CREATED", std::nullopt, res.value->record.invite_id,
+      opts.operator_id, "cli", "CLI_INVITE_CREATED", std::nullopt, res.value->record.invite_id,
       "{\"max_uses\":" + std::to_string(res.value->record.max_uses) + "}", now);
 
   if (style.json_output) {
@@ -116,7 +117,7 @@ CliExitCode run_cmd_invite_revoke(const InviteRevokeOptions& opts,
   }
   server::track_a::TrackAChatService chat_svc(*store, shared::crypto::Ed25519KeyPair::generate());
   (void)chat_svc.record_audit_event(
-      "cli", "cli", "CLI_INVITE_REVOKED", std::nullopt, opts.invite_id, "{}", now);
+      opts.operator_id, "cli", "CLI_INVITE_REVOKED", std::nullopt, opts.invite_id, "{}", now);
   if (style.json_output) {
     out << nlohmann::json{{"invite_id", opts.invite_id}, {"revoked_at_ms", now}}.dump(2) << "\n";
   } else {

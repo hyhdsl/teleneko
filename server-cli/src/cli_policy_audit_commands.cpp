@@ -11,7 +11,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <fstream>
 #include <nlohmann/json.hpp>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "teleneko/server/audit/offline_audit_decryptor.hpp"
 #include "teleneko/server/track_a/cas_media_storage.hpp"
@@ -135,6 +138,17 @@ CliExitCode run_cmd_policy_set(const PolicySetOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_POLICY_UPDATED", std::nullopt, std::nullopt,
+      nlohmann::json{{"guest_enabled", p.guest_enabled},
+                     {"guest_ttl_sec", p.guest_ttl_sec},
+                     {"default_retention_days", p.default_retention_days},
+                     {"max_retention_days", p.max_retention_days},
+                     {"audit_retention_days", p.audit_retention_days}}
+          .dump(),
+      p.updated_at_ms);
+
   if (style.json_output) {
     out << nlohmann::json{
                {"guest_enabled", p.guest_enabled},
@@ -168,15 +182,31 @@ CliExitCode run_cmd_audit_list(const AuditListOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
-  const auto logs = store->list_audit_logs(opts.limit);
+  const bool has_filters = !opts.action_filter.empty() || !opts.actor_id_filter.empty() ||
+                           !opts.chat_id_filter.empty();
+  const uint32_t fetch_limit =
+      has_filters ? std::max<uint32_t>(opts.limit * 20U, 10000U) : opts.limit;
+  const auto logs = store->list_audit_logs(fetch_limit);
   if (!logs.ok()) {
     err << style.err_tag() << "list audit logs failed: " << logs.status.message << "\n";
     return CliExitCode::RuntimeError;
   }
 
+  std::vector<server::storage::AuditLogRecord> filtered;
+  filtered.reserve(std::min<size_t>(logs.value->size(), opts.limit));
+  for (const auto& l : *logs.value) {
+    if (!opts.action_filter.empty() && l.action_type != opts.action_filter) continue;
+    if (!opts.actor_id_filter.empty() && l.actor_id != opts.actor_id_filter) continue;
+    if (!opts.chat_id_filter.empty() && l.target_chat_id.value_or("") != opts.chat_id_filter) {
+      continue;
+    }
+    filtered.push_back(l);
+    if (filtered.size() >= opts.limit) break;
+  }
+
   if (style.json_output) {
     nlohmann::json arr = nlohmann::json::array();
-    for (const auto& l : *logs.value) {
+    for (const auto& l : filtered) {
       arr.push_back({
           {"audit_id", l.audit_id},
           {"actor_id", l.actor_id},
@@ -191,7 +221,7 @@ CliExitCode run_cmd_audit_list(const AuditListOptions& opts,
     out << arr.dump(2) << "\n";
   } else {
     out << "AUDIT_ID\tACTOR_KIND\tACTOR_ID\tACTION\tTARGET_CHAT\tCREATED_AT_MS\n";
-    for (const auto& l : *logs.value) {
+    for (const auto& l : filtered) {
       out << l.audit_id << "\t" << l.actor_kind << "\t" << l.actor_id << "\t" << l.action_type
           << "\t" << l.target_chat_id.value_or("-") << "\t" << l.created_at_ms << "\n";
     }
@@ -216,10 +246,33 @@ CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
-  // Recompute every entry_hash over Canonical("teleneko.v1.audit.log") to detect
-  // any out-of-band modification or truncation of persisted audit_logs rows.
+  // Sort chronologically by monotonic UUIDv7 `audit_id` ASC so causal chain order
+  // is verified cleanly even if wall-clock timestamps had sub-ms or NTP jitter.
+  std::vector<server::storage::AuditLogRecord> ordered(logs.value->begin(), logs.value->end());
+  std::sort(ordered.begin(), ordered.end(),
+            [](const auto& a, const auto& b) { return a.audit_id < b.audit_id; });
+  std::unordered_set<std::string> verified_hashes;
+  std::unordered_map<std::string, std::string> id_to_hash;
+  verified_hashes.reserve(ordered.size());
+  id_to_hash.reserve(ordered.size());
+
   size_t verified = 0;
-  for (const auto& rec : *logs.value) {
+  for (size_t i = 0; i < ordered.size(); ++i) {
+    const auto& rec = ordered[i];
+    if (i > 0 && rec.prev_log_hash != ordered[i - 1].entry_hash) {
+      if (style.json_output) {
+        out << nlohmann::json{{"valid", false},
+                              {"reason", "prev_log_hash_chain_break"},
+                              {"tampered_audit_id", rec.audit_id}}
+                   .dump(2)
+            << "\n";
+      } else {
+        err << style.err_tag() << "Audit log hash-chain link break detected at " << rec.audit_id
+            << "\n";
+      }
+      return CliExitCode::PolicyOrTrackViolation;
+    }
+
     shared::protocol::CanonicalSerializer ser("teleneko.v1.audit.log");
     ser.write_string(rec.audit_id);
     ser.write_string(rec.actor_id);
@@ -233,19 +286,104 @@ CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts,
     const auto expected = shared::crypto::sha256_digest(ser.span());
     if (expected != rec.entry_hash) {
       if (style.json_output) {
-        out << nlohmann::json{{"valid", false}, {"tampered_audit_id", rec.audit_id}}.dump(2) << "\n";
+        out << nlohmann::json{{"valid", false},
+                              {"reason", "entry_hash_mismatch"},
+                              {"tampered_audit_id", rec.audit_id}}
+                   .dump(2)
+            << "\n";
       } else {
         err << style.err_tag() << "Audit log hash mismatch detected at " << rec.audit_id << "\n";
       }
       return CliExitCode::PolicyOrTrackViolation;
     }
+    const std::string hex_hash = bytes_to_hex(rec.entry_hash);
+    verified_hashes.insert(hex_hash);
+    id_to_hash.emplace(rec.audit_id, hex_hash);
     ++verified;
   }
 
+  auto normalize_hex = [](std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    return s;
+  };
+
+  // DB-3 external anchor verification: defeats full-chain DBA rewrite & recomputation.
+  if (!opts.anchor_hash.empty()) {
+    const std::string expected_anchor = normalize_hex(opts.anchor_hash);
+    if (expected_anchor.size() != 64U || verified_hashes.find(expected_anchor) == verified_hashes.end()) {
+      if (style.json_output) {
+        out << nlohmann::json{{"valid", false},
+                              {"reason", "external_anchor_mismatch"},
+                              {"anchor", expected_anchor},
+                              {"verified_entries", verified}}
+                   .dump(2)
+            << "\n";
+      } else {
+        err << style.err_tag() << "External audit anchor NOT found in verified chain: "
+            << expected_anchor << " (possible full-chain rewrite)\n";
+      }
+      return CliExitCode::PolicyOrTrackViolation;
+    }
+  }
+
+  size_t anchors_checked = 0;
+  if (!opts.anchor_file.empty()) {
+    std::ifstream ifs(opts.anchor_file);
+    if (!ifs) {
+      err << style.err_tag() << "failed to open --anchor-file: " << opts.anchor_file.string()
+          << "\n";
+      return CliExitCode::RuntimeError;
+    }
+    std::string line;
+    while (std::getline(ifs, line)) {
+      if (line.empty()) continue;
+      const auto j = nlohmann::json::parse(line, nullptr, false);
+      if (!j.is_object() || !j.contains("entry_hash") || !j["entry_hash"].is_string()) {
+        err << style.err_tag() << "malformed JSONL anchor line in " << opts.anchor_file.string()
+            << "\n";
+        return CliExitCode::InvalidArguments;
+      }
+      const std::string expected_hash = normalize_hex(j["entry_hash"].get<std::string>());
+      const bool has_id = j.contains("audit_id") && j["audit_id"].is_string();
+      bool matched = false;
+      if (has_id) {
+        const auto it = id_to_hash.find(j["audit_id"].get<std::string>());
+        matched = (it != id_to_hash.end() && it->second == expected_hash);
+      } else {
+        matched = (verified_hashes.find(expected_hash) != verified_hashes.end());
+      }
+      if (!matched) {
+        if (style.json_output) {
+          out << nlohmann::json{{"valid", false},
+                                {"reason", "external_anchor_file_mismatch"},
+                                {"anchor", expected_hash}}
+                     .dump(2)
+              << "\n";
+        } else {
+          err << style.err_tag() << "External anchor file mismatch for hash " << expected_hash
+              << "\n";
+        }
+        return CliExitCode::PolicyOrTrackViolation;
+      }
+      ++anchors_checked;
+    }
+  }
+
   if (style.json_output) {
-    out << nlohmann::json{{"valid", true}, {"verified_entries", verified}}.dump(2) << "\n";
+    nlohmann::json resp = {{"valid", true}, {"verified_entries", verified}};
+    if (!opts.anchor_hash.empty()) resp["anchor_verified"] = true;
+    if (!opts.anchor_file.empty()) resp["anchors_checked"] = anchors_checked;
+    out << resp.dump(2) << "\n";
   } else {
-    out << style.ok_tag() << "Verified " << verified << " audit log entries (intact)\n";
+    out << style.ok_tag() << "Verified " << verified << " audit log entries (intact";
+    if (!opts.anchor_hash.empty()) out << ", external anchor matched";
+    if (!opts.anchor_file.empty()) {
+      out << ", " << anchors_checked << " file anchor(s) matched";
+    }
+    out << ")\n";
   }
   return CliExitCode::Ok;
 }

@@ -559,6 +559,13 @@ class ITrackAStore {
   virtual StorageStatus upsert_guest_lease(const GuestLeaseRecord& lease) = 0;
   /// @brief Resolves a guest lease if it exists, is not revoked, and `expires_at_ms > now_ms`.
   virtual StorageResult<GuestLeaseRecord> find_valid_guest(std::string_view guest_id, int64_t now_ms) = 0;
+  /// @brief Lists Track A guest leases (active-only by default, or including expired/revoked).
+  virtual StorageResult<std::vector<GuestLeaseRecord>> list_guest_leases(
+      bool include_expired,
+      int64_t now_ms,
+      uint32_t limit) = 0;
+  /// @brief Revokes a guest lease at @p revoked_at_ms and evicts the guest from active chats.
+  virtual StorageStatus revoke_guest_lease(std::string_view guest_id, int64_t revoked_at_ms) = 0;
   /// @brief Evicts expired/revoked guests from active chats and deletes expired `guest_leases` rows.
   virtual StorageResult<uint64_t> prune_expired_guest_leases(int64_t now_ms) = 0;
 
