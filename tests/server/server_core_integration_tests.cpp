@@ -966,6 +966,71 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
     const auto reconnected_ckpt = store.latest_checkpoint(conc_chat_id);
     EXPECT_TRUE(reconnected_ckpt.ok()) << reconnected_ckpt.status.message;
   }
+
+  // Batch 3 MySQL 8.0 parity: TOTP config/atomic step/recovery CAS, user_gpg_keys,
+  // chats.needs_epoch_rotation, and checkpoint_key_rotations.
+  {
+    // 1. Atomic TOTP config + monotonic totp_last_step replay rejection + JSON CAS.
+    const std::vector<uint8_t> dummy_secret = {'T', 'K', 'T', '1', 0x01, 0x02, 0x03, 0x04};
+    ASSERT_TRUE(
+        store.update_user_totp_config(admin_id, dummy_secret, true, 100, R"(["h1","h2"])").ok());
+    EXPECT_TRUE(store.update_user_totp_step(admin_id, 101).ok());
+    EXPECT_EQ(store.update_user_totp_step(admin_id, 101).code, ProtocolErrorCode::TotpInvalid);
+    EXPECT_EQ(store.update_user_totp_step(admin_id, 100).code, ProtocolErrorCode::TotpInvalid);
+
+    const auto loaded_u = store.find_user_by_id(admin_id);
+    ASSERT_TRUE(loaded_u.ok());
+    EXPECT_TRUE(store
+                    .compare_and_swap_user_recovery_codes_json(
+                        admin_id, loaded_u.value->recovery_codes_hash_json, R"(["h2"])")
+                    .ok());
+    // Stale expected_old_json MUST fail atomically on MySQL 8.0.
+    EXPECT_NE(store
+                  .compare_and_swap_user_recovery_codes_json(
+                      admin_id, loaded_u.value->recovery_codes_hash_json, R"([])")
+                  .code,
+              ProtocolErrorCode::Ok);
+
+    // 2. Hosted GPG key history lifecycle (active -> retired -> revoked).
+    UserGpgKeyRecord k1;
+    k1.user_id = admin_id;
+    k1.fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567";
+    k1.public_key_armored =
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmock\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    k1.status = "active";
+    k1.created_at_ms = now;
+    ASSERT_TRUE(store.upsert_user_gpg_key(k1).ok());
+    ASSERT_TRUE(store.retire_active_user_gpg_keys(admin_id, now + 1000).ok());
+    auto k1_ret = store.find_user_gpg_key(admin_id, k1.fingerprint);
+    ASSERT_TRUE(k1_ret.ok());
+    EXPECT_EQ(k1_ret.value->status, "retired");
+    ASSERT_TRUE(store.update_user_gpg_key_status(admin_id, k1.fingerprint, "revoked", now + 2000).ok());
+    auto k1_rev = store.find_user_gpg_key(admin_id, k1.fingerprint);
+    ASSERT_TRUE(k1_rev.ok());
+    EXPECT_EQ(k1_rev.value->status, "revoked");
+    const auto all_keys = store.list_user_gpg_keys(admin_id);
+    ASSERT_TRUE(all_keys.ok());
+    EXPECT_EQ(all_keys.value->size(), 1U);
+
+    // 3. BD-4 needs_epoch_rotation column persistence.
+    ASSERT_TRUE(store.set_chat_needs_epoch_rotation(conc_chat_id, true).ok());
+    EXPECT_TRUE(store.find_chat(conc_chat_id).value->needs_epoch_rotation);
+    ASSERT_TRUE(store.set_chat_needs_epoch_rotation(conc_chat_id, false).ok());
+    EXPECT_FALSE(store.find_chat(conc_chat_id).value->needs_epoch_rotation);
+
+    // 4. KEY-4 checkpoint_key_rotations persistence.
+    const auto old_ck = Ed25519KeyPair::generate();
+    const auto new_ck = Ed25519KeyPair::generate();
+    const auto cert =
+        teleneko::shared::crypto::sign_checkpoint_key_rotation(old_ck, new_ck.public_key, 2, now);
+    ASSERT_TRUE(cert.has_value());
+    ASSERT_TRUE(store.append_checkpoint_key_rotation(*cert, now).ok());
+    const auto certs = store.list_checkpoint_key_rotations();
+    ASSERT_TRUE(certs.ok());
+    ASSERT_EQ(certs.value->size(), 1U);
+    EXPECT_EQ((*certs.value)[0].key_version, 2U);
+    EXPECT_EQ((*certs.value)[0].new_ed25519_pub, new_ck.public_key);
+  }
 }
 
 TEST(TrackAMultiAuditorEnvelopeTest, PersistsPolicyAndSupportsAnyOfNAndAllOfNJointOfflineAudit) {
