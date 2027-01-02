@@ -44,15 +44,11 @@ jobs:
             --head "${HEAD_SHA}" \
             --github-output "${GITHUB_OUTPUT}"
 
-  build-and-test-windows:
-    name: Windows MSYS2 UCRT64 (${{ matrix.preset }})
+  win-ucrt64-debug:
+    name: Windows MSYS2 UCRT64 (win-ucrt64-debug)
     needs: changes-gate
     if: needs.changes-gate.outputs.windows_changed == 'true'
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        preset: [win-ucrt64-debug, win-ucrt64-release]
     defaults:
       run:
         shell: msys2 {0}
@@ -81,19 +77,69 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-win-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'proto/*.proto', '**/CMakeLists.txt') }}-${{ github.sha }}
+          key: ccache-win-win-ucrt64-debug-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'proto/*.proto', '**/CMakeLists.txt') }}-${{ github.sha }}
           restore-keys: |
-            ccache-win-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'proto/*.proto', '**/CMakeLists.txt') }}-
-            ccache-win-${{ matrix.preset }}-
+            ccache-win-win-ucrt64-debug-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'proto/*.proto', '**/CMakeLists.txt') }}-
+            ccache-win-win-ucrt64-debug-
 
-      - name: Configure, build (-Werror), and test (Windows Client)
+      - name: Configure, build (-Werror), and test (Windows Client Debug)
         run: |
           export CCACHE_DIR="$(pwd)/.ccache"
           export CCACHE_BASEDIR="$(pwd)"
           export CCACHE_MAXSIZE=1G
           export CCACHE_COMPRESS=true
           ccache --zero-stats
-          cmake --preset ${{ matrix.preset }} -DTELENEKO_WERROR=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build --preset ${{ matrix.preset }}
+          cmake --preset win-ucrt64-debug -DTELENEKO_WERROR=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset win-ucrt64-debug
           ccache --show-stats
-          ctest --preset ${{ matrix.preset }} --output-on-failure --parallel $(nproc)
+          ctest --preset win-ucrt64-debug --output-on-failure --parallel $(nproc)
+
+  win-ucrt64-release:
+    name: Windows MSYS2 UCRT64 (win-ucrt64-release)
+    needs: changes-gate
+    if: needs.changes-gate.outputs.windows_changed == 'true'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup MSYS2 UCRT64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-ccache
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-libsodium
+            mingw-w64-ucrt-x86_64-protobuf
+            mingw-w64-ucrt-x86_64-asio
+            mingw-w64-ucrt-x86_64-gtest
+
+      - name: Restore ccache
+        uses: actions/cache@v5
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-win-win-ucrt64-release-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'proto/*.proto', '**/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-win-win-ucrt64-release-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'proto/*.proto', '**/CMakeLists.txt') }}-
+            ccache-win-win-ucrt64-release-
+
+      - name: Configure, build (-Werror), and test (Windows Client Release)
+        run: |
+          export CCACHE_DIR="$(pwd)/.ccache"
+          export CCACHE_BASEDIR="$(pwd)"
+          export CCACHE_MAXSIZE=1G
+          export CCACHE_COMPRESS=true
+          ccache --zero-stats
+          cmake --preset win-ucrt64-release -DTELENEKO_WERROR=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset win-ucrt64-release
+          ccache --show-stats
+          ctest --preset win-ucrt64-release --output-on-failure --parallel $(nproc)
