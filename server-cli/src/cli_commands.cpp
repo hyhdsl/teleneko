@@ -11,8 +11,11 @@
 #include <sqlite3.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <fstream>
+#include <iostream>
 #include <nlohmann/json.hpp>
+#include <tuple>
 #include <vector>
 
 #include "cli_admin_commands.hpp"
@@ -21,8 +24,10 @@
 #include "teleneko/server/track_a/cas_media_storage.hpp"
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
 #include "teleneko/shared/crypto/ed25519_signature.hpp"
+#include "teleneko/shared/crypto/merkle_hash_tree.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "teleneko/shared/protocol/canonical_serializer.hpp"
 
 namespace teleneko::cli {
 
@@ -165,12 +170,14 @@ CliExitCode run_cmd_backup(const BackupOptions& opts,
     if (src) sqlite3_close(src);
     return CliExitCode::RuntimeError;
   }
+  sqlite3_busy_timeout(src, 5000);
   if (sqlite3_open_v2(dst_db_path.c_str(), &dst, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
     err << style.err_tag() << "failed to open destination backup DB\n";
     sqlite3_close(src);
     if (dst) sqlite3_close(dst);
     return CliExitCode::RuntimeError;
   }
+  sqlite3_busy_timeout(dst, 5000);
 
   // Execute a consistent hot backup using the SQLite Online Backup API so
   // concurrent readers/writers (WAL mode) do not corrupt the snapshot.
@@ -191,24 +198,120 @@ CliExitCode run_cmd_backup(const BackupOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
-  if (!conn.media_root.empty() && std::filesystem::exists(conn.media_root / "blobs", ec)) {
-    std::filesystem::copy(conn.media_root / "blobs",
-                          opts.output_dir / "blobs",
-                          std::filesystem::copy_options::recursive |
-                              std::filesystem::copy_options::overwrite_existing,
-                          ec);
-    if (ec) {
-      err << style.err_tag() << "CAS blobs copy failed: " << ec.message() << "\n";
+  auto is_excluded_backup_file = [](const std::filesystem::path& p) -> bool {
+    const std::string fname = p.filename().string();
+    const std::string ext = p.extension().string();
+    if (fname.rfind(".tmp.", 0) == 0 || fname.find(".tmp.") != std::string::npos) return true;
+    if (ext == ".key" || ext == ".pem" || ext == ".tkb") return true;
+    if (fname.find("totp_kek") != std::string::npos ||
+        fname.find("checkpoint") != std::string::npos ||
+        fname.find("tak_priv") != std::string::npos) {
+      return true;
+    }
+    return false;
+  };
+
+  std::vector<std::tuple<std::string, uint64_t, std::string>> manifest_files;
+  {
+    uint64_t db_sz = 0;
+    std::string sha_err;
+    const auto db_sha = sha256_file_hex(dst_db_path, &db_sz, &sha_err);
+    if (!db_sha.has_value()) {
+      err << style.err_tag() << sha_err << "\n";
       return CliExitCode::RuntimeError;
+    }
+    manifest_files.emplace_back("track_a_backup.db", db_sz, *db_sha);
+  }
+
+  size_t skipped_temp_or_key_files = 0;
+  if (!conn.media_root.empty() && std::filesystem::exists(conn.media_root / "blobs", ec)) {
+    const auto src_blobs_root = conn.media_root / "blobs";
+    const auto dst_blobs_root = opts.output_dir / "blobs";
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(src_blobs_root, ec)) {
+      if (ec) {
+        err << style.err_tag() << "CAS blobs scan failed: " << ec.message() << "\n";
+        return CliExitCode::RuntimeError;
+      }
+      if (!entry.is_regular_file()) continue;
+      if (is_excluded_backup_file(entry.path())) {
+        ++skipped_temp_or_key_files;
+        continue;
+      }
+      const auto rel_under_blobs = std::filesystem::relative(entry.path(), src_blobs_root, ec);
+      const auto dst_file = dst_blobs_root / rel_under_blobs;
+      if (dst_file.has_parent_path()) {
+        std::filesystem::create_directories(dst_file.parent_path(), ec);
+      }
+      std::filesystem::copy_file(entry.path(), dst_file,
+                                 std::filesystem::copy_options::overwrite_existing, ec);
+      if (ec) {
+        err << style.err_tag() << "CAS blob copy failed: " << ec.message() << "\n";
+        return CliExitCode::RuntimeError;
+      }
+      uint64_t blob_sz = 0;
+      std::string sha_err;
+      const auto blob_sha = sha256_file_hex(dst_file, &blob_sz, &sha_err);
+      if (!blob_sha.has_value()) {
+        err << style.err_tag() << sha_err << "\n";
+        return CliExitCode::RuntimeError;
+      }
+      const std::string manifest_rel =
+          (std::filesystem::path("blobs") / rel_under_blobs).generic_string();
+      manifest_files.emplace_back(manifest_rel, blob_sz, *blob_sha);
     }
   }
 
+  std::sort(manifest_files.begin(), manifest_files.end(),
+            [](const auto& a, const auto& b) { return std::get<0>(a) < std::get<0>(b); });
+
+  const int64_t now_ms = current_utc_ms();
+  shared::protocol::CanonicalSerializer ser("teleneko.v1.backup.manifest");
+  ser.write_u32(1U);
+  ser.write_i64(now_ms);
+  ser.write_string("track_a_backup.db");
+  ser.write_u8(0U);  // contains_keys = false (KEY-1 strict separation)
+  ser.write_u64(static_cast<uint64_t>(manifest_files.size()));
+  nlohmann::json files_json = nlohmann::json::array();
+  for (const auto& [rel, sz, sha] : manifest_files) {
+    ser.write_string(rel);
+    ser.write_u64(sz);
+    ser.write_string(sha);
+    files_json.push_back({{"path", rel}, {"size", sz}, {"sha256", sha}});
+  }
+  const std::string manifest_sha = bytes_to_hex(shared::crypto::sha256_digest(ser.span()));
+
+  const nlohmann::json manifest_doc{
+      {"schema_version", 1},
+      {"created_at_ms", now_ms},
+      {"db_file", "track_a_backup.db"},
+      {"contains_keys", false},
+      {"manifest_sha256", manifest_sha},
+      {"files", std::move(files_json)},
+  };
+  const std::string manifest_str = manifest_doc.dump(2) + "\n";
+  std::string write_err;
+  if (!write_bytes_atomic_0600(
+          opts.output_dir / "manifest.json",
+          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(manifest_str.data()),
+                                   manifest_str.size()),
+          &write_err)) {
+    err << style.err_tag() << "failed to write backup manifest.json: " << write_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
   if (style.json_output) {
-    out << nlohmann::json{{"backup_dir", opts.output_dir.string()}, {"db_file", dst_db_path.string()}}
+    out << nlohmann::json{{"backup_dir", opts.output_dir.string()},
+                          {"db_file", dst_db_path.string()},
+                          {"manifest_file", (opts.output_dir / "manifest.json").string()},
+                          {"manifest_sha256", manifest_sha},
+                          {"file_count", manifest_files.size()},
+                          {"skipped_temp_or_key_files", skipped_temp_or_key_files},
+                          {"contains_keys", false}}
                .dump(2)
         << "\n";
   } else {
-    out << style.ok_tag() << "Backup completed: " << opts.output_dir.string() << "\n";
+    out << style.ok_tag() << "Backup completed: " << opts.output_dir.string()
+        << " (" << manifest_files.size() << " file(s) hashed in manifest.json; keys excluded)\n";
   }
   return CliExitCode::Ok;
 }
@@ -220,14 +323,20 @@ CliExitCode run_cmd_prune(const PruneOptions& opts,
   using shared::identity::EntityPrefix;
   using shared::identity::PrefixedUuidV7;
 
-  // Track B invariant: ephemeral sessions have zero DB persistence and cannot be pruned.
-  if (opts.chat_id.rfind("s_", 0) == 0) {
-    err << style.err_tag() << "Track B sessions (s_*) have no persistent storage to prune\n";
-    return CliExitCode::PolicyOrTrackViolation;
-  }
-  if (!PrefixedUuidV7::parse_expecting(opts.chat_id, EntityPrefix::ChatA).has_value()) {
-    err << style.err_tag() << "invalid Track A --chat-id (expected c_<uuidv7>)\n";
+  if (opts.all_chats && !opts.chat_id.empty()) {
+    err << style.err_tag() << "specify either --chat-id or --all, not both\n";
     return CliExitCode::InvalidArguments;
+  }
+  if (!opts.all_chats) {
+    // Track B invariant: ephemeral sessions have zero DB persistence and cannot be pruned.
+    if (opts.chat_id.rfind("s_", 0) == 0) {
+      err << style.err_tag() << "Track B sessions (s_*) have no persistent storage to prune\n";
+      return CliExitCode::PolicyOrTrackViolation;
+    }
+    if (!PrefixedUuidV7::parse_expecting(opts.chat_id, EntityPrefix::ChatA).has_value()) {
+      err << style.err_tag() << "invalid Track A --chat-id (expected c_<uuidv7>) or pass --all\n";
+      return CliExitCode::InvalidArguments;
+    }
   }
 
   const auto conn = merge_conn(opts.conn, opts.db_path, opts.media_root);
@@ -239,28 +348,72 @@ CliExitCode run_cmd_prune(const PruneOptions& opts,
   }
 
   const auto pol = store->get_policy();
-  const auto chat = store->find_chat(opts.chat_id);
-  if (!pol.ok() || !chat.ok()) {
-    err << style.err_tag() << "policy or chat not found\n";
+  if (!pol.ok()) {
+    err << style.err_tag() << "policy not found\n";
     return CliExitCode::RuntimeError;
   }
 
   const int64_t now_ms = (opts.now_ms > 0) ? opts.now_ms : current_utc_ms();
   const server::policy::RetentionPolicyConfig cfg{pol.value->default_retention_days,
                                                   pol.value->max_retention_days};
-  const int64_t cutoff_ms = server::policy::RetentionPolicyEngine::compute_effective_cutoff_ms(
-      now_ms, cfg, chat.value->retention_days_override);
 
-  const auto pruned_msgs = store->prune_expired_messages(opts.chat_id, cutoff_ms);
-  if (!pruned_msgs.ok()) {
-    err << style.err_tag() << "prune messages failed: " << pruned_msgs.status.message << "\n";
-    return CliExitCode::RuntimeError;
+  uint64_t chats_scanned = 0;
+  uint64_t archived_chats_skipped = 0;
+  uint64_t total_pruned_msgs = 0;
+
+  if (opts.all_chats) {
+    std::string cursor_chat_id;
+    while (true) {
+      const auto page = store->list_all_chats_page(cursor_chat_id, 500U);
+      if (!page.ok()) {
+        err << style.err_tag() << "list chats page failed: " << page.status.message << "\n";
+        return CliExitCode::RuntimeError;
+      }
+      if (page.value->empty()) break;
+      for (const auto& c : *page.value) {
+        if (c.status == "archived") {
+          ++archived_chats_skipped;
+          continue;
+        }
+        ++chats_scanned;
+        const int64_t cutoff_ms = server::policy::RetentionPolicyEngine::compute_effective_cutoff_ms(
+            now_ms, cfg, c.retention_days_override);
+        const auto pruned = store->prune_expired_messages(c.chat_id, cutoff_ms);
+        if (!pruned.ok()) {
+          err << style.err_tag() << "prune messages failed for " << c.chat_id << ": "
+              << pruned.status.message << "\n";
+          return CliExitCode::RuntimeError;
+        }
+        total_pruned_msgs += *pruned.value;
+      }
+      if (page.value->size() < 500U) break;
+      cursor_chat_id = page.value->back().chat_id;
+    }
+  } else {
+    const auto chat = store->find_chat(opts.chat_id);
+    if (!chat.ok()) {
+      err << style.err_tag() << "chat not found\n";
+      return CliExitCode::RuntimeError;
+    }
+    if (chat.value->status == "archived") {
+      archived_chats_skipped = 1;
+    } else {
+      chats_scanned = 1;
+      const int64_t cutoff_ms = server::policy::RetentionPolicyEngine::compute_effective_cutoff_ms(
+          now_ms, cfg, chat.value->retention_days_override);
+      const auto pruned_msgs = store->prune_expired_messages(opts.chat_id, cutoff_ms);
+      if (!pruned_msgs.ok()) {
+        err << style.err_tag() << "prune messages failed: " << pruned_msgs.status.message << "\n";
+        return CliExitCode::RuntimeError;
+      }
+      total_pruned_msgs = *pruned_msgs.value;
+    }
   }
 
   uint64_t reclaimed_blobs = 0;
   if (!conn.media_root.empty()) {
     server::track_a::CasMediaStorage cas(conn.media_root, *store);
-    const auto gc = cas.prune_unreferenced_blobs();
+    const auto gc = cas.prune_unreferenced_blobs(256U, now_ms);
     if (!gc.ok()) {
       err << style.err_tag() << "CAS GC failed: " << gc.status.message << "\n";
       return CliExitCode::RuntimeError;
@@ -268,15 +421,34 @@ CliExitCode run_cmd_prune(const PruneOptions& opts,
     reclaimed_blobs = *gc.value;
   }
 
+  server::track_a::TrackAChatService audit_recorder(*store, shared::crypto::Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", opts.all_chats ? "CLI_PRUNE_ALL" : "CLI_PRUNE_CHAT",
+      opts.all_chats ? std::nullopt : std::optional<std::string>(opts.chat_id), std::nullopt,
+      nlohmann::json{{"chats_scanned", chats_scanned},
+                     {"archived_chats_skipped", archived_chats_skipped},
+                     {"pruned_messages", total_pruned_msgs},
+                     {"reclaimed_blobs", reclaimed_blobs}}
+          .dump(),
+      current_utc_ms());
+
   if (style.json_output) {
-    out << nlohmann::json{{"chat_id", opts.chat_id},
-                          {"pruned_messages", *pruned_msgs.value},
-                          {"reclaimed_blobs", reclaimed_blobs}}
-               .dump(2)
-        << "\n";
+    nlohmann::json j = {
+        {"all_chats", opts.all_chats},
+        {"chats_scanned", chats_scanned},
+        {"archived_chats_skipped", archived_chats_skipped},
+        {"pruned_messages", total_pruned_msgs},
+        {"reclaimed_blobs", reclaimed_blobs},
+    };
+    if (!opts.all_chats) j["chat_id"] = opts.chat_id;
+    out << j.dump(2) << "\n";
+  } else if (opts.all_chats) {
+    out << style.ok_tag() << "Pruned " << total_pruned_msgs << " expired messages across "
+        << chats_scanned << " active chat(s) (skipped " << archived_chats_skipped
+        << " archived chat(s)) and reclaimed " << reclaimed_blobs << " unreferenced CAS blobs\n";
   } else {
-    out << style.ok_tag() << "Pruned " << *pruned_msgs.value << " expired messages and reclaimed "
-        << reclaimed_blobs << " unreferenced CAS blobs\n";
+    out << style.ok_tag() << "Pruned " << total_pruned_msgs
+        << " expired messages and reclaimed " << reclaimed_blobs << " unreferenced CAS blobs\n";
   }
   return CliExitCode::Ok;
 }
@@ -376,9 +548,12 @@ int run_cli_argv(int argc,
                  const char* const* argv,
                  const OutputStyle& base_style,
                  std::ostream& out,
-                 std::ostream& err) {
+                 std::ostream& err,
+                 std::istream* stdin_stream) {
+  std::istream& secret_in = (stdin_stream != nullptr) ? *stdin_stream : std::cin;
+
   CLI::App app{"teleneko — production server operations & audit CLI"};
-  app.set_version_flag("-V,--version", "teleneko 0.1.0");
+  app.set_version_flag("-V,--version", std::string("teleneko ") + TELENEKO_VERSION);
   app.require_subcommand(1);
   app.fallthrough(true);
 
@@ -392,7 +567,10 @@ int run_cli_argv(int argc,
   app.add_option("--mysql-host", global_conn.mysql_host, "MySQL 8.0 host (env: TELENEKO_MYSQL_HOST)");
   app.add_option("--mysql-port", global_conn.mysql_port, "MySQL 8.0 port (default: 3306)");
   app.add_option("--mysql-user", global_conn.mysql_user, "MySQL 8.0 user (default: teleneko)");
-  app.add_option("--mysql-password", global_conn.mysql_password, "MySQL 8.0 password");
+  app.add_option("--mysql-password", global_conn.mysql_password,
+                 "MySQL 8.0 password (prefer --mysql-password-file in production)");
+  app.add_option("--mysql-password-file", global_conn.mysql_password_file,
+                 "Read MySQL 8.0 password from 0600 file (env: TELENEKO_MYSQL_PASSWORD_FILE)");
   app.add_option("--mysql-db", global_conn.mysql_db, "MySQL 8.0 database name (default: teleneko)");
   app.add_flag("--mysql-require-tls", global_conn.mysql_require_tls,
                "Enforce TLS for MySQL 8.0 transport (env: TELENEKO_MYSQL_REQUIRE_TLS)");
@@ -405,6 +583,16 @@ int run_cli_argv(int argc,
   app.add_option("--media-root", global_conn.media_root, "Track A CAS media root directory (env: TELENEKO_MEDIA_ROOT)");
   app.add_option("--totp-kek-file", global_conn.totp_kek_file, "Optional 32-byte hex TOTP at-rest KEK file (env: TELENEKO_TOTP_KEK_FILE)");
   app.add_flag("--require-totp-kek", global_conn.require_totp_kek, "Refuse plaintext TOTP secret writes when --totp-kek-file is omitted (env: TELENEKO_REQUIRE_TOTP_KEK)");
+  app.add_option("--operator-id", global_conn.operator_id,
+                 "Global operator ID recorded in audit_logs (env: TELENEKO_OPERATOR_ID; default: cli_operator)");
+  app.add_option("--control-url", global_conn.control_url,
+                 "Optional live daemon control-plane URL for instant session invalidation (env: TELENEKO_CONTROL_URL)");
+  app.add_option("--control-admin-token", global_conn.control_admin_token,
+                 "Optional Bearer token for /v1/admin/* (prefer --control-admin-token-file)");
+  app.add_option("--control-admin-token-file", global_conn.control_admin_token_file,
+                 "Read /v1/admin/* Bearer token from 0600 file (env: TELENEKO_CONTROL_ADMIN_TOKEN_FILE)");
+  app.add_option("--control-tls-ca", global_conn.control_tls_ca_pem,
+                 "Optional PEM CA bundle for HTTPS control-plane requests (env: TELENEKO_CONTROL_TLS_CA)");
   app.add_flag("--json", json_flag, "Emit machine-readable JSON output");
 
   // --- Top-level lifecycle commands ---
@@ -418,15 +606,71 @@ int run_cli_argv(int argc,
   cmd_init->add_option("--max-retention-days", init_opts.max_retention_days, "Max retention days");
 
   BackupOptions backup_opts;
-  auto* cmd_backup = app.add_subcommand("backup", "Consistent online backup of SQLite Track A DB and CAS media");
+  auto* cmd_backup = app.add_subcommand(
+      "backup", "Consistent online backup of SQLite Track A DB, CAS media, and SHA-256 manifest (keys excluded)");
   cmd_backup->fallthrough(true);
   cmd_backup->add_option("--out", backup_opts.output_dir, "Backup output directory")->required();
+
+  RestoreOptions restore_opts;
+  auto* cmd_restore = app.add_subcommand(
+      "restore", "Verify SHA-256 backup manifest and atomically restore SQLite Track A DB and CAS media");
+  cmd_restore->fallthrough(true);
+  cmd_restore->add_option("--in", restore_opts.input_dir, "Backup directory containing manifest.json")->required();
+
+  DoctorOptions doctor_opts;
+  auto* cmd_doctor = app.add_subcommand(
+      "doctor", "Run offline integrity checks on DB policy, audit hash chain, CAS directory, and key files");
+  cmd_doctor->fallthrough(true);
+  cmd_doctor->add_option("--checkpoint-key-file", doctor_opts.checkpoint_key_file,
+                         "Optional Ed25519 checkpoint signing key file to validate");
 
   PruneOptions prune_opts;
   auto* cmd_prune = app.add_subcommand("prune", "Prune expired Track A messages and unreferenced CAS blobs");
   cmd_prune->fallthrough(true);
-  cmd_prune->add_option("--chat-id", prune_opts.chat_id, "Target Track A chat ID (c_<uuidv7>)")->required();
+  cmd_prune->add_option("--chat-id", prune_opts.chat_id, "Target Track A chat ID (c_<uuidv7>)");
+  cmd_prune->add_flag("--all", prune_opts.all_chats,
+                      "Paginate and prune all active Track A chats (strictly skips archived chats)");
   cmd_prune->add_option("--now-ms", prune_opts.now_ms, "Override UTC epoch ms (optional)");
+
+  // --- keys command tree (KEY-1 physical separation) ---
+  auto* grp_keys = app.add_subcommand(
+      "keys", "Export and import server keys using authenticated Argon2id + XChaCha20-Poly1305 TKB1 bundles");
+  grp_keys->require_subcommand(1);
+  grp_keys->fallthrough(true);
+
+  KeysExportEncryptedOptions keys_export_opts;
+  std::filesystem::path keys_export_pass_file;
+  bool keys_export_pass_stdin = false;
+  auto* cmd_keys_export = grp_keys->add_subcommand(
+      "export-encrypted", "Encrypt totp_kek.key and/or checkpoint_ed25519.key into a 0600 TKB1 bundle");
+  cmd_keys_export->fallthrough(true);
+  cmd_keys_export->add_option("--out", keys_export_opts.out_file, "Output path for encrypted .tkb bundle")->required();
+  auto* opt_ke_totp = cmd_keys_export->add_option("--totp-kek-file", keys_export_opts.totp_kek_file,
+                                                  "32-byte hex TOTP KEK file to export");
+  cmd_keys_export->add_option("--checkpoint-key-file", keys_export_opts.checkpoint_key_file,
+                              "64-byte hex Ed25519 checkpoint signing key file to export");
+  cmd_keys_export->add_option("--passphrase-file", keys_export_pass_file,
+                              "Read strong backup passphrase from 0600 file");
+  cmd_keys_export->add_flag("--passphrase-stdin", keys_export_pass_stdin,
+                            "Read strong backup passphrase from stdin");
+
+  KeysImportEncryptedOptions keys_import_opts;
+  std::filesystem::path keys_import_pass_file;
+  bool keys_import_pass_stdin = false;
+  auto* cmd_keys_import = grp_keys->add_subcommand(
+      "import-encrypted", "Decrypt a TKB1 bundle and atomically restore server keys with 0600 permissions");
+  cmd_keys_import->fallthrough(true);
+  cmd_keys_import->add_option("--in", keys_import_opts.in_file, "Input encrypted .tkb bundle")->required();
+  cmd_keys_import->add_option("--totp-kek-out", keys_import_opts.totp_kek_out,
+                              "Output path for restored totp_kek.key (0600)");
+  cmd_keys_import->add_option("--checkpoint-key-out", keys_import_opts.checkpoint_key_out,
+                              "Output path for restored checkpoint_ed25519.key (0600)");
+  cmd_keys_import->add_flag("--overwrite", keys_import_opts.overwrite,
+                            "Overwrite existing destination key files");
+  cmd_keys_import->add_option("--passphrase-file", keys_import_pass_file,
+                              "Read backup passphrase from 0600 file");
+  cmd_keys_import->add_flag("--passphrase-stdin", keys_import_pass_stdin,
+                            "Read backup passphrase from stdin");
 
   // --- user command tree ---
   auto* grp_user = app.add_subcommand("user", "Manage registered Track A/B user accounts");
@@ -434,10 +678,17 @@ int run_cli_argv(int argc,
   grp_user->fallthrough(true);
 
   UserCreateOptions user_create_opts;
+  std::filesystem::path user_create_pw_file;
+  bool user_create_pw_stdin = false;
   auto* cmd_user_create = grp_user->add_subcommand("create", "Create a registered user account");
   cmd_user_create->fallthrough(true);
   cmd_user_create->add_option("--username", user_create_opts.username, "Unique username")->required();
-  cmd_user_create->add_option("--password", user_create_opts.password, "Account password")->required();
+  auto* opt_uc_pw = cmd_user_create->add_option(
+      "--password", user_create_opts.password, "Account password (prefer --password-stdin or --password-file)");
+  cmd_user_create->add_option("--password-file", user_create_pw_file,
+                              "Read account password from 0600 file");
+  cmd_user_create->add_flag("--password-stdin", user_create_pw_stdin,
+                            "Read account password from stdin");
   cmd_user_create->add_flag("--enable-totp", user_create_opts.enable_totp, "Enable TOTP 2FA and generate recovery codes");
   cmd_user_create->add_option("--recovery-codes", user_create_opts.recovery_code_count, "Number of recovery codes to generate");
 
@@ -453,10 +704,11 @@ int run_cli_argv(int argc,
   cmd_user_info->add_option("--username", user_info_opts.username, "Username");
 
   UserSetStatusOptions user_status_opts;
-  auto* cmd_user_status = grp_user->add_subcommand("set-status", "Enable or disable a user account");
+  auto* cmd_user_status = grp_user->add_subcommand("set-status", "Set a user account lifecycle status");
   cmd_user_status->fallthrough(true);
   cmd_user_status->add_option("--user-id", user_status_opts.user_id, "User ID (u_<uuidv7>)")->required();
-  cmd_user_status->add_option("--status", user_status_opts.status, "Account status (active|disabled)")->required();
+  cmd_user_status->add_option("--status", user_status_opts.status,
+                              "Account status (active|disabled|locked)")->required();
 
   UserSetDmPolicyOptions user_dm_policy_opts;
   auto* cmd_user_dm_policy = grp_user->add_subcommand(
@@ -471,13 +723,11 @@ int run_cli_argv(int argc,
   cmd_user_reset_rc->fallthrough(true);
   cmd_user_reset_rc->add_option("--user-id", user_reset_rc_opts.user_id, "User ID (u_<uuidv7>)")->required();
   cmd_user_reset_rc->add_option("--count", user_reset_rc_opts.count, "Number of recovery codes");
-  cmd_user_reset_rc->add_option("--operator-id", user_reset_rc_opts.operator_id, "Operator ID recorded in audit_logs");
 
   UserTotpDisableOptions user_totp_disable_opts;
   auto* cmd_user_totp_disable = grp_user->add_subcommand("totp-disable", "Disable TOTP 2FA and zero all stored TOTP state");
   cmd_user_totp_disable->fallthrough(true);
   cmd_user_totp_disable->add_option("--user-id", user_totp_disable_opts.user_id, "User ID (u_<uuidv7>)")->required();
-  cmd_user_totp_disable->add_option("--operator-id", user_totp_disable_opts.operator_id, "Operator ID recorded in audit_logs");
 
   UserTotpRotateKekOptions user_totp_rotate_kek_opts;
   auto* cmd_user_totp_rotate_kek = grp_user->add_subcommand("totp-rotate-kek", "Re-encrypt all at-rest TOTP secrets from old KEK to new KEK");
@@ -485,14 +735,37 @@ int run_cli_argv(int argc,
   cmd_user_totp_rotate_kek->add_option("--old-kek-file", user_totp_rotate_kek_opts.old_kek_file, "Current 32-byte hex TOTP KEK file")->required();
   cmd_user_totp_rotate_kek->add_option("--new-kek-file", user_totp_rotate_kek_opts.new_kek_file, "Replacement 32-byte hex TOTP KEK file")->required();
   cmd_user_totp_rotate_kek->add_flag("--allow-plaintext-migration", user_totp_rotate_kek_opts.allow_plaintext_migration, "Also encrypt legacy unencrypted TOTP secrets");
-  cmd_user_totp_rotate_kek->add_option("--operator-id", user_totp_rotate_kek_opts.operator_id, "Operator ID recorded in audit_logs");
 
   UserResetPasswordOptions user_reset_pw_opts;
+  std::filesystem::path user_reset_pw_file;
+  bool user_reset_pw_stdin = false;
   auto* cmd_user_reset_pw = grp_user->add_subcommand("reset-password", "Reset a user's Argon2id password hash");
   cmd_user_reset_pw->fallthrough(true);
   cmd_user_reset_pw->add_option("--user-id", user_reset_pw_opts.user_id, "User ID (u_<uuidv7>)")->required();
-  cmd_user_reset_pw->add_option("--password", user_reset_pw_opts.new_password, "New password (min 8 bytes)")->required();
-  cmd_user_reset_pw->add_option("--operator-id", user_reset_pw_opts.operator_id, "Operator ID recorded in audit_logs");
+  auto* opt_ur_pw = cmd_user_reset_pw->add_option(
+      "--password", user_reset_pw_opts.new_password,
+      "New password (min 8 bytes; prefer --password-stdin or --password-file)");
+  cmd_user_reset_pw->add_option("--password-file", user_reset_pw_file,
+                                "Read new password from 0600 file");
+  cmd_user_reset_pw->add_flag("--password-stdin", user_reset_pw_stdin,
+                              "Read new password from stdin");
+
+  auto* grp_user_gpg = grp_user->add_subcommand("gpg", "Inspect and revoke hosted OpenPGP public keys");
+  grp_user_gpg->require_subcommand(1);
+  grp_user_gpg->fallthrough(true);
+
+  UserGpgListOptions user_gpg_list_opts;
+  auto* cmd_user_gpg_list = grp_user_gpg->add_subcommand("list", "List hosted OpenPGP keys for a user");
+  cmd_user_gpg_list->fallthrough(true);
+  cmd_user_gpg_list->add_option("--user-id", user_gpg_list_opts.user_id, "User ID (u_<uuidv7>)");
+  cmd_user_gpg_list->add_option("--username", user_gpg_list_opts.username, "Username");
+
+  UserGpgRevokeOptions user_gpg_revoke_opts;
+  auto* cmd_user_gpg_revoke = grp_user_gpg->add_subcommand("revoke", "Revoke a hosted OpenPGP key by fingerprint");
+  cmd_user_gpg_revoke->fallthrough(true);
+  cmd_user_gpg_revoke->add_option("--user-id", user_gpg_revoke_opts.user_id, "User ID (u_<uuidv7>)")->required();
+  cmd_user_gpg_revoke->add_option("--fingerprint", user_gpg_revoke_opts.fingerprint,
+                                  "40-hex OpenPGP v4 key fingerprint")->required();
 
   // --- device command tree ---
   auto* grp_device = app.add_subcommand("device", "Inspect and revoke user devices");
@@ -500,16 +773,47 @@ int run_cli_argv(int argc,
   grp_device->fallthrough(true);
 
   DeviceListOptions dev_list_opts;
-  auto* cmd_dev_list = grp_device->add_subcommand("list", "List active devices for a user");
+  auto* cmd_dev_list = grp_device->add_subcommand("list", "List devices for a user");
   cmd_dev_list->fallthrough(true);
   cmd_dev_list->add_option("--user-id", dev_list_opts.user_id, "User ID (u_<uuidv7>)");
   cmd_dev_list->add_option("--username", dev_list_opts.username, "Username");
+  cmd_dev_list->add_flag("--include-revoked", dev_list_opts.include_revoked,
+                         "Include revoked devices in output");
 
   DeviceRevokeOptions dev_revoke_opts;
   auto* cmd_dev_revoke = grp_device->add_subcommand("revoke", "Revoke a single device");
   cmd_dev_revoke->fallthrough(true);
   cmd_dev_revoke->add_option("--user-id", dev_revoke_opts.user_id, "User ID (u_<uuidv7>)")->required();
   cmd_dev_revoke->add_option("--device-id", dev_revoke_opts.device_id, "Device ID (d_<uuidv7>)")->required();
+
+  DeviceRevokeAllOptions dev_revoke_all_opts;
+  auto* cmd_dev_revoke_all = grp_device->add_subcommand("revoke-all", "Revoke all active devices for a user");
+  cmd_dev_revoke_all->fallthrough(true);
+  cmd_dev_revoke_all->add_option("--user-id", dev_revoke_all_opts.user_id, "User ID (u_<uuidv7>)")->required();
+
+  // --- guest command tree (CLI-2) ---
+  auto* grp_guest = app.add_subcommand("guest", "Manage Track A ephemeral guest leases");
+  grp_guest->require_subcommand(1);
+  grp_guest->fallthrough(true);
+
+  GuestListOptions guest_list_opts;
+  auto* cmd_guest_list = grp_guest->add_subcommand("list", "List Track A guest leases");
+  cmd_guest_list->fallthrough(true);
+  cmd_guest_list->add_flag("--include-expired", guest_list_opts.include_expired,
+                           "Include expired and revoked guest leases");
+  cmd_guest_list->add_option("--limit", guest_list_opts.limit, "Maximum guest leases to display");
+  cmd_guest_list->add_option("--now-ms", guest_list_opts.now_ms, "Override UTC epoch ms (optional)");
+
+  GuestRevokeOptions guest_revoke_opts;
+  auto* cmd_guest_revoke = grp_guest->add_subcommand("revoke", "Revoke a Track A guest lease immediately");
+  cmd_guest_revoke->fallthrough(true);
+  cmd_guest_revoke->add_option("--guest-id", guest_revoke_opts.guest_id, "Guest ID (g_<uuidv7>)")->required();
+
+  GuestPruneOptions guest_prune_opts;
+  auto* cmd_guest_prune = grp_guest->add_subcommand(
+      "prune", "Evict and delete all expired or revoked Track A guest leases");
+  cmd_guest_prune->fallthrough(true);
+  cmd_guest_prune->add_option("--now-ms", guest_prune_opts.now_ms, "Override UTC epoch ms (optional)");
 
   // --- chat command tree (Track A only; rejects s_*) ---
   auto* grp_chat = app.add_subcommand("chat", "Manage Track A chats, memberships, epochs, and retention");
@@ -547,21 +851,24 @@ int run_cli_argv(int argc,
   cmd_chat_add->add_option("--principal-id", chat_add_opts.principal_id, "User (u_*) or guest (g_*) ID")->required();
   cmd_chat_add->add_option("--role", chat_add_opts.role, "Role (owner|admin|moderator|member|guest)");
 
+  ChatSetRoleOptions chat_set_role_opts;
+  auto* cmd_chat_set_role = grp_chat->add_subcommand(
+      "set-role", "Promote or demote a Track A member's RBAC role (enforces single-Owner invariant)");
+  cmd_chat_set_role->fallthrough(true);
+  cmd_chat_set_role->add_option("--chat-id", chat_set_role_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
+  cmd_chat_set_role->add_option("--actor", chat_set_role_opts.actor_user_id,
+                                "Acting user ID with ManageRoles permission")->required();
+  cmd_chat_set_role->add_option("--target", chat_set_role_opts.target_principal_id,
+                                "Target principal ID (u_* or g_*)")->required();
+  cmd_chat_set_role->add_option("--role", chat_set_role_opts.role,
+                                "Target role (admin|moderator|member|guest)")->required();
+
   ChatKickOptions chat_kick_opts;
   auto* cmd_chat_kick = grp_chat->add_subcommand("kick", "Kick member and rotate epoch + 1 with per-device X25519 sealing");
   cmd_chat_kick->fallthrough(true);
   cmd_chat_kick->add_option("--chat-id", chat_kick_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
   cmd_chat_kick->add_option("--actor", chat_kick_opts.actor_user_id, "Actor user ID with KickMembers permission")->required();
   cmd_chat_kick->add_option("--target", chat_kick_opts.target_principal_id, "Target principal ID to kick")->required();
-
-  ChatSetRetentionOptions chat_ret_opts;
-  uint32_t chat_ret_days_val = 0;
-  auto* cmd_chat_ret = grp_chat->add_subcommand("set-retention", "Legacy alias for `chat policy set --retention-days`");
-  cmd_chat_ret->group("");
-  cmd_chat_ret->fallthrough(true);
-  cmd_chat_ret->add_option("--chat-id", chat_ret_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
-  auto* opt_chat_ret_days = cmd_chat_ret->add_option("--days", chat_ret_days_val, "Retention override in days");
-  cmd_chat_ret->add_flag("--clear", chat_ret_opts.clear_override, "Clear override and inherit global policy");
 
   ChatRenameOptions chat_rename_opts;
   auto* cmd_chat_rename = grp_chat->add_subcommand("rename", "Rename a Track A group/channel/room (Admin/Owner)");
@@ -588,16 +895,6 @@ int run_cli_argv(int argc,
   auto* opt_chat_mute_dur = cmd_chat_mute->add_option("--duration-sec", chat_mute_dur_val, "Mute duration in seconds from now");
   auto* opt_chat_mute_until = cmd_chat_mute->add_option("--until-ms", chat_mute_until_val, "Absolute mute expiry (UTC epoch ms)");
   cmd_chat_mute->add_flag("--unmute", chat_mute_opts.unmute, "Clear active mute on target member");
-
-  ChatSetSlowModeOptions chat_slow_opts;
-  auto* cmd_chat_slow = grp_chat->add_subcommand(
-      "set-slow-mode", "Legacy alias for `chat policy set --slow-mode`");
-  cmd_chat_slow->group("");
-  cmd_chat_slow->fallthrough(true);
-  cmd_chat_slow->add_option("--chat-id", chat_slow_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
-  cmd_chat_slow->add_option("--actor", chat_slow_opts.actor_user_id, "Acting Admin/Owner user ID")->required();
-  cmd_chat_slow->add_option("--max-per-min", chat_slow_opts.max_msgs_per_min,
-                            "Max messages per member per minute (0 disables)")->required();
 
   // Unified L2 per-chat policy command group: `chat policy show | set`
   auto* grp_chat_policy =
@@ -644,7 +941,7 @@ int run_cli_argv(int argc,
   cmd_chat_pol_set->add_flag("--allow-media", cp_allow_media, "Allow media attachments in this chat");
   cmd_chat_pol_set->add_flag("--deny-media", cp_deny_media, "Block messages carrying media attachments");
   cmd_chat_pol_set->add_flag("--allow-member-invite", cp_allow_mem_inv, "Allow regular Members to invite peers");
-  cmd_chat_pol_set->add_flag("--deny-member-invite", cp_deny_mem_inv, "Restrict invites to Moderator/Admin/Owner");
+  cmd_chat_pol_set->add_flag("--deny-member-invite", cp_deny_mem_inv, "Restrict invites to Admin/Owner");
   auto* opt_cp_extra = cmd_chat_pol_set->add_option("--extra-json", cp_extra_json, "Forward-compatible JSON object (<= 4 KiB)");
 
   ChatArchiveOptions chat_archive_opts;
@@ -670,8 +967,6 @@ int run_cli_argv(int argc,
   cmd_chat_purge->add_option("--chat-id", chat_purge_opts.chat_id, "Track A chat ID (c_<uuidv7>) to purge")->required();
   cmd_chat_purge->add_option("--confirm-chat-id", chat_purge_opts.confirm_chat_id,
                              "Repeat exact chat_id to confirm irreversible physical destruction")->required();
-  cmd_chat_purge->add_option("--media-root", chat_purge_opts.media_root, "CAS media root directory");
-  cmd_chat_purge->add_option("--operator-id", chat_purge_opts.operator_id, "Operator ID recorded in audit_logs");
 
   // --- policy command tree ---
   auto* grp_policy = app.add_subcommand("policy", "Inspect and update global server policies");
@@ -716,11 +1011,19 @@ int run_cli_argv(int argc,
   auto* cmd_audit_list = grp_audit->add_subcommand("list", "List tamper-evident audit_logs entries");
   cmd_audit_list->fallthrough(true);
   cmd_audit_list->add_option("--limit", audit_list_opts.limit, "Maximum entries to display");
+  cmd_audit_list->add_option("--action", audit_list_opts.action_filter, "Filter by exact action_type");
+  cmd_audit_list->add_option("--actor-id", audit_list_opts.actor_id_filter, "Filter by exact actor_id");
+  cmd_audit_list->add_option("--chat-id", audit_list_opts.chat_id_filter, "Filter by exact target_chat_id");
 
   AuditVerifyChainOptions audit_verify_opts;
-  auto* cmd_audit_verify = grp_audit->add_subcommand("verify-chain", "Verify SHA-256 hash integrity of audit_logs");
+  auto* cmd_audit_verify = grp_audit->add_subcommand(
+      "verify-chain", "Verify SHA-256 hash chain integrity of audit_logs (and optional external anchor)");
   cmd_audit_verify->fallthrough(true);
   cmd_audit_verify->add_option("--limit", audit_verify_opts.limit, "Maximum entries to verify");
+  cmd_audit_verify->add_option("--anchor", audit_verify_opts.anchor_hash,
+                               "External 64-hex audit entry_hash anchor that must appear in the intact chain");
+  cmd_audit_verify->add_option("--anchor-file", audit_verify_opts.anchor_file,
+                               "Append-only JSONL file of external audit anchors to verify against chain");
 
   AuditPruneRetainedOptions audit_prune_retained_opts;
   uint32_t audit_prune_days_val = 0;
@@ -730,10 +1033,6 @@ int run_cli_argv(int argc,
   auto* opt_audit_prune_days = cmd_audit_prune_retained->add_option(
       "--older-than-days", audit_prune_days_val,
       "Prune retained records older than N days (>=1; defaults to policy audit_retention_days)");
-  cmd_audit_prune_retained->add_option("--media-root", audit_prune_retained_opts.media_root,
-                                       "CAS media root directory");
-  cmd_audit_prune_retained->add_option("--operator-id", audit_prune_retained_opts.operator_id,
-                                       "Operator ID recorded in audit_logs");
 
   AuditDecryptOptions audit_decrypt_opts;
   auto* cmd_audit_decrypt_sub = grp_audit->add_subcommand("decrypt", "Offline decryption of retained Track A message (supports repeatable --tak-priv for AllOfN)");
@@ -741,7 +1040,6 @@ int run_cli_argv(int argc,
   cmd_audit_decrypt_sub->add_option("--tak-priv", audit_decrypt_opts.offline_tak_priv_paths, "Offline TAK_priv hex file (repeatable for multi-auditor AllOfN)")->required();
   cmd_audit_decrypt_sub->add_option("--chat-id", audit_decrypt_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
   cmd_audit_decrypt_sub->add_option("--message-id", audit_decrypt_opts.message_id, "Retained message ID (m_<uuidv7>)")->required();
-  cmd_audit_decrypt_sub->add_option("--operator-id", audit_decrypt_opts.operator_id, "Operator ID recorded in audit_logs");
 
   AuditDecryptShareOptions audit_decrypt_share_opts;
   auto* cmd_audit_decrypt_share = grp_audit->add_subcommand(
@@ -766,8 +1064,6 @@ int run_cli_argv(int argc,
                                        "Retained message ID (m_<uuidv7>)")->required();
   cmd_audit_combine_shares->add_option("--share", audit_combine_opts.share_specs,
                                        "Share JSON file path or '<slot>:<total>:<mode>:<64-hex>' (repeatable)")->required();
-  cmd_audit_combine_shares->add_option("--operator-id", audit_combine_opts.operator_id,
-                                       "Operator ID recorded in audit_logs");
 
   AuditKeygenOptions audit_keygen_opts;
   auto* cmd_audit_keygen = grp_audit->add_subcommand(
@@ -796,8 +1092,6 @@ int run_cli_argv(int argc,
                                    "Auditor spec '<auditor_id>:<64-hex-x25519-pub>' (repeatable)")->required();
   cmd_audit_policy_set->add_option("--version", audit_policy_set_opts.key_version,
                                    "Optional explicit audit_key_version (default: current + 1)");
-  cmd_audit_policy_set->add_option("--operator-id", audit_policy_set_opts.operator_id,
-                                   "Operator ID recorded in audit_logs");
 
   AuditDeriveSubkeyOptions audit_derive_opts;
   auto* cmd_audit_derive = grp_audit->add_subcommand(
@@ -815,8 +1109,6 @@ int run_cli_argv(int argc,
                                "Optional 0600 output path for derived sub_tak_priv hex");
   cmd_audit_derive->add_flag("--apply-to-policy", audit_derive_opts.apply_to_policy,
                              "Rotate server_policies active_audit_key_version & active_tak_pub");
-  cmd_audit_derive->add_option("--operator-id", audit_derive_opts.operator_id,
-                               "Operator ID recorded in audit_logs when rotating policy");
 
   // --- invite command tree ---
   auto* grp_invite = app.add_subcommand("invite", "Manage self-service user registration invite tokens");
@@ -840,16 +1132,6 @@ int run_cli_argv(int argc,
   cmd_invite_revoke->fallthrough(true);
   cmd_invite_revoke->add_option("--invite-id", invite_revoke_opts.invite_id, "Invite ID (i_<uuidv7>)")->required();
 
-  // Hidden backward-compatible top-level alias `audit-decrypt`
-  AuditDecryptOptions legacy_audit_opts;
-  auto* cmd_audit_legacy = app.add_subcommand("audit-decrypt", "Legacy alias for `audit decrypt`");
-  cmd_audit_legacy->group("");
-  cmd_audit_legacy->fallthrough(true);
-  cmd_audit_legacy->add_option("--tak-priv", legacy_audit_opts.offline_tak_priv_paths, "Offline TAK_priv hex file (repeatable)")->required();
-  cmd_audit_legacy->add_option("--chat-id", legacy_audit_opts.chat_id, "Track A chat ID (c_<uuidv7>)")->required();
-  cmd_audit_legacy->add_option("--message-id", legacy_audit_opts.message_id, "Retained message ID (m_<uuidv7>)")->required();
-  cmd_audit_legacy->add_option("--operator-id", legacy_audit_opts.operator_id, "Operator ID recorded in audit_logs");
-
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError& e) {
@@ -866,11 +1148,41 @@ int run_cli_argv(int argc,
   OutputStyle style = base_style;
   style.json_output = json_flag;
 
+  auto resolve_secret_input = [&](bool has_direct, std::string& direct_val,
+                                  const std::filesystem::path& file_path, bool from_stdin,
+                                  const char* label) -> bool {
+    const int sources =
+        (has_direct ? 1 : 0) + (!file_path.empty() ? 1 : 0) + (from_stdin ? 1 : 0);
+    if (sources != 1) {
+      err << style.err_tag() << "specify exactly one of --" << label << ", --" << label
+          << "-file, or --" << label << "-stdin\n";
+      return false;
+    }
+    if (!file_path.empty()) {
+      std::string s_err;
+      auto val = read_secret_file_trimmed(file_path, &s_err);
+      if (!val.has_value()) {
+        err << style.err_tag() << s_err << "\n";
+        return false;
+      }
+      direct_val = std::move(*val);
+    } else if (from_stdin) {
+      std::string s_err;
+      auto val = read_secret_line_trimmed(secret_in, &s_err);
+      if (!val.has_value()) {
+        err << style.err_tag() << s_err << "\n";
+        return false;
+      }
+      direct_val = std::move(*val);
+    }
+    return true;
+  };
+
   if (cmd_version->parsed()) {
     if (style.json_output) {
-      out << nlohmann::json{{"name", "teleneko"}, {"version", "0.1.0"}}.dump(2) << "\n";
+      out << nlohmann::json{{"name", "teleneko"}, {"version", TELENEKO_VERSION}}.dump(2) << "\n";
     } else {
-      out << "teleneko 0.1.0\n";
+      out << "teleneko " << TELENEKO_VERSION << "\n";
     }
     return 0;
   }
@@ -882,16 +1194,43 @@ int run_cli_argv(int argc,
     backup_opts.conn = global_conn;
     return static_cast<int>(run_cmd_backup(backup_opts, style, out, err));
   }
+  if (cmd_restore->parsed()) {
+    restore_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_restore(restore_opts, style, out, err));
+  }
+  if (cmd_doctor->parsed()) {
+    doctor_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_doctor(doctor_opts, style, out, err));
+  }
   if (cmd_prune->parsed()) {
     prune_opts.conn = global_conn;
+    prune_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_prune(prune_opts, style, out, err));
   }
-  if (cmd_audit_legacy->parsed()) {
-    legacy_audit_opts.conn = global_conn;
-    return static_cast<int>(run_cmd_audit_decrypt(legacy_audit_opts, style, out, err));
+  if (cmd_keys_export->parsed()) {
+    if (opt_ke_totp->count() == 0 && !global_conn.totp_kek_file.empty()) {
+      keys_export_opts.totp_kek_file = global_conn.totp_kek_file;
+    }
+    if (!resolve_secret_input(false, keys_export_opts.passphrase, keys_export_pass_file,
+                              keys_export_pass_stdin, "passphrase")) {
+      return static_cast<int>(CliExitCode::InvalidArguments);
+    }
+    return static_cast<int>(run_cmd_keys_export_encrypted(keys_export_opts, style, out, err));
+  }
+  if (cmd_keys_import->parsed()) {
+    if (!resolve_secret_input(false, keys_import_opts.passphrase, keys_import_pass_file,
+                              keys_import_pass_stdin, "passphrase")) {
+      return static_cast<int>(CliExitCode::InvalidArguments);
+    }
+    return static_cast<int>(run_cmd_keys_import_encrypted(keys_import_opts, style, out, err));
   }
   if (cmd_user_create->parsed()) {
     user_create_opts.conn = global_conn;
+    user_create_opts.operator_id = global_conn.operator_id;
+    if (!resolve_secret_input(opt_uc_pw->count() > 0, user_create_opts.password,
+                              user_create_pw_file, user_create_pw_stdin, "password")) {
+      return static_cast<int>(CliExitCode::InvalidArguments);
+    }
     return static_cast<int>(run_cmd_user_create(user_create_opts, style, out, err));
   }
   if (cmd_user_list->parsed()) {
@@ -904,27 +1243,46 @@ int run_cli_argv(int argc,
   }
   if (cmd_user_status->parsed()) {
     user_status_opts.conn = global_conn;
+    user_status_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_user_set_status(user_status_opts, style, out, err));
   }
   if (cmd_user_dm_policy->parsed()) {
     user_dm_policy_opts.conn = global_conn;
+    user_dm_policy_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_user_set_dm_policy(user_dm_policy_opts, style, out, err));
   }
   if (cmd_user_reset_rc->parsed()) {
     user_reset_rc_opts.conn = global_conn;
+    user_reset_rc_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_user_reset_recovery_codes(user_reset_rc_opts, style, out, err));
   }
   if (cmd_user_totp_disable->parsed()) {
     user_totp_disable_opts.conn = global_conn;
+    user_totp_disable_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_user_totp_disable(user_totp_disable_opts, style, out, err));
   }
   if (cmd_user_totp_rotate_kek->parsed()) {
     user_totp_rotate_kek_opts.conn = global_conn;
+    user_totp_rotate_kek_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_user_totp_rotate_kek(user_totp_rotate_kek_opts, style, out, err));
   }
   if (cmd_user_reset_pw->parsed()) {
     user_reset_pw_opts.conn = global_conn;
+    user_reset_pw_opts.operator_id = global_conn.operator_id;
+    if (!resolve_secret_input(opt_ur_pw->count() > 0, user_reset_pw_opts.new_password,
+                              user_reset_pw_file, user_reset_pw_stdin, "password")) {
+      return static_cast<int>(CliExitCode::InvalidArguments);
+    }
     return static_cast<int>(run_cmd_user_reset_password(user_reset_pw_opts, style, out, err));
+  }
+  if (cmd_user_gpg_list->parsed()) {
+    user_gpg_list_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_user_gpg_list(user_gpg_list_opts, style, out, err));
+  }
+  if (cmd_user_gpg_revoke->parsed()) {
+    user_gpg_revoke_opts.conn = global_conn;
+    user_gpg_revoke_opts.operator_id = global_conn.operator_id;
+    return static_cast<int>(run_cmd_user_gpg_revoke(user_gpg_revoke_opts, style, out, err));
   }
   if (cmd_dev_list->parsed()) {
     dev_list_opts.conn = global_conn;
@@ -932,10 +1290,31 @@ int run_cli_argv(int argc,
   }
   if (cmd_dev_revoke->parsed()) {
     dev_revoke_opts.conn = global_conn;
+    dev_revoke_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_device_revoke(dev_revoke_opts, style, out, err));
+  }
+  if (cmd_dev_revoke_all->parsed()) {
+    dev_revoke_all_opts.conn = global_conn;
+    dev_revoke_all_opts.operator_id = global_conn.operator_id;
+    return static_cast<int>(run_cmd_device_revoke_all(dev_revoke_all_opts, style, out, err));
+  }
+  if (cmd_guest_list->parsed()) {
+    guest_list_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_guest_list(guest_list_opts, style, out, err));
+  }
+  if (cmd_guest_revoke->parsed()) {
+    guest_revoke_opts.conn = global_conn;
+    guest_revoke_opts.operator_id = global_conn.operator_id;
+    return static_cast<int>(run_cmd_guest_revoke(guest_revoke_opts, style, out, err));
+  }
+  if (cmd_guest_prune->parsed()) {
+    guest_prune_opts.conn = global_conn;
+    guest_prune_opts.operator_id = global_conn.operator_id;
+    return static_cast<int>(run_cmd_guest_prune(guest_prune_opts, style, out, err));
   }
   if (cmd_chat_create->parsed()) {
     chat_create_opts.conn = global_conn;
+    chat_create_opts.operator_id = global_conn.operator_id;
     if (opt_chat_create_ret->count() > 0) chat_create_opts.retention_days_override = chat_create_ret_val;
     return static_cast<int>(run_cmd_chat_create(chat_create_opts, style, out, err));
   }
@@ -953,16 +1332,16 @@ int run_cli_argv(int argc,
   }
   if (cmd_chat_add->parsed()) {
     chat_add_opts.conn = global_conn;
+    chat_add_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_chat_add_member(chat_add_opts, style, out, err));
+  }
+  if (cmd_chat_set_role->parsed()) {
+    chat_set_role_opts.conn = global_conn;
+    return static_cast<int>(run_cmd_chat_set_role(chat_set_role_opts, style, out, err));
   }
   if (cmd_chat_kick->parsed()) {
     chat_kick_opts.conn = global_conn;
     return static_cast<int>(run_cmd_chat_kick(chat_kick_opts, style, out, err));
-  }
-  if (cmd_chat_ret->parsed()) {
-    chat_ret_opts.conn = global_conn;
-    if (opt_chat_ret_days->count() > 0) chat_ret_opts.retention_days = chat_ret_days_val;
-    return static_cast<int>(run_cmd_chat_set_retention(chat_ret_opts, style, out, err));
   }
   if (cmd_chat_rename->parsed()) {
     chat_rename_opts.conn = global_conn;
@@ -977,10 +1356,6 @@ int run_cli_argv(int argc,
     if (opt_chat_mute_dur->count() > 0) chat_mute_opts.duration_sec = chat_mute_dur_val;
     if (opt_chat_mute_until->count() > 0) chat_mute_opts.until_ms = chat_mute_until_val;
     return static_cast<int>(run_cmd_chat_mute_member(chat_mute_opts, style, out, err));
-  }
-  if (cmd_chat_slow->parsed()) {
-    chat_slow_opts.conn = global_conn;
-    return static_cast<int>(run_cmd_chat_set_slow_mode(chat_slow_opts, style, out, err));
   }
   if (cmd_chat_pol_show->parsed()) {
     chat_pol_show_opts.conn = global_conn;
@@ -1015,6 +1390,8 @@ int run_cli_argv(int argc,
   }
   if (cmd_chat_purge->parsed()) {
     chat_purge_opts.conn = global_conn;
+    chat_purge_opts.operator_id = global_conn.operator_id;
+    if (!global_conn.media_root.empty()) chat_purge_opts.media_root = global_conn.media_root;
     return static_cast<int>(run_cmd_chat_purge(chat_purge_opts, style, out, err));
   }
   if (cmd_policy_show->parsed()) {
@@ -1022,6 +1399,7 @@ int run_cli_argv(int argc,
   }
   if (cmd_policy_set->parsed()) {
     policy_set_opts.conn = global_conn;
+    policy_set_opts.operator_id = global_conn.operator_id;
     if (pol_guest_on && pol_guest_off) {
       err << style.err_tag() << "cannot specify both --guest-enabled and --guest-disabled\n";
       return static_cast<int>(CliExitCode::InvalidArguments);
@@ -1052,6 +1430,10 @@ int run_cli_argv(int argc,
   }
   if (cmd_audit_prune_retained->parsed()) {
     audit_prune_retained_opts.conn = global_conn;
+    audit_prune_retained_opts.operator_id = global_conn.operator_id;
+    if (!global_conn.media_root.empty()) {
+      audit_prune_retained_opts.media_root = global_conn.media_root;
+    }
     if (opt_audit_prune_days->count() > 0) {
       audit_prune_retained_opts.older_than_days = audit_prune_days_val;
     }
@@ -1059,6 +1441,7 @@ int run_cli_argv(int argc,
   }
   if (cmd_audit_decrypt_sub->parsed()) {
     audit_decrypt_opts.conn = global_conn;
+    audit_decrypt_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_audit_decrypt(audit_decrypt_opts, style, out, err));
   }
   if (cmd_audit_decrypt_share->parsed()) {
@@ -1067,6 +1450,7 @@ int run_cli_argv(int argc,
   }
   if (cmd_audit_combine_shares->parsed()) {
     audit_combine_opts.conn = global_conn;
+    audit_combine_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_audit_combine_shares(audit_combine_opts, style, out, err));
   }
   if (cmd_audit_keygen->parsed()) {
@@ -1078,14 +1462,17 @@ int run_cli_argv(int argc,
   }
   if (cmd_audit_policy_set->parsed()) {
     audit_policy_set_opts.conn = global_conn;
+    audit_policy_set_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_audit_policy_set(audit_policy_set_opts, style, out, err));
   }
   if (cmd_audit_derive->parsed()) {
     audit_derive_opts.conn = global_conn;
+    audit_derive_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_audit_derive_subkey(audit_derive_opts, style, out, err));
   }
   if (cmd_invite_create->parsed()) {
     invite_create_opts.conn = global_conn;
+    invite_create_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_invite_create(invite_create_opts, style, out, err));
   }
   if (cmd_invite_list->parsed()) {
@@ -1094,6 +1481,7 @@ int run_cli_argv(int argc,
   }
   if (cmd_invite_revoke->parsed()) {
     invite_revoke_opts.conn = global_conn;
+    invite_revoke_opts.operator_id = global_conn.operator_id;
     return static_cast<int>(run_cmd_invite_revoke(invite_revoke_opts, style, out, err));
   }
   return static_cast<int>(CliExitCode::InvalidArguments);

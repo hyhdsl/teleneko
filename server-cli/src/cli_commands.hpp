@@ -54,7 +54,9 @@ struct PruneOptions {
   std::filesystem::path db_path;     ///< Legacy/direct SQLite DB path override.
   std::filesystem::path media_root;  ///< Legacy/direct CAS media root override.
   std::string chat_id;               ///< Target Track A chat ID (`c_<uuidv7>`); `s_*` rejected.
+  bool all_chats = false;            ///< When `true`, paginates all `active` Track A chats and skips `archived` chats.
   int64_t now_ms = 0;                ///< Optional UTC epoch ms override (`0` uses wall-clock time).
+  std::string operator_id = "cli_operator"; ///< Operator ID recorded in `audit_logs`.
 };
 
 /**
@@ -117,8 +119,14 @@ CliExitCode run_cmd_audit_decrypt(const AuditDecryptOptions& opts, const OutputS
  * @param style Base output style (may be overridden by `--json`).
  * @param out Standard output stream.
  * @param err Standard error stream.
+ * @param stdin_stream Optional input stream for `--password-stdin` / `--passphrase-stdin` (defaults to `std::cin`).
  * @return Integer process exit code corresponding to `CliExitCode`.
  */
-int run_cli_argv(int argc, const char* const* argv, const OutputStyle& style, std::ostream& out, std::ostream& err);
+int run_cli_argv(int argc,
+                 const char* const* argv,
+                 const OutputStyle& style,
+                 std::ostream& out,
+                 std::ostream& err,
+                 std::istream* stdin_stream = nullptr);
 
 }  // namespace teleneko::cli

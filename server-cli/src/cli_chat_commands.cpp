@@ -112,6 +112,11 @@ CliExitCode run_cmd_chat_create(const ChatCreateOptions& opts,
     }
   }
 
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_CHAT_CREATED", chat.chat_id, chat.chat_id,
+      nlohmann::json{{"chat_type", chat.chat_type}, {"title", chat.title}}.dump(), now);
+
   if (style.json_output) {
     nlohmann::json j = {
         {"chat_id", chat.chat_id},
@@ -317,6 +322,11 @@ CliExitCode run_cmd_chat_add_member(const ChatAddMemberOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
+  (void)audit_recorder.record_audit_event(
+      opts.operator_id, "cli", "CLI_CHAT_MEMBER_ADDED", m.chat_id, m.principal_id,
+      nlohmann::json{{"role", std::string(role_to_string(m.role))}}.dump(), m.updated_at_ms);
+
   if (style.json_output) {
     out << nlohmann::json{{"chat_id", m.chat_id},
                           {"principal_id", m.principal_id},
@@ -327,6 +337,54 @@ CliExitCode run_cmd_chat_add_member(const ChatAddMemberOptions& opts,
   } else {
     out << style.ok_tag() << "Added " << m.principal_id << " to " << m.chat_id << " as "
         << role_to_string(m.role) << "\n";
+  }
+  return CliExitCode::Ok;
+}
+
+CliExitCode run_cmd_chat_set_role(const ChatSetRoleOptions& opts,
+                                  const OutputStyle& style,
+                                  std::ostream& out,
+                                  std::ostream& err) {
+  if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
+    return rc;
+  }
+  if (opts.actor_user_id.empty() || opts.target_principal_id.empty()) {
+    err << style.err_tag() << "--actor and --target are required\n";
+    return CliExitCode::InvalidArguments;
+  }
+  const auto role = parse_chat_role(opts.role);
+  if (!role.has_value()) {
+    err << style.err_tag() << "invalid --role (expected owner|admin|moderator|member|guest)\n";
+    return CliExitCode::InvalidArguments;
+  }
+
+  std::string open_err;
+  auto store = open_track_a_store(opts.conn, &open_err);
+  if (!store) {
+    err << style.err_tag() << open_err << "\n";
+    return CliExitCode::RuntimeError;
+  }
+
+  server::track_a::TrackAChatService svc(*store, Ed25519KeyPair::generate());
+  const auto res = svc.set_member_role(
+      opts.chat_id, opts.actor_user_id, opts.target_principal_id, *role, current_utc_ms());
+  if (!res.ok()) {
+    err << style.err_tag() << "set role failed: " << res.status.message << "\n";
+    return res.status.code == shared::protocol::ProtocolErrorCode::Forbidden
+               ? CliExitCode::PolicyOrTrackViolation
+               : CliExitCode::RuntimeError;
+  }
+
+  if (style.json_output) {
+    out << nlohmann::json{{"chat_id", res.value->chat_id},
+                          {"principal_id", res.value->principal_id},
+                          {"role", std::string(role_to_string(res.value->role))},
+                          {"permission_mask", res.value->permission_mask}}
+               .dump(2)
+        << "\n";
+  } else {
+    out << style.ok_tag() << "Updated " << res.value->principal_id << " role in "
+        << res.value->chat_id << " -> " << role_to_string(res.value->role) << "\n";
   }
   return CliExitCode::Ok;
 }
