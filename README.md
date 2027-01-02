@@ -78,6 +78,7 @@ On Windows, configure and test the client targets using the MSYS2 UCRT64 presets
 - **Security Policy & Vulnerability Reporting**: [SECURITY.md](SECURITY.md)
 - **Contributing Guide (including AI-assisted PRs)**: [CONTRIBUTING.md](CONTRIBUTING.md)
 - **AI Authorship Disclosure**: [AI_DISCLOSURE.md](AI_DISCLOSURE.md)
+- **Legal & Security Disclaimer**: [DISCLAIMER.md](DISCLAIMER.md)
 
 ---
 
@@ -89,7 +90,7 @@ On Windows, configure and test the client targets using the MSYS2 UCRT64 presets
 > - This software has **not** undergone an independent third-party cryptographic or security audit, and is primarily authored by AI coding agents (see [AI_DISCLOSURE.md](AI_DISCLOSURE.md)).
 > - **Do not deploy in high-risk, safety-critical, or regulated production environments** without conducting your own thorough source code review, threat modeling, and independent security audit.
 > - **Operator Responsibility**: Anyone deploying or operating a **teleneko** server is solely responsible for key custody (including offline audit keys and encrypted key backups), server hardening, data retention governance, and compliance with all applicable local laws, privacy regulations, and cryptographic export/use restrictions.
-> - In no event shall the authors or copyright holders be liable for any claim, damages, data loss, confidentiality breach, or other liability arising from the use of this software.
+> - In no event shall the authors or copyright holders be liable for any claim, damages, data loss, confidentiality breach, or other liability arising from the use of this software. See [DISCLAIMER.md](DISCLAIMER.md) for the full disclaimer.
 
 ---
 
