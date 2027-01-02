@@ -864,4 +864,40 @@ GpgVerifyResult GpgDetachedSigner::verify_message_content_v2(
                                        expected_public_key_armored, exp_fpr, key_status);
 }
 
+std::string GpgDetachedSigner::canonical_gpg_handover_text(std::string_view user_id,
+                                                           std::string_view old_fingerprint,
+                                                           std::string_view new_fingerprint) {
+  std::string out;
+  out.reserve(96U + user_id.size() + old_fingerprint.size() + new_fingerprint.size());
+  out += "teleneko.v1.gpg.handover\nuser_id=";
+  out += user_id;
+  out += "\nold_fingerprint=";
+  out += MessageContentCodec::normalize_gpg_fingerprint(old_fingerprint);
+  out += "\nnew_fingerprint=";
+  out += MessageContentCodec::normalize_gpg_fingerprint(new_fingerprint);
+  return out;
+}
+
+GpgVerifyResult GpgDetachedSigner::verify_gpg_key_handover(
+    std::string_view user_id,
+    std::string_view old_fingerprint,
+    std::string_view old_public_key_armored,
+    std::string_view new_fingerprint,
+    std::string_view handover_armored_signature,
+    uint32_t timeout_ms) {
+  GpgVerifyResult out;
+  if (!MessageContentCodec::is_valid_gpg_fingerprint(old_fingerprint) ||
+      !MessageContentCodec::is_valid_gpg_fingerprint(new_fingerprint) ||
+      !MessageContentCodec::is_valid_gpg_public_key_armored(old_public_key_armored) ||
+      !MessageContentCodec::is_valid_gpg_signature_armored(handover_armored_signature)) {
+    out.diagnostic = "invalid GPG handover proof inputs";
+    return out;
+  }
+  const std::string statement =
+      canonical_gpg_handover_text(user_id, old_fingerprint, new_fingerprint);
+  return verify_detached(statement, handover_armored_signature, old_public_key_armored,
+                         MessageContentCodec::normalize_gpg_fingerprint(old_fingerprint),
+                         GpgVerifyMode::Live, timeout_ms);
+}
+
 }  // namespace teleneko::shared::crypto

@@ -57,6 +57,8 @@ enum class FrameMsgType : uint16_t {
   ControlCommitGpgBind = 0x0018,       ///< Step 2 of GPG key bind/rotate (verifies PoP + key fingerprint).
   ControlRevokeGpgKey = 0x0019,        ///< Explicitly revoke a user's active or retired hosted GPG public key.
   ControlListUserGpgKeys = 0x001A,     ///< Fetch a registered user's hosted GPG key history (active/retired/revoked).
+  ControlEndorseDevice = 0x001B,       ///< Cross-sign another active own device with an existing device Ed25519 key (KEY-2).
+  ControlSyncHistoricalKeys = 0x001C,  ///< Same-account E2EE opaque relay of historical Track A K_epoch keys (KEY-3).
 
   // Track A (0x0100..0x01FF)
   TrackASendMessage = 0x0100,          ///< Submit an encrypted Track A message.

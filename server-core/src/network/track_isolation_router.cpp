@@ -56,6 +56,10 @@ void TrackIsolationRouter::set_same_user_other_devices_push_callback(SameUserOth
   same_user_push_fn_ = std::move(fn);
 }
 
+void TrackIsolationRouter::set_control_device_push_callback(ControlDevicePushFn fn) {
+  control_device_push_fn_ = std::move(fn);
+}
+
 RoutedFrameResponse TrackIsolationRouter::make_error(ProtocolErrorCode code,
                                                      std::string_view message,
                                                      bool disconnect,
@@ -306,6 +310,11 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       out->set_is_revoked(revoked);
       out->set_last_seen_ms(hide_presence ? 0 : d.last_seen_ms);
       out->set_created_at_ms(d.created_at_ms);
+      if (!d.endorsed_by_device_id.empty() && !d.endorsement_sig.empty()) {
+        out->set_endorsed_by_device_id(d.endorsed_by_device_id);
+        out->set_endorsement_sig(d.endorsement_sig.data(), d.endorsement_sig.size());
+        out->set_endorsed_at_ms(d.endorsed_at_ms);
+      }
     }
     std::string wire;
     resp.SerializeToString(&wire);
@@ -760,7 +769,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     }
     const auto res = auth_svc_->commit_gpg_key_bind(
         principal.principal_id, req.gpg_key_fingerprint(), req.gpg_public_key_armored(),
-        req.pop_armored_signature(), now_ms);
+        req.pop_armored_signature(), now_ms, req.old_key_handover_signature());
     if (!res.ok()) {
       return make_error(res.status.code, res.status.message);
     }
@@ -773,6 +782,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     resp.set_public_key_armored(res.value->public_key_armored);
     resp.set_status(res.value->status);
     resp.set_created_at_ms(res.value->created_at_ms);
+    resp.set_handover_from_fingerprint(res.value->handover_from_fingerprint);
+    resp.set_handover_sig_armored(res.value->handover_sig_armored);
     std::string wire;
     resp.SerializeToString(&wire);
     return RoutedFrameResponse{
@@ -835,6 +846,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       item->set_created_at_ms(k.created_at_ms);
       if (k.retired_at_ms.has_value()) item->set_retired_at_ms(*k.retired_at_ms);
       if (k.revoked_at_ms.has_value()) item->set_revoked_at_ms(*k.revoked_at_ms);
+      item->set_handover_from_fingerprint(k.handover_from_fingerprint);
+      item->set_handover_sig_armored(k.handover_sig_armored);
     }
     std::string wire;
     resp.SerializeToString(&wire);
@@ -845,6 +858,80 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
         false,
         true,
     };
+  }
+
+  // Control: cross-sign another active own device with caller's active device key (KEY-2).
+  if (header.msg_type == FrameMsgType::ControlEndorseDevice) {
+    if (principal.is_guest || principal.device_id.empty() || auth_svc_ == nullptr) {
+      return make_error(ProtocolErrorCode::Forbidden,
+                        "device endorsement requires an authenticated registered device");
+    }
+    teleneko::proto::control::EndorseDeviceRequest req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size())) ||
+        req.target_device_id().empty() || req.endorsement_sig().size() != 64U) {
+      return make_error(ProtocolErrorCode::BadFrameHeader, "malformed EndorseDeviceRequest");
+    }
+    const std::span<const uint8_t> sig_span(
+        reinterpret_cast<const uint8_t*>(req.endorsement_sig().data()),
+        req.endorsement_sig().size());
+    const auto st = auth_svc_->endorse_own_device(
+        principal.principal_id, principal.device_id, req.target_device_id(), sig_span,
+        req.endorsed_at_ms());
+    if (!st.ok()) {
+      return make_error(st.code, st.message);
+    }
+    (void)track_a_.record_audit_event(
+        principal.principal_id, "user", "DEVICE_ENDORSED",
+        std::nullopt, req.target_device_id(),
+        "{\"endorsed_by\":\"" + principal.device_id + "\"}", now_ms);
+    return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
+  }
+
+  // Control: same-account opaque E2EE historical K_epoch transfer relay (KEY-3).
+  if (header.msg_type == FrameMsgType::ControlSyncHistoricalKeys) {
+    if (principal.is_guest || principal.device_id.empty()) {
+      return make_error(ProtocolErrorCode::Forbidden,
+                        "historical key sync requires an authenticated registered device");
+    }
+    teleneko::proto::control::SyncHistoricalKeysPayload req;
+    if (!req.ParseFromArray(payload.data(), static_cast<int>(payload.size())) ||
+        req.target_device_id().empty() || req.sealed_bundle().empty()) {
+      return make_error(ProtocolErrorCode::BadFrameHeader,
+                        "malformed SyncHistoricalKeysPayload");
+    }
+    if (req.target_device_id() == principal.device_id) {
+      return make_error(ProtocolErrorCode::Forbidden, "cannot relay historical keys to self");
+    }
+    // Strict same-account boundary: verify target_device_id is an active device of principal.
+    const auto dir = track_a_.lookup_user_devices(principal.principal_id, "", false);
+    bool target_owned = false;
+    if (dir.ok()) {
+      for (const auto& d : dir.value->devices) {
+        if (d.device_id == req.target_device_id() && !d.revoked_at_ms.has_value()) {
+          target_owned = true;
+          break;
+        }
+      }
+    }
+    if (!target_owned) {
+      return make_error(ProtocolErrorCode::Forbidden,
+                        "target device is not an active device of the authenticated user");
+    }
+    // Stamp authenticated sender_device_id and relay opaque ciphertext blindly (zero plaintext visibility).
+    teleneko::proto::control::SyncHistoricalKeysPayload relay;
+    relay.set_sender_device_id(principal.device_id);
+    relay.set_target_device_id(req.target_device_id());
+    relay.set_sealed_bundle(req.sealed_bundle());
+    std::string relay_wire;
+    relay.SerializeToString(&relay_wire);
+    if (!control_device_push_fn_ ||
+        !control_device_push_fn_(principal.principal_id, req.target_device_id(),
+                                 FrameMsgType::ControlSyncHistoricalKeys,
+                                 std::vector<uint8_t>(relay_wire.begin(), relay_wire.end()))) {
+      return make_error(ProtocolErrorCode::NotFound,
+                        "target own device is not currently online");
+    }
+    return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
   }
 
   // Control heartbeat echo

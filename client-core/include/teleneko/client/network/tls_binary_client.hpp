@@ -30,11 +30,15 @@ namespace teleneko::client::network {
  * @brief TLS verification parameters for TlsBinaryClient.
  */
 struct TlsClientConfig {
-  std::string ca_bundle_pem_path;        ///< Optional PEM CA bundle path; empty uses OS default trust store.
-  bool verify_peer = true;               ///< Whether to enforce server certificate chain verification.
-  std::string pinned_server_spki_sha256; ///< Optional 64-hex SHA-256 of leaf cert SPKI DER for TLS pinning.
-  uint32_t connect_timeout_sec = 10;     ///< Max seconds for DNS resolve + TCP connect + TLS handshake (0 = none).
-  uint32_t io_timeout_sec = 0;           ///< Optional sync socket read/write timeout in seconds (0 = blocking).
+  std::string ca_bundle_pem_path;               ///< Optional PEM CA bundle path; empty uses OS default trust store.
+  bool verify_peer = true;                      ///< Whether to enforce server certificate chain verification.
+  std::string pinned_server_spki_sha256;        ///< Legacy single 64-hex SHA-256 leaf cert SPKI pin.
+  std::vector<std::string> pinned_server_spki_sha256s; ///< Multi-SPKI TLS pin set (`[primary, backup, ...]`, `KEY-6`).
+  uint32_t connect_timeout_sec = 10;            ///< Max seconds for DNS resolve + TCP connect + TLS handshake (0 = none).
+  uint32_t io_timeout_sec = 0;                  ///< Optional sync socket read/write timeout in seconds (0 = blocking).
+
+  /// @brief Returns the deduplicated union of `pinned_server_spki_sha256` and `pinned_server_spki_sha256s`.
+  std::vector<std::string> effective_pinned_spki_sha256s() const;
 };
 
 /**
@@ -44,6 +48,16 @@ struct TlsClientConfig {
 bool verify_peer_spki_sha256(SSL* ssl,
                              std::string_view expected_hex,
                              std::string* error_out = nullptr);
+
+/**
+ * @brief Verifies that the negotiated TLS peer certificate's SPKI SHA-256 matches at least one
+ *        64-hex pin in @p allowed_hex_pins (supports Primary + Backup rotation pins, `KEY-6`).
+ *
+ * Returns `true` immediately when @p allowed_hex_pins is empty.
+ */
+bool verify_peer_spki_sha256_any(SSL* ssl,
+                                 const std::vector<std::string>& allowed_hex_pins,
+                                 std::string* error_out = nullptr);
 
 /**
  * @brief Decoded wire frame returned by TlsBinaryClient::read_frame().
@@ -175,7 +189,7 @@ class TlsBinaryClient {
   std::unique_ptr<asio::ssl::stream<asio::ip::tcp::socket>> stream_; ///< Active TLS-over-TCP stream.
   std::mutex write_mutex_;                                           ///< Serializes concurrent send_frame() calls.
   bool verify_peer_ = true;                                          ///< Enables strict peer cert & hostname/IP verification.
-  std::string pinned_server_spki_sha256_;                            ///< Optional 64-hex SHA-256 leaf cert SPKI pin.
+  std::vector<std::string> pinned_server_spki_sha256s_;              ///< Optional 64-hex SHA-256 leaf cert SPKI pin set (`KEY-6`).
   uint32_t connect_timeout_sec_ = 10;                                ///< Timeout for connect + TLS handshake in seconds.
   uint32_t io_timeout_sec_ = 0;                                      ///< Optional socket read/write timeout in seconds.
   std::atomic<bool> connected_{false};                               ///< Thread-safe connection liveness flag.

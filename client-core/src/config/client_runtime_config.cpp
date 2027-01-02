@@ -57,6 +57,43 @@ std::string get_env_non_empty(const char* name) {
   return std::string(val);
 }
 
+bool is_valid_spki_hex(std::string_view pin) noexcept {
+  if (pin.size() != 64U) return false;
+  for (char c : pin) {
+    const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    if (!is_hex) return false;
+  }
+  return true;
+}
+
+std::vector<std::string> parse_csv_pins(std::string_view csv) {
+  std::vector<std::string> out;
+  size_t pos = 0;
+  while (pos < csv.size()) {
+    const size_t comma = csv.find(',', pos);
+    const size_t end = (comma == std::string_view::npos) ? csv.size() : comma;
+    size_t s = pos;
+    size_t e = end;
+    while (s < e && (csv[s] == ' ' || csv[s] == '\t')) ++s;
+    while (e > s && (csv[e - 1] == ' ' || csv[e - 1] == '\t')) --e;
+    if (e > s) {
+      out.emplace_back(csv.substr(s, e - s));
+    }
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1U;
+  }
+  return out;
+}
+
+std::string join_csv_pins(const std::vector<std::string>& pins) {
+  std::string out;
+  for (size_t i = 0; i < pins.size(); ++i) {
+    if (i > 0) out.push_back(',');
+    out += pins[i];
+  }
+  return out;
+}
+
 }  // namespace
 
 session::ClientSessionConfig ClientRuntimeConfig::to_session_config() const {
@@ -65,6 +102,7 @@ session::ClientSessionConfig ClientRuntimeConfig::to_session_config() const {
   sc.port = server_port;
   sc.tls.ca_bundle_pem_path = ca_bundle_pem_path;
   sc.tls.pinned_server_spki_sha256 = pinned_server_spki_sha256;
+  sc.tls.pinned_server_spki_sha256s = pinned_server_spki_sha256s;
   sc.tls.verify_peer = verify_peer;
   sc.heartbeat_interval_sec = heartbeat_interval_sec;
   sc.auto_reconnect = auto_reconnect;
@@ -103,15 +141,16 @@ bool ClientRuntimeConfigLoader::validate(const ClientRuntimeConfig& cfg,
     }
     return false;
   }
-  if (!cfg.pinned_server_spki_sha256.empty()) {
-    bool valid_hex = (cfg.pinned_server_spki_sha256.size() == 64U);
-    for (char c : cfg.pinned_server_spki_sha256) {
-      const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-      if (!is_hex) valid_hex = false;
+  if (!cfg.pinned_server_spki_sha256.empty() && !is_valid_spki_hex(cfg.pinned_server_spki_sha256)) {
+    if (error_out != nullptr) {
+      *error_out = "server.pinned_server_spki_sha256 must be a 64-char hex SHA-256 digest";
     }
-    if (!valid_hex) {
+    return false;
+  }
+  for (const auto& pin : cfg.pinned_server_spki_sha256s) {
+    if (!is_valid_spki_hex(pin)) {
       if (error_out != nullptr) {
-        *error_out = "server.pinned_server_spki_sha256 must be a 64-char hex SHA-256 digest";
+        *error_out = "server.pinned_server_spki_sha256s entries must be 64-char hex SHA-256 digests";
       }
       return false;
     }
@@ -140,6 +179,9 @@ bool ClientRuntimeConfigLoader::load_from_string(std::string_view toml_text,
   if (const auto v = parsed.get_string("server.ca_bundle_pem_path")) cfg.ca_bundle_pem_path = *v;
   if (const auto v = parsed.get_string("server.pinned_server_spki_sha256")) {
     cfg.pinned_server_spki_sha256 = *v;
+  }
+  if (const auto v = parsed.get_string("server.pinned_server_spki_sha256s")) {
+    cfg.pinned_server_spki_sha256s = parse_csv_pins(*v);
   }
   if (const auto v = parsed.get_bool("server.verify_peer")) cfg.verify_peer = *v;
   if (const auto v = parsed.get_u32("server.heartbeat_interval_sec")) {
@@ -196,6 +238,8 @@ std::string ClientRuntimeConfigLoader::serialize_to_toml(const ClientRuntimeConf
       << "port = " << cfg.server_port << "\n"
       << "ca_bundle_pem_path = " << escape_toml_string(cfg.ca_bundle_pem_path) << "\n"
       << "pinned_server_spki_sha256 = " << escape_toml_string(cfg.pinned_server_spki_sha256) << "\n"
+      << "pinned_server_spki_sha256s = "
+      << escape_toml_string(join_csv_pins(cfg.pinned_server_spki_sha256s)) << "\n"
       << "verify_peer = " << (cfg.verify_peer ? "true" : "false") << "\n"
       << "heartbeat_interval_sec = " << cfg.heartbeat_interval_sec << "\n"
       << "auto_reconnect = " << (cfg.auto_reconnect ? "true" : "false") << "\n"

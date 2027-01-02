@@ -50,6 +50,7 @@ enum class GpgVerifyStatus : uint8_t {
 struct GpgVerifyResult {
   bool valid = false;                ///< True iff signature verified under the requested mode.
   bool gpg_available = true;         ///< False when no `gpg` binary is installed on this host.
+  bool tofu_changed_warning = false; ///< True when peer hosted GPG fingerprint changed without valid handover (`GPG-4`).
   GpgVerifyStatus status = GpgVerifyStatus::Invalid; ///< Detailed verification outcome enum.
   std::string matched_fingerprint;   ///< Uppercase fingerprint matched from `VALIDSIG` (when valid).
   std::string diagnostic;            ///< Human-readable status or error diagnostic.
@@ -210,6 +211,25 @@ class GpgDetachedSigner {
   static bool parse_validsig_status_output(std::string_view status_fd_output,
                                            std::string_view expected_fingerprint,
                                            std::string* matched_fpr_out = nullptr);
+
+  /**
+   * @brief Builds the canonical UTF-8 handover statement signed by a user's old GPG private key
+   *        when authorizing rotation to @p new_fingerprint (`GPG-4`).
+   */
+  static std::string canonical_gpg_handover_text(std::string_view user_id,
+                                                 std::string_view old_fingerprint,
+                                                 std::string_view new_fingerprint);
+
+  /**
+   * @brief Verifies an optional old-GPG-key handover signature authorizing rotation from
+   *        @p old_fingerprint to @p new_fingerprint (`GPG-4`).
+   */
+  static GpgVerifyResult verify_gpg_key_handover(std::string_view user_id,
+                                                 std::string_view old_fingerprint,
+                                                 std::string_view old_public_key_armored,
+                                                 std::string_view new_fingerprint,
+                                                 std::string_view handover_armored_signature,
+                                                 uint32_t timeout_ms = kDefaultTimeoutMs);
 };
 
 }  // namespace teleneko::shared::crypto

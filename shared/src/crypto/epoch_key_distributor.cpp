@@ -5,12 +5,16 @@
 
 #include "teleneko/shared/crypto/epoch_key_distributor.hpp"
 
+#include <sodium.h>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
 
 #include "teleneko/shared/crypto/aead_cipher.hpp"
+#include "teleneko/shared/crypto/ed25519_signature.hpp"
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
+#include "teleneko/shared/identity/prefixed_uuidv7.hpp"
 #include "teleneko/shared/protocol/canonical_serializer.hpp"
 
 namespace teleneko::shared::crypto {
@@ -207,6 +211,245 @@ std::optional<std::vector<DeviceWrappedEpochKey>> EpochKeyDistributor::decode_de
     return std::nullopt;
   }
   return result;
+}
+
+namespace {
+
+constexpr std::array<uint8_t, 4> kHistSyncMagic = {'T', 'K', 'S', '1'};
+
+void append_u64_be(std::vector<uint8_t>& out, uint64_t v) {
+  for (int shift = 56; shift >= 0; shift -= 8) {
+    out.push_back(static_cast<uint8_t>((v >> static_cast<unsigned>(shift)) & 0xFFU));
+  }
+}
+
+bool read_u64_be(std::span<const uint8_t> in, size_t& pos, uint64_t& out) noexcept {
+  if (pos + 8U > in.size()) return false;
+  uint64_t v = 0;
+  for (size_t i = 0; i < 8U; ++i) {
+    v = (v << 8U) | static_cast<uint64_t>(in[pos + i]);
+  }
+  pos += 8U;
+  out = v;
+  return true;
+}
+
+std::vector<uint8_t> build_hist_sync_aad(std::string_view user_id,
+                                         std::string_view sender_device_id,
+                                         std::string_view target_device_id,
+                                         int64_t created_at_ms) {
+  protocol::CanonicalSerializer ser("teleneko.v1.hist_key_sync.aad");
+  ser.write_string(user_id);
+  ser.write_string(sender_device_id);
+  ser.write_string(target_device_id);
+  ser.write_i64(created_at_ms);
+  return ser.bytes();
+}
+
+std::vector<uint8_t> build_hist_sync_sig_preimage(std::string_view user_id,
+                                                  std::string_view sender_device_id,
+                                                  std::string_view target_device_id,
+                                                  int64_t created_at_ms,
+                                                  std::span<const uint8_t> eph_pub,
+                                                  std::span<const uint8_t> nonce,
+                                                  std::span<const uint8_t> ciphertext) {
+  protocol::CanonicalSerializer ser("teleneko.v1.hist_key_sync.sig");
+  ser.write_string(user_id);
+  ser.write_string(sender_device_id);
+  ser.write_string(target_device_id);
+  ser.write_i64(created_at_ms);
+  ser.write_bytes(eph_pub);
+  ser.write_bytes(nonce);
+  ser.write_bytes(ciphertext);
+  return ser.bytes();
+}
+
+}  // namespace
+
+std::optional<std::vector<uint8_t>> EpochKeyDistributor::seal_historical_keys_for_device(
+    std::string_view user_id,
+    std::string_view sender_device_id,
+    const SecureByteBuffer& sender_sign_ed25519_sk,
+    std::string_view target_device_id,
+    std::span<const uint8_t> target_dh_x25519_pub,
+    const std::vector<HistoricalEpochKeyEntry>& entries,
+    int64_t created_at_ms) {
+  using identity::EntityPrefix;
+  using identity::PrefixedUuidV7;
+  if (!PrefixedUuidV7::parse_expecting(user_id, EntityPrefix::User).has_value() ||
+      !PrefixedUuidV7::parse_expecting(sender_device_id, EntityPrefix::Device).has_value() ||
+      !PrefixedUuidV7::parse_expecting(target_device_id, EntityPrefix::Device).has_value() ||
+      sender_sign_ed25519_sk.size() != Ed25519KeyPair::kSecretKeyBytes ||
+      target_dh_x25519_pub.size() != X25519KeyPair::kKeyBytes ||
+      entries.size() > 50000U) {
+    return std::nullopt;
+  }
+
+  std::vector<uint8_t> plain;
+  plain.reserve(4U + entries.size() * 84U);
+  append_u32_be(plain, static_cast<uint32_t>(entries.size()));
+  for (const auto& entry : entries) {
+    // Structural Track B isolation: reject any non-Track-A chat identifier (especially s_*).
+    if (!PrefixedUuidV7::parse_expecting(entry.chat_id, EntityPrefix::ChatA).has_value() ||
+        entry.chat_id.size() > 128U) {
+      if (!plain.empty()) sodium_memzero(plain.data(), plain.size());
+      return std::nullopt;
+    }
+    append_u16_be(plain, static_cast<uint16_t>(entry.chat_id.size()));
+    plain.insert(plain.end(), entry.chat_id.begin(), entry.chat_id.end());
+    append_u64_be(plain, entry.epoch);
+    plain.insert(plain.end(), entry.epoch_key.begin(), entry.epoch_key.end());
+  }
+
+  const auto eph = X25519KeyPair::generate();
+  const auto shared = x25519_shared_secret(eph.secret_key, target_dh_x25519_pub);
+  if (!shared.has_value()) {
+    if (!plain.empty()) sodium_memzero(plain.data(), plain.size());
+    return std::nullopt;
+  }
+  const auto aad = build_hist_sync_aad(user_id, sender_device_id, target_device_id, created_at_ms);
+  const auto salt = build_epoch_wrap_salt(eph.public_key, target_dh_x25519_pub);
+  const auto enc_key = hkdf_sha256(shared->span(), salt, aad, XChaCha20Poly1305Cipher::kKeyBytes);
+  if (!enc_key.has_value()) {
+    if (!plain.empty()) sodium_memzero(plain.data(), plain.size());
+    return std::nullopt;
+  }
+
+  const auto nonce = XChaCha20Poly1305Cipher::generate_nonce();
+  const auto ct = XChaCha20Poly1305Cipher::encrypt(enc_key->span(), nonce, plain, aad);
+  if (!plain.empty()) sodium_memzero(plain.data(), plain.size());
+  if (!ct.has_value()) {
+    return std::nullopt;
+  }
+
+  const auto preimage = build_hist_sync_sig_preimage(
+      user_id, sender_device_id, target_device_id, created_at_ms, eph.public_key, nonce, *ct);
+  const auto sig = ed25519_sign(preimage, sender_sign_ed25519_sk);
+  if (!sig.has_value()) {
+    return std::nullopt;
+  }
+
+  std::vector<uint8_t> out;
+  out.reserve(4U + 32U + 24U + 64U + 8U + 4U + sender_device_id.size() + target_device_id.size() +
+              ct->size());
+  out.insert(out.end(), kHistSyncMagic.begin(), kHistSyncMagic.end());
+  out.insert(out.end(), eph.public_key.begin(), eph.public_key.end());
+  out.insert(out.end(), nonce.begin(), nonce.end());
+  out.insert(out.end(), sig->begin(), sig->end());
+  append_u64_be(out, static_cast<uint64_t>(created_at_ms));
+  append_u16_be(out, static_cast<uint16_t>(sender_device_id.size()));
+  out.insert(out.end(), sender_device_id.begin(), sender_device_id.end());
+  append_u16_be(out, static_cast<uint16_t>(target_device_id.size()));
+  out.insert(out.end(), target_device_id.begin(), target_device_id.end());
+  out.insert(out.end(), ct->begin(), ct->end());
+  return out;
+}
+
+std::optional<OpenedHistoricalKeyBundle> EpochKeyDistributor::open_historical_keys_for_device(
+    std::string_view expected_user_id,
+    std::string_view expected_target_device_id,
+    const SecureByteBuffer& target_dh_x25519_secret,
+    std::span<const uint8_t> expected_sender_sign_ed25519_pub,
+    std::span<const uint8_t> sealed_bundle) {
+  using identity::EntityPrefix;
+  using identity::PrefixedUuidV7;
+  constexpr size_t kMinHeader = 4U + 32U + 24U + 64U + 8U + 4U;
+  if (sealed_bundle.size() < kMinHeader + XChaCha20Poly1305Cipher::kTagBytes ||
+      target_dh_x25519_secret.size() != X25519KeyPair::kKeyBytes ||
+      expected_sender_sign_ed25519_pub.size() != Ed25519KeyPair::kPublicKeyBytes) {
+    return std::nullopt;
+  }
+  if (!std::equal(kHistSyncMagic.begin(), kHistSyncMagic.end(), sealed_bundle.begin())) {
+    return std::nullopt;
+  }
+
+  size_t pos = 4U;
+  const auto eph_pub = sealed_bundle.subspan(pos, 32U);
+  pos += 32U;
+  const auto nonce = sealed_bundle.subspan(pos, 24U);
+  pos += 24U;
+  const auto sig = sealed_bundle.subspan(pos, 64U);
+  pos += 64U;
+
+  uint64_t created_raw = 0;
+  uint16_t sender_len = 0;
+  if (!read_u64_be(sealed_bundle, pos, created_raw) ||
+      !read_u16_be(sealed_bundle, pos, sender_len) || pos + sender_len > sealed_bundle.size()) {
+    return std::nullopt;
+  }
+  std::string sender_device_id(reinterpret_cast<const char*>(sealed_bundle.data() + pos),
+                               sender_len);
+  pos += sender_len;
+
+  uint16_t target_len = 0;
+  if (!read_u16_be(sealed_bundle, pos, target_len) || pos + target_len > sealed_bundle.size()) {
+    return std::nullopt;
+  }
+  std::string target_device_id(reinterpret_cast<const char*>(sealed_bundle.data() + pos),
+                               target_len);
+  pos += target_len;
+  if (target_device_id != expected_target_device_id) {
+    return std::nullopt;
+  }
+
+  const auto ct = sealed_bundle.subspan(pos);
+  const int64_t created_at_ms = static_cast<int64_t>(created_raw);
+  const auto preimage = build_hist_sync_sig_preimage(
+      expected_user_id, sender_device_id, target_device_id, created_at_ms, eph_pub, nonce, ct);
+  if (!ed25519_verify(preimage, sig, expected_sender_sign_ed25519_pub)) {
+    return std::nullopt;
+  }
+
+  const auto own_kp = X25519KeyPair::from_secret_key(target_dh_x25519_secret.span());
+  if (!own_kp.has_value()) return std::nullopt;
+  const auto shared = x25519_shared_secret(target_dh_x25519_secret, eph_pub);
+  if (!shared.has_value()) return std::nullopt;
+
+  const auto aad =
+      build_hist_sync_aad(expected_user_id, sender_device_id, target_device_id, created_at_ms);
+  const auto salt = build_epoch_wrap_salt(eph_pub, own_kp->public_key);
+  const auto enc_key = hkdf_sha256(shared->span(), salt, aad, XChaCha20Poly1305Cipher::kKeyBytes);
+  if (!enc_key.has_value()) return std::nullopt;
+
+  const auto plain = XChaCha20Poly1305Cipher::decrypt(enc_key->span(), nonce, ct, aad);
+  if (!plain.has_value()) return std::nullopt;
+
+  size_t ppos = 0;
+  uint32_t count = 0;
+  if (!read_u32_be(plain->span(), ppos, count) || count > 50000U) {
+    return std::nullopt;
+  }
+
+  OpenedHistoricalKeyBundle out;
+  out.sender_device_id = std::move(sender_device_id);
+  out.target_device_id = std::move(target_device_id);
+  out.created_at_ms = created_at_ms;
+  out.entries.reserve(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    uint16_t cid_len = 0;
+    if (!read_u16_be(plain->span(), ppos, cid_len) || ppos + cid_len > plain->size()) {
+      return std::nullopt;
+    }
+    std::string cid(reinterpret_cast<const char*>(plain->data() + ppos), cid_len);
+    ppos += cid_len;
+    if (!PrefixedUuidV7::parse_expecting(cid, EntityPrefix::ChatA).has_value()) {
+      return std::nullopt;
+    }
+    uint64_t ep = 0;
+    if (!read_u64_be(plain->span(), ppos, ep) || ppos + kEpochKeyBytes > plain->size()) {
+      return std::nullopt;
+    }
+    HistoricalEpochKeyEntry item;
+    item.chat_id = std::move(cid);
+    item.epoch = ep;
+    std::memcpy(item.epoch_key.data(), plain->data() + ppos, kEpochKeyBytes);
+    ppos += kEpochKeyBytes;
+    out.entries.push_back(std::move(item));
+  }
+  if (ppos != plain->size()) {
+    return std::nullopt;
+  }
+  return out;
 }
 
 }  // namespace teleneko::shared::crypto

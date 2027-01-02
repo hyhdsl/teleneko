@@ -635,6 +635,11 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
                              FrameMsgType::TrackAEpochRotate,
                              std::vector<uint8_t>(wire.begin(), wire.end()));
       }
+      // Also push directly to the kicked user's online devices so clients can purge local cache/vault (BD-9).
+      if (same_user_push_fn_) {
+        same_user_push_fn_(req.target_principal_id(), "", FrameMsgType::TrackAEpochRotate,
+                           std::vector<uint8_t>(wire.begin(), wire.end()));
+      }
       return RoutedFrameResponse{
           FrameTrack::TrackA,
           FrameMsgType::TrackAEpochRotate,
@@ -1188,6 +1193,11 @@ RoutedFrameResponse TrackIsolationRouter::dispatch_track_a(
       resp.set_archived_at_ms(req.archived() ? now_ms : 0);
       std::string wire;
       resp.SerializeToString(&wire);
+      if (track_a_push_fanout_) {
+        track_a_push_fanout_(req.chat_id(), principal.principal_id, principal.device_id,
+                             FrameMsgType::TrackAArchiveChat,
+                             std::vector<uint8_t>(wire.begin(), wire.end()));
+      }
       return RoutedFrameResponse{
           FrameTrack::TrackA,
           FrameMsgType::TrackAArchiveChat,

@@ -50,6 +50,15 @@ class MerkleCheckpointVerifier {
   explicit MerkleCheckpointVerifier(std::array<uint8_t, 32> server_checkpoint_ed25519_pub);
 
   /**
+   * @brief Computes the canonical 32-byte link digest for a checkpoint:
+   *        `SHA-256(Canonical("teleneko.v1.merkle.ckpt", chat_id, checkpoint_seq, merkle_root))`.
+   */
+  static std::array<uint8_t, 32> compute_checkpoint_hash(
+      std::string_view chat_id,
+      uint64_t checkpoint_seq,
+      const std::array<uint8_t, 32>& merkle_root);
+
+  /**
    * @brief Verifies a checkpoint's Ed25519 signature and optional hash-chain link.
    *
    * When `previous` is provided, verifies that `current` belongs to the same

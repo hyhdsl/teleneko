@@ -760,14 +760,21 @@ StorageStatus MysqlTrackAStore::compare_and_swap_user_recovery_codes_json(
 
 StorageStatus MysqlTrackAStore::register_device(const DeviceRecord& d) {
   std::lock_guard<std::mutex> lock(mutex_);
+  const std::string end_sig =
+      d.endorsement_sig.empty()
+          ? "NULL"
+          : quote_blob(d.endorsement_sig.data(), d.endorsement_sig.size());
   const std::string sql =
       "INSERT INTO devices (device_id, user_id, device_name, sign_ed25519_pub, dh_x25519_pub, "
-      "revoked_at_ms, last_seen_ms, created_at_ms) VALUES (" +
+      "revoked_at_ms, last_seen_ms, created_at_ms, endorsed_by_device_id, endorsement_sig, "
+      "endorsed_at_ms) VALUES (" +
       quote_str_unlocked(d.device_id) + "," + quote_str_unlocked(d.user_id) + "," +
       quote_str_unlocked(d.device_name) + "," +
       quote_blob(d.sign_ed25519_pub.data(), d.sign_ed25519_pub.size()) + "," +
       quote_blob(d.dh_x25519_pub.data(), d.dh_x25519_pub.size()) + ",NULL," +
-      std::to_string(d.last_seen_ms) + "," + std::to_string(d.created_at_ms) + ")";
+      std::to_string(d.last_seen_ms) + "," + std::to_string(d.created_at_ms) + "," +
+      quote_str_unlocked(d.endorsed_by_device_id) + "," + end_sig + "," +
+      std::to_string(d.endorsed_at_ms) + ")";
   return exec_unlocked(sql);
 }
 
@@ -777,11 +784,35 @@ StorageStatus MysqlTrackAStore::revoke_device(std::string_view device_id, int64_
                        " WHERE device_id=" + quote_str_unlocked(device_id));
 }
 
+StorageStatus MysqlTrackAStore::set_device_endorsement(std::string_view user_id,
+                                                       std::string_view target_device_id,
+                                                       std::string_view endorsed_by_device_id,
+                                                       std::span<const uint8_t> endorsement_sig,
+                                                       int64_t endorsed_at_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const std::string end_sig =
+      endorsement_sig.empty()
+          ? "NULL"
+          : quote_blob(endorsement_sig.data(), endorsement_sig.size());
+  const std::string sql =
+      "UPDATE devices SET endorsed_by_device_id=" + quote_str_unlocked(endorsed_by_device_id) +
+      ", endorsement_sig=" + end_sig + ", endorsed_at_ms=" + std::to_string(endorsed_at_ms) +
+      " WHERE user_id=" + quote_str_unlocked(user_id) +
+      " AND device_id=" + quote_str_unlocked(target_device_id) + " AND revoked_at_ms IS NULL";
+  auto st = exec_unlocked(sql);
+  if (!st.ok()) return st;
+  if (last_affected_rows_ == 0U) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "active target device not found");
+  }
+  return StorageStatus::success();
+}
+
 StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_active_devices(std::string_view user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ensure_connected_unlocked()) return StorageResult<std::vector<DeviceRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
-      "SELECT device_id, user_id, device_name, sign_ed25519_pub, dh_x25519_pub, last_seen_ms, created_at_ms "
+      "SELECT device_id, user_id, device_name, sign_ed25519_pub, dh_x25519_pub, last_seen_ms, "
+      "created_at_ms, endorsed_by_device_id, endorsement_sig, endorsed_at_ms "
       "FROM devices WHERE user_id=" + quote_str_unlocked(user_id) + " AND revoked_at_ms IS NULL";
   if (auto qst = query_unlocked(sql); !qst.ok()) {
     return StorageResult<std::vector<DeviceRecord>>::failure(qst.code, qst.message);
@@ -798,6 +829,11 @@ StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_active_devices(s
     d.dh_x25519_pub = field_fixed<32>(row, lens, 4);
     d.last_seen_ms = field_i64(row, 5);
     d.created_at_ms = field_i64(row, 6);
+    d.endorsed_by_device_id = field_str(row, lens, 7);
+    if (row[8] != nullptr && lens[8] > 0) {
+      d.endorsement_sig = field_blob(row, lens, 8);
+    }
+    d.endorsed_at_ms = field_i64(row, 9);
     out.push_back(std::move(d));
   }
   return StorageResult<std::vector<DeviceRecord>>::success(std::move(out));
@@ -808,8 +844,8 @@ StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_all_devices(std:
   if (!ensure_connected_unlocked()) return StorageResult<std::vector<DeviceRecord>>::failure(ProtocolErrorCode::InternalError, "not connected");
   const std::string sql =
       "SELECT device_id, user_id, device_name, sign_ed25519_pub, dh_x25519_pub, "
-      "revoked_at_ms, last_seen_ms, created_at_ms "
-      "FROM devices WHERE user_id=" + quote_str_unlocked(user_id);
+      "revoked_at_ms, last_seen_ms, created_at_ms, endorsed_by_device_id, endorsement_sig, "
+      "endorsed_at_ms FROM devices WHERE user_id=" + quote_str_unlocked(user_id);
   if (auto qst = query_unlocked(sql); !qst.ok()) {
     return StorageResult<std::vector<DeviceRecord>>::failure(qst.code, qst.message);
   }
@@ -828,6 +864,11 @@ StorageResult<std::vector<DeviceRecord>> MysqlTrackAStore::list_all_devices(std:
     }
     d.last_seen_ms = field_i64(row, 6);
     d.created_at_ms = field_i64(row, 7);
+    d.endorsed_by_device_id = field_str(row, lens, 8);
+    if (row[9] != nullptr && lens[9] > 0) {
+      d.endorsement_sig = field_blob(row, lens, 9);
+    }
+    d.endorsed_at_ms = field_i64(row, 10);
     out.push_back(std::move(d));
   }
   return StorageResult<std::vector<DeviceRecord>>::success(std::move(out));
@@ -2872,13 +2913,18 @@ StorageStatus MysqlTrackAStore::upsert_user_gpg_key(const UserGpgKeyRecord& key)
       key.revoked_at_ms.has_value() ? std::to_string(*key.revoked_at_ms) : "NULL";
   const std::string sql =
       "INSERT INTO user_gpg_keys (user_id, fingerprint, public_key_armored, status, "
-      "created_at_ms, retired_at_ms, revoked_at_ms) VALUES (" +
+      "created_at_ms, retired_at_ms, revoked_at_ms, handover_from_fingerprint, "
+      "handover_sig_armored) VALUES (" +
       quote_str_unlocked(key.user_id) + "," + quote_str_unlocked(key.fingerprint) + "," +
       quote_str_unlocked(key.public_key_armored) + "," + quote_str_unlocked(key.status) + "," +
-      std::to_string(key.created_at_ms) + "," + ret_sql + "," + rev_sql +
+      std::to_string(key.created_at_ms) + "," + ret_sql + "," + rev_sql + "," +
+      quote_str_unlocked(key.handover_from_fingerprint) + "," +
+      quote_str_unlocked(key.handover_sig_armored) +
       ") ON DUPLICATE KEY UPDATE public_key_armored=VALUES(public_key_armored), "
       "status=VALUES(status), retired_at_ms=VALUES(retired_at_ms), "
-      "revoked_at_ms=VALUES(revoked_at_ms)";
+      "revoked_at_ms=VALUES(revoked_at_ms), "
+      "handover_from_fingerprint=VALUES(handover_from_fingerprint), "
+      "handover_sig_armored=VALUES(handover_sig_armored)";
   return exec_unlocked(sql);
 }
 
@@ -2891,7 +2937,8 @@ StorageResult<std::vector<UserGpgKeyRecord>> MysqlTrackAStore::list_user_gpg_key
   }
   const std::string sql =
       "SELECT user_id, fingerprint, public_key_armored, status, created_at_ms, "
-      "retired_at_ms, revoked_at_ms FROM user_gpg_keys WHERE user_id=" +
+      "retired_at_ms, revoked_at_ms, handover_from_fingerprint, handover_sig_armored "
+      "FROM user_gpg_keys WHERE user_id=" +
       quote_str_unlocked(user_id) + " ORDER BY created_at_ms DESC, fingerprint ASC";
   if (auto qst = query_unlocked(sql); !qst.ok()) {
     return StorageResult<std::vector<UserGpgKeyRecord>>::failure(qst.code, qst.message);
@@ -2908,6 +2955,8 @@ StorageResult<std::vector<UserGpgKeyRecord>> MysqlTrackAStore::list_user_gpg_key
     rec.created_at_ms = field_i64(row, 4);
     if (row[5] != nullptr) rec.retired_at_ms = field_i64(row, 5);
     if (row[6] != nullptr) rec.revoked_at_ms = field_i64(row, 6);
+    rec.handover_from_fingerprint = field_str(row, lens, 7);
+    rec.handover_sig_armored = field_str(row, lens, 8);
     out.push_back(std::move(rec));
   }
   return StorageResult<std::vector<UserGpgKeyRecord>>::success(std::move(out));
@@ -2923,7 +2972,8 @@ StorageResult<UserGpgKeyRecord> MysqlTrackAStore::find_user_gpg_key(
   }
   const std::string sql =
       "SELECT user_id, fingerprint, public_key_armored, status, created_at_ms, "
-      "retired_at_ms, revoked_at_ms FROM user_gpg_keys WHERE user_id=" +
+      "retired_at_ms, revoked_at_ms, handover_from_fingerprint, handover_sig_armored "
+      "FROM user_gpg_keys WHERE user_id=" +
       quote_str_unlocked(user_id) + " AND fingerprint=" + quote_str_unlocked(fingerprint);
   if (auto qst = query_unlocked(sql); !qst.ok()) {
     return StorageResult<UserGpgKeyRecord>::failure(qst.code, qst.message);
@@ -2943,6 +2993,8 @@ StorageResult<UserGpgKeyRecord> MysqlTrackAStore::find_user_gpg_key(
   rec.created_at_ms = field_i64(row, 4);
   if (row[5] != nullptr) rec.retired_at_ms = field_i64(row, 5);
   if (row[6] != nullptr) rec.revoked_at_ms = field_i64(row, 6);
+  rec.handover_from_fingerprint = field_str(row, lens, 7);
+  rec.handover_sig_armored = field_str(row, lens, 8);
   return StorageResult<UserGpgKeyRecord>::success(std::move(rec));
 }
 

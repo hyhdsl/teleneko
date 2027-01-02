@@ -163,6 +163,14 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
             ProtocolErrorCode::DeviceRevoked, "sender device is revoked or not registered");
       }
     } else {
+      // KEY-2: Once a user has enrolled any device, forbid falling back to the legacy
+      // user-level `identity_ed25519_pub` field so revoked/ghost devices cannot bypass device auth.
+      const auto all_devs = store_.list_all_devices(msg.sender_id);
+      if (all_devs.ok() && !all_devs.value->empty()) {
+        return storage::StorageResult<uint64_t>::failure(
+            ProtocolErrorCode::DeviceRevoked,
+            "registered user with enrolled devices must sign with an active device_id");
+      }
       signer_pub = user.value->identity_ed25519_pub;
     }
   } else if (parsed_sender->is_guest()) {

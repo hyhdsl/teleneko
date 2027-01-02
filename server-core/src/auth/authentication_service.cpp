@@ -697,7 +697,8 @@ AuthenticationService::commit_gpg_key_bind(std::string_view user_id,
                                            std::string_view declared_fingerprint,
                                            std::string_view public_key_armored,
                                            std::string_view pop_armored_signature,
-                                           int64_t now_ms) {
+                                           int64_t now_ms,
+                                           std::string_view old_key_handover_signature) {
   const auto user_res = store_.find_user_by_id(user_id);
   if (!user_res.ok() || user_res.value->status != "active") {
     return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
@@ -768,6 +769,38 @@ AuthenticationService::commit_gpg_key_bind(std::string_view user_id,
         ProtocolErrorCode::Forbidden, "cannot re-bind a previously revoked GPG key fingerprint");
   }
 
+  // Optional old-GPG-key handover proof verification (GPG-4): if provided, verify that the
+  // currently active GPG key signed canonical_gpg_handover_text(user_id, old_fpr, norm_fpr).
+  std::string verified_handover_from;
+  std::string verified_handover_sig;
+  if (!old_key_handover_signature.empty()) {
+    const auto prior_keys = store_.list_user_gpg_keys(user_id);
+    std::optional<storage::UserGpgKeyRecord> active_prior;
+    if (prior_keys.ok()) {
+      for (const auto& k : *prior_keys.value) {
+        if (k.status == "active" && k.fingerprint != norm_fpr) {
+          active_prior = k;
+          break;
+        }
+      }
+    }
+    if (!active_prior.has_value()) {
+      return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+          ProtocolErrorCode::InvalidSignature,
+          "old_key_handover_signature provided but no prior active GPG key exists");
+    }
+    const auto ho_ver = shared::crypto::GpgDetachedSigner::verify_gpg_key_handover(
+        user_id, active_prior->fingerprint, active_prior->public_key_armored, norm_fpr,
+        old_key_handover_signature);
+    if (!ho_ver.valid) {
+      return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+          ProtocolErrorCode::InvalidSignature,
+          "old GPG key handover signature verification failed");
+    }
+    verified_handover_from = active_prior->fingerprint;
+    verified_handover_sig = std::string(old_key_handover_signature);
+  }
+
   // Retire any previously active key so historical messages signed by it remain verifiable.
   if (auto st = store_.retire_active_user_gpg_keys(user_id, now_ms); !st.ok()) {
     return storage::StorageResult<storage::UserGpgKeyRecord>::failure(st.code, st.message);
@@ -779,6 +812,8 @@ AuthenticationService::commit_gpg_key_bind(std::string_view user_id,
   rec.public_key_armored = std::string(public_key_armored);
   rec.status = "active";
   rec.created_at_ms = now_ms;
+  rec.handover_from_fingerprint = std::move(verified_handover_from);
+  rec.handover_sig_armored = std::move(verified_handover_sig);
   if (auto st = store_.upsert_user_gpg_key(rec); !st.ok()) {
     return storage::StorageResult<storage::UserGpgKeyRecord>::failure(st.code, st.message);
   }
@@ -796,6 +831,45 @@ AuthenticationService::commit_gpg_key_bind(std::string_view user_id,
     pending_gpg_challenges_.erase(std::string(user_id));
   }
   return storage::StorageResult<storage::UserGpgKeyRecord>::success(std::move(rec));
+}
+
+storage::StorageStatus AuthenticationService::endorse_own_device(
+    std::string_view user_id,
+    std::string_view endorser_device_id,
+    std::string_view target_device_id,
+    std::span<const uint8_t> endorsement_sig,
+    int64_t endorsed_at_ms) {
+  if (endorser_device_id.empty() || target_device_id.empty() ||
+      endorser_device_id == target_device_id ||
+      endorsement_sig.size() != shared::crypto::Ed25519KeyPair::kSignatureBytes) {
+    return storage::StorageStatus::error(
+        ProtocolErrorCode::InvalidSignature, "invalid device endorsement arguments");
+  }
+  const auto devs_res = store_.list_active_devices(user_id);
+  if (!devs_res.ok()) {
+    return devs_res.status;
+  }
+  const storage::DeviceRecord* endorser = nullptr;
+  const storage::DeviceRecord* target = nullptr;
+  for (const auto& d : *devs_res.value) {
+    if (d.device_id == endorser_device_id) endorser = &d;
+    if (d.device_id == target_device_id) target = &d;
+  }
+  if (endorser == nullptr || target == nullptr) {
+    return storage::StorageStatus::error(
+        ProtocolErrorCode::NotFound,
+        "endorser and target must both be active devices belonging to the caller");
+  }
+  const auto preimage = shared::crypto::canonical_device_endorsement_payload(
+      user_id, endorser_device_id, target_device_id, target->sign_ed25519_pub,
+      target->dh_x25519_pub, endorsed_at_ms);
+  if (!shared::crypto::ed25519_verify(preimage, endorsement_sig, endorser->sign_ed25519_pub)) {
+    return storage::StorageStatus::error(
+        ProtocolErrorCode::InvalidSignature,
+        "device endorsement Ed25519 signature verification failed");
+  }
+  return store_.set_device_endorsement(
+      user_id, target_device_id, endorser_device_id, endorsement_sig, endorsed_at_ms);
 }
 
 storage::StorageStatus AuthenticationService::revoke_gpg_key(std::string_view user_id,

@@ -7,11 +7,14 @@
 
 #include <sodium.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <unordered_set>
 
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -103,6 +106,26 @@ bool read_fixed32(std::span<const uint8_t> in, size_t& pos, std::array<uint8_t, 
   return true;
 }
 
+bool read_fixed64(std::span<const uint8_t> in, size_t& pos, std::array<uint8_t, 64>& out) noexcept {
+  if (pos + 64U > in.size()) return false;
+  std::memcpy(out.data(), in.data() + pos, 64U);
+  pos += 64U;
+  return true;
+}
+
+bool is_valid_hex_string(std::string_view s, size_t expected_len) noexcept {
+  if (s.size() != expected_len) return false;
+  for (char c : s) {
+    const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    if (!ok) return false;
+  }
+  return true;
+}
+
+bool is_valid_gpg_fingerprint_hex(std::string_view s) noexcept {
+  return is_valid_hex_string(s, 40U) || is_valid_hex_string(s, 64U);
+}
+
 std::vector<uint8_t> build_aad(std::span<const uint8_t> salt) {
   static constexpr std::string_view kPrefix = "teleneko.v1.local_vault|";
   std::vector<uint8_t> aad;
@@ -173,6 +196,62 @@ std::vector<uint8_t> serialize_plaintext(const LocalVaultData& data) {
       buf.insert(buf.end(), pk.sign_ed25519_pub.begin(), pk.sign_ed25519_pub.end());
     }
   }
+  // Optional backward-compatible EXT3 trailer for consolidated Batch 4 security pins:
+  // AuditPolicyConfig (DB-1), Merkle checkpoints (DB-2), GPG TOFU (GPG-4),
+  // trusted peer devices (KEY-2), and multi-SPKI TLS pins (KEY-6).
+  if (data.pinned_audit_policy.has_value() || !data.pinned_merkle_checkpoints.empty() ||
+      !data.pinned_gpg_keys.empty() || !data.trusted_peer_devices.empty() ||
+      !data.pinned_server_spki_sha256s.empty()) {
+    static constexpr std::array<uint8_t, 4> kExt3Magic = {'E', 'X', 'T', '3'};
+    buf.insert(buf.end(), kExt3Magic.begin(), kExt3Magic.end());
+    // 1. Pinned AuditPolicyConfig (DB-1)
+    if (data.pinned_audit_policy.has_value()) {
+      buf.push_back(1U);
+      write_u32_be(buf, data.pinned_audit_policy->audit_key_version);
+      write_str(buf, data.pinned_audit_policy->mode);
+      write_u32_be(buf, static_cast<uint32_t>(data.pinned_audit_policy->auditors.size()));
+      for (const auto& aud : data.pinned_audit_policy->auditors) {
+        write_str(buf, aud.auditor_id);
+        buf.insert(buf.end(), aud.tak_x25519_pub.begin(), aud.tak_x25519_pub.end());
+      }
+    } else {
+      buf.push_back(0U);
+    }
+    // 2. Pinned Merkle Checkpoints (DB-2)
+    write_u32_be(buf, static_cast<uint32_t>(data.pinned_merkle_checkpoints.size()));
+    for (const auto& ckpt : data.pinned_merkle_checkpoints) {
+      write_str(buf, ckpt.chat_id);
+      write_u64_be(buf, ckpt.checkpoint_seq);
+      write_u64_be(buf, ckpt.epoch);
+      write_u64_be(buf, ckpt.range_start_seq);
+      write_u64_be(buf, ckpt.range_end_seq);
+      buf.insert(buf.end(), ckpt.prev_checkpoint_hash.begin(), ckpt.prev_checkpoint_hash.end());
+      buf.insert(buf.end(), ckpt.merkle_root.begin(), ckpt.merkle_root.end());
+      buf.insert(buf.end(), ckpt.checkpoint_hash.begin(), ckpt.checkpoint_hash.end());
+      buf.insert(buf.end(), ckpt.server_sig.begin(), ckpt.server_sig.end());
+      write_u64_be(buf, static_cast<uint64_t>(ckpt.created_at_ms));
+    }
+    // 3. Pinned Peer GPG Fingerprints (GPG-4)
+    write_u32_be(buf, static_cast<uint32_t>(data.pinned_gpg_keys.size()));
+    for (const auto& gpg : data.pinned_gpg_keys) {
+      write_str(buf, gpg.user_id);
+      write_str(buf, gpg.fingerprint);
+      write_u64_be(buf, static_cast<uint64_t>(gpg.pinned_at_ms));
+    }
+    // 4. Trusted Peer Active Devices (KEY-2)
+    write_u32_be(buf, static_cast<uint32_t>(data.trusted_peer_devices.size()));
+    for (const auto& dev : data.trusted_peer_devices) {
+      write_str(buf, dev.user_id);
+      write_str(buf, dev.device_id);
+      buf.insert(buf.end(), dev.sign_ed25519_pub.begin(), dev.sign_ed25519_pub.end());
+      buf.insert(buf.end(), dev.dh_x25519_pub.begin(), dev.dh_x25519_pub.end());
+    }
+    // 5. Multi-SPKI TLS Pin Set (KEY-6)
+    write_u32_be(buf, static_cast<uint32_t>(data.pinned_server_spki_sha256s.size()));
+    for (const auto& pin : data.pinned_server_spki_sha256s) {
+      write_str(buf, pin);
+    }
+  }
   return buf;
 }
 
@@ -203,6 +282,7 @@ std::optional<LocalVaultData> deserialize_plaintext(std::span<const uint8_t> in)
   if (pos < in.size()) {
     static constexpr std::array<uint8_t, 4> kExt1Magic = {'E', 'X', 'T', '1'};
     static constexpr std::array<uint8_t, 4> kExt2Magic = {'E', 'X', 'T', '2'};
+    static constexpr std::array<uint8_t, 4> kExt3Magic = {'E', 'X', 'T', '3'};
     if (pos + 4U <= in.size() &&
         std::equal(kExt1Magic.begin(), kExt1Magic.end(),
                    in.begin() + static_cast<std::ptrdiff_t>(pos))) {
@@ -233,12 +313,9 @@ std::optional<LocalVaultData> deserialize_plaintext(std::span<const uint8_t> in)
         data.historical_epoch_keys.push_back(std::move(hk));
       }
     }
-    if (pos < in.size()) {
-      if (pos + 4U > in.size() ||
-          !std::equal(kExt2Magic.begin(), kExt2Magic.end(),
-                      in.begin() + static_cast<std::ptrdiff_t>(pos))) {
-        return std::nullopt;
-      }
+    if (pos + 4U <= in.size() &&
+        std::equal(kExt2Magic.begin(), kExt2Magic.end(),
+                   in.begin() + static_cast<std::ptrdiff_t>(pos))) {
       pos += 4U;
       if (!read_str(in, pos, data.pinned_server_spki_sha256, 128U)) {
         return std::nullopt;
@@ -257,6 +334,101 @@ std::optional<LocalVaultData> deserialize_plaintext(std::span<const uint8_t> in)
         data.pinned_device_keys.push_back(std::move(pk));
       }
     }
+    if (pos < in.size()) {
+      if (pos + 4U > in.size() ||
+          !std::equal(kExt3Magic.begin(), kExt3Magic.end(),
+                      in.begin() + static_cast<std::ptrdiff_t>(pos))) {
+        return std::nullopt;
+      }
+      pos += 4U;
+      if (pos >= in.size()) return std::nullopt;
+      const uint8_t has_audit_policy = in[pos++];
+      if (has_audit_policy == 1U) {
+        VaultPinnedAuditPolicy pol;
+        uint32_t aud_count = 0;
+        if (!read_u32_be(in, pos, pol.audit_key_version) || !read_str(in, pos, pol.mode, 32U) ||
+            !read_u32_be(in, pos, aud_count) || aud_count > 64U) {
+          return std::nullopt;
+        }
+        pol.auditors.reserve(aud_count);
+        for (uint32_t i = 0; i < aud_count; ++i) {
+          VaultPinnedAuditorKey aud;
+          if (!read_str(in, pos, aud.auditor_id, 128U) ||
+              !read_fixed32(in, pos, aud.tak_x25519_pub)) {
+            return std::nullopt;
+          }
+          pol.auditors.push_back(std::move(aud));
+        }
+        data.pinned_audit_policy = std::move(pol);
+      } else if (has_audit_policy != 0U) {
+        return std::nullopt;
+      }
+
+      uint32_t ckpt_count = 0;
+      if (!read_u32_be(in, pos, ckpt_count) || ckpt_count > 100000U) {
+        return std::nullopt;
+      }
+      data.pinned_merkle_checkpoints.reserve(ckpt_count);
+      for (uint32_t i = 0; i < ckpt_count; ++i) {
+        VaultPinnedMerkleCheckpoint ckpt;
+        uint64_t created_raw = 0;
+        if (!read_str(in, pos, ckpt.chat_id) || !read_u64_be(in, pos, ckpt.checkpoint_seq) ||
+            !read_u64_be(in, pos, ckpt.epoch) || !read_u64_be(in, pos, ckpt.range_start_seq) ||
+            !read_u64_be(in, pos, ckpt.range_end_seq) ||
+            !read_fixed32(in, pos, ckpt.prev_checkpoint_hash) ||
+            !read_fixed32(in, pos, ckpt.merkle_root) ||
+            !read_fixed32(in, pos, ckpt.checkpoint_hash) ||
+            !read_fixed64(in, pos, ckpt.server_sig) || !read_u64_be(in, pos, created_raw)) {
+          return std::nullopt;
+        }
+        ckpt.created_at_ms = static_cast<int64_t>(created_raw);
+        data.pinned_merkle_checkpoints.push_back(std::move(ckpt));
+      }
+
+      uint32_t gpg_count = 0;
+      if (!read_u32_be(in, pos, gpg_count) || gpg_count > 100000U) {
+        return std::nullopt;
+      }
+      data.pinned_gpg_keys.reserve(gpg_count);
+      for (uint32_t i = 0; i < gpg_count; ++i) {
+        VaultPinnedGpgKey gpg;
+        uint64_t pinned_raw = 0;
+        if (!read_str(in, pos, gpg.user_id) || !read_str(in, pos, gpg.fingerprint, 128U) ||
+            !read_u64_be(in, pos, pinned_raw)) {
+          return std::nullopt;
+        }
+        gpg.pinned_at_ms = static_cast<int64_t>(pinned_raw);
+        data.pinned_gpg_keys.push_back(std::move(gpg));
+      }
+
+      uint32_t peer_dev_count = 0;
+      if (!read_u32_be(in, pos, peer_dev_count) || peer_dev_count > 100000U) {
+        return std::nullopt;
+      }
+      data.trusted_peer_devices.reserve(peer_dev_count);
+      for (uint32_t i = 0; i < peer_dev_count; ++i) {
+        VaultTrustedPeerDevice dev;
+        if (!read_str(in, pos, dev.user_id) || !read_str(in, pos, dev.device_id) ||
+            !read_fixed32(in, pos, dev.sign_ed25519_pub) ||
+            !read_fixed32(in, pos, dev.dh_x25519_pub)) {
+          return std::nullopt;
+        }
+        data.trusted_peer_devices.push_back(std::move(dev));
+      }
+
+      uint32_t spki_count = 0;
+      if (!read_u32_be(in, pos, spki_count) || spki_count > 32U) {
+        return std::nullopt;
+      }
+      data.pinned_server_spki_sha256s.reserve(spki_count);
+      for (uint32_t i = 0; i < spki_count; ++i) {
+        std::string pin;
+        if (!read_str(in, pos, pin, 128U)) {
+          return std::nullopt;
+        }
+        data.pinned_server_spki_sha256s.push_back(std::move(pin));
+      }
+    }
   }
   if (pos != in.size()) {
     return std::nullopt;
@@ -265,6 +437,27 @@ std::optional<LocalVaultData> deserialize_plaintext(std::span<const uint8_t> in)
 }
 
 }  // namespace
+
+std::vector<std::string> LocalVaultData::effective_pinned_spki_sha256s() const {
+  std::vector<std::string> out;
+  std::unordered_set<std::string> seen;
+  auto push_unique = [&](const std::string& raw) {
+    if (raw.empty()) return;
+    std::string lower;
+    lower.reserve(raw.size());
+    for (char c : raw) {
+      lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (seen.insert(lower).second) {
+      out.push_back(std::move(lower));
+    }
+  };
+  push_unique(pinned_server_spki_sha256);
+  for (const auto& pin : pinned_server_spki_sha256s) {
+    push_unique(pin);
+  }
+  return out;
+}
 
 bool EncryptedLocalVault::validate(const LocalVaultData& data, std::string* error_out) noexcept {
   if (!data.user_id.empty() &&
@@ -297,15 +490,47 @@ bool EncryptedLocalVault::validate(const LocalVaultData& data, std::string* erro
       return set_err(error_out, "vault pinned_device_keys must carry valid u_<uuidv7> and d_<uuidv7> IDs");
     }
   }
-  if (!data.pinned_server_spki_sha256.empty()) {
-    if (data.pinned_server_spki_sha256.size() != 64U) {
-      return set_err(error_out, "vault pinned_server_spki_sha256 must be 64 hex chars");
+  if (!data.pinned_server_spki_sha256.empty() &&
+      !is_valid_hex_string(data.pinned_server_spki_sha256, 64U)) {
+    return set_err(error_out, "vault pinned_server_spki_sha256 must be 64 valid hex chars");
+  }
+  for (const auto& pin : data.pinned_server_spki_sha256s) {
+    if (!is_valid_hex_string(pin, 64U)) {
+      return set_err(error_out, "vault pinned_server_spki_sha256s entries must be 64 valid hex chars");
     }
-    for (char c : data.pinned_server_spki_sha256) {
-      const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-      if (!is_hex) {
-        return set_err(error_out, "vault pinned_server_spki_sha256 must be valid hex");
+  }
+  if (data.pinned_audit_policy.has_value()) {
+    const auto& pol = *data.pinned_audit_policy;
+    const bool valid_mode =
+        (pol.mode == "single" || pol.mode == "any_of_n" || pol.mode == "all_of_n");
+    if (!valid_mode || pol.auditors.empty() || (pol.mode == "single" && pol.auditors.size() != 1U)) {
+      return set_err(error_out, "vault pinned_audit_policy has invalid mode or auditor list");
+    }
+    for (const auto& aud : pol.auditors) {
+      if (aud.auditor_id.empty()) {
+        return set_err(error_out, "vault pinned_audit_policy auditor_id cannot be empty");
       }
+    }
+  }
+  for (const auto& ckpt : data.pinned_merkle_checkpoints) {
+    // Structural Track B isolation: reject any non-Track-A chat identifier (especially s_*).
+    if (!PrefixedUuidV7::parse_expecting(ckpt.chat_id, EntityPrefix::ChatA).has_value()) {
+      return set_err(error_out,
+                     "vault pinned_merkle_checkpoints must contain only valid c_<uuidv7> IDs");
+    }
+  }
+  for (const auto& gpg : data.pinned_gpg_keys) {
+    if (!PrefixedUuidV7::parse_expecting(gpg.user_id, EntityPrefix::User).has_value() ||
+        !is_valid_gpg_fingerprint_hex(gpg.fingerprint)) {
+      return set_err(error_out,
+                     "vault pinned_gpg_keys must carry valid u_<uuidv7> and 40/64-hex fingerprint");
+    }
+  }
+  for (const auto& dev : data.trusted_peer_devices) {
+    if (!PrefixedUuidV7::parse_expecting(dev.user_id, EntityPrefix::User).has_value() ||
+        !PrefixedUuidV7::parse_expecting(dev.device_id, EntityPrefix::Device).has_value()) {
+      return set_err(error_out,
+                     "vault trusted_peer_devices must carry valid u_<uuidv7> and d_<uuidv7> IDs");
     }
   }
   return true;

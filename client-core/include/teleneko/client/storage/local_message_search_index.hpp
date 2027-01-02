@@ -132,9 +132,19 @@ class LocalMessageSearchIndex {
   std::vector<std::pair<std::string, std::string>> export_drafts() const;
 
   /**
-   * @brief Clears all cached messages for one chat.
+   * @brief Clears all cached messages for one chat (preserves unsent draft).
    */
   void clear_chat(std::string_view chat_id);
+
+  /**
+   * @brief Immediately purges BOTH cached messages AND unsent draft for one chat (`BD-9`).
+   */
+  void purge_chat(std::string_view chat_id);
+
+  /**
+   * @brief Returns the number of cached messages currently stored for @p chat_id.
+   */
+  size_t count_chat_messages(std::string_view chat_id) const;
 
   /**
    * @brief Clears all cached messages and drafts.

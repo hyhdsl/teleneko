@@ -273,10 +273,11 @@ void AsyncClientSession::begin_connect() {
                       handle_transport_error("TLS 1.3 handshake failed: " + hs_ec.message());
                       return;
                     }
-                    if (!cfg_.tls.pinned_server_spki_sha256.empty()) {
+                    const auto effective_pins = cfg_.tls.effective_pinned_spki_sha256s();
+                    if (!effective_pins.empty()) {
                       std::string pin_err;
-                      if (!network::verify_peer_spki_sha256(
-                              s->native_handle(), cfg_.tls.pinned_server_spki_sha256, &pin_err)) {
+                      if (!network::verify_peer_spki_sha256_any(
+                              s->native_handle(), effective_pins, &pin_err)) {
                         handle_transport_error(pin_err);
                         return;
                       }

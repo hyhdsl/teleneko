@@ -1275,6 +1275,18 @@ TlsFrameGateway::TlsFrameGateway(asio::io_context& io_ctx,
           target->enqueue_push(FrameTrack::TrackA, msg_type, 0, payload);
         }
       });
+  router_.set_control_device_push_callback(
+      [reg](std::string_view user_id,
+            std::string_view target_device_id,
+            FrameMsgType msg_type,
+            std::vector<uint8_t> payload) -> bool {
+        const auto targets = reg->collect_for_device(user_id, target_device_id);
+        if (targets.empty()) return false;
+        for (const auto& target : targets) {
+          target->enqueue_push(FrameTrack::Control, msg_type, 0, payload);
+        }
+        return true;
+      });
 }
 
 void TlsFrameGateway::start() {

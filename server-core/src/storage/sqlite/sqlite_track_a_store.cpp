@@ -744,7 +744,8 @@ StorageStatus SqliteTrackAStore::register_device(const DeviceRecord& d) {
   StmtGuard g;
   const char* sql =
       "INSERT INTO devices (device_id, user_id, device_name, sign_ed25519_pub, dh_x25519_pub, "
-      "revoked_at_ms, last_seen_ms, created_at_ms) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)";
+      "revoked_at_ms, last_seen_ms, created_at_ms, endorsed_by_device_id, endorsement_sig, "
+      "endorsed_at_ms) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -755,6 +756,9 @@ StorageStatus SqliteTrackAStore::register_device(const DeviceRecord& d) {
   bind_blob(g.stmt, 5, d.dh_x25519_pub.data(), d.dh_x25519_pub.size());
   sqlite3_bind_int64(g.stmt, 6, d.last_seen_ms);
   sqlite3_bind_int64(g.stmt, 7, d.created_at_ms);
+  bind_text(g.stmt, 8, d.endorsed_by_device_id);
+  bind_blob(g.stmt, 9, d.endorsement_sig.data(), d.endorsement_sig.size());
+  sqlite3_bind_int64(g.stmt, 10, d.endorsed_at_ms);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -776,12 +780,40 @@ StorageStatus SqliteTrackAStore::revoke_device(std::string_view device_id, int64
   return StorageStatus::success();
 }
 
+StorageStatus SqliteTrackAStore::set_device_endorsement(std::string_view user_id,
+                                                        std::string_view target_device_id,
+                                                        std::string_view endorsed_by_device_id,
+                                                        std::span<const uint8_t> endorsement_sig,
+                                                        int64_t endorsed_at_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  StmtGuard g;
+  const char* sql =
+      "UPDATE devices SET endorsed_by_device_id = ?, endorsement_sig = ?, endorsed_at_ms = ? "
+      "WHERE user_id = ? AND device_id = ? AND revoked_at_ms IS NULL";
+  if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  bind_text(g.stmt, 1, endorsed_by_device_id);
+  bind_blob(g.stmt, 2, endorsement_sig.data(), endorsement_sig.size());
+  sqlite3_bind_int64(g.stmt, 3, endorsed_at_ms);
+  bind_text(g.stmt, 4, user_id);
+  bind_text(g.stmt, 5, target_device_id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
+    return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) {
+    return StorageStatus::error(ProtocolErrorCode::NotFound, "active target device not found");
+  }
+  return StorageStatus::success();
+}
+
 StorageResult<std::vector<DeviceRecord>> SqliteTrackAStore::list_active_devices(
     std::string_view user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
   const char* sql =
-      "SELECT device_id, user_id, device_name, sign_ed25519_pub, dh_x25519_pub, last_seen_ms, created_at_ms "
+      "SELECT device_id, user_id, device_name, sign_ed25519_pub, dh_x25519_pub, last_seen_ms, "
+      "created_at_ms, endorsed_by_device_id, endorsement_sig, endorsed_at_ms "
       "FROM devices WHERE user_id = ? AND revoked_at_ms IS NULL";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<std::vector<DeviceRecord>>::failure(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -797,6 +829,9 @@ StorageResult<std::vector<DeviceRecord>> SqliteTrackAStore::list_active_devices(
     d.dh_x25519_pub = col_fixed_blob<32>(g.stmt, 4);
     d.last_seen_ms = sqlite3_column_int64(g.stmt, 5);
     d.created_at_ms = sqlite3_column_int64(g.stmt, 6);
+    d.endorsed_by_device_id = col_text(g.stmt, 7);
+    d.endorsement_sig = col_blob(g.stmt, 8);
+    d.endorsed_at_ms = sqlite3_column_int64(g.stmt, 9);
     out.push_back(std::move(d));
   }
   return StorageResult<std::vector<DeviceRecord>>::success(std::move(out));
@@ -808,8 +843,8 @@ StorageResult<std::vector<DeviceRecord>> SqliteTrackAStore::list_all_devices(
   StmtGuard g;
   const char* sql =
       "SELECT device_id, user_id, device_name, sign_ed25519_pub, dh_x25519_pub, "
-      "revoked_at_ms, last_seen_ms, created_at_ms "
-      "FROM devices WHERE user_id = ?";
+      "revoked_at_ms, last_seen_ms, created_at_ms, endorsed_by_device_id, endorsement_sig, "
+      "endorsed_at_ms FROM devices WHERE user_id = ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<std::vector<DeviceRecord>>::failure(
         ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -828,6 +863,9 @@ StorageResult<std::vector<DeviceRecord>> SqliteTrackAStore::list_all_devices(
     }
     d.last_seen_ms = sqlite3_column_int64(g.stmt, 6);
     d.created_at_ms = sqlite3_column_int64(g.stmt, 7);
+    d.endorsed_by_device_id = col_text(g.stmt, 8);
+    d.endorsement_sig = col_blob(g.stmt, 9);
+    d.endorsed_at_ms = sqlite3_column_int64(g.stmt, 10);
     out.push_back(std::move(d));
   }
   return StorageResult<std::vector<DeviceRecord>>::success(std::move(out));
@@ -3558,10 +3596,13 @@ StorageStatus SqliteTrackAStore::upsert_user_gpg_key(const UserGpgKeyRecord& key
   StmtGuard g;
   const char* sql =
       "INSERT INTO user_gpg_keys (user_id, fingerprint, public_key_armored, status, "
-      "created_at_ms, retired_at_ms, revoked_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?) "
+      "created_at_ms, retired_at_ms, revoked_at_ms, handover_from_fingerprint, "
+      "handover_sig_armored) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
       "ON CONFLICT(user_id, fingerprint) DO UPDATE SET "
       "public_key_armored = excluded.public_key_armored, status = excluded.status, "
-      "retired_at_ms = excluded.retired_at_ms, revoked_at_ms = excluded.revoked_at_ms";
+      "retired_at_ms = excluded.retired_at_ms, revoked_at_ms = excluded.revoked_at_ms, "
+      "handover_from_fingerprint = excluded.handover_from_fingerprint, "
+      "handover_sig_armored = excluded.handover_sig_armored";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -3580,6 +3621,8 @@ StorageStatus SqliteTrackAStore::upsert_user_gpg_key(const UserGpgKeyRecord& key
   } else {
     sqlite3_bind_null(g.stmt, 7);
   }
+  bind_text(g.stmt, 8, key.handover_from_fingerprint);
+  bind_text(g.stmt, 9, key.handover_sig_armored);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
   }
@@ -3592,8 +3635,8 @@ StorageResult<std::vector<UserGpgKeyRecord>> SqliteTrackAStore::list_user_gpg_ke
   StmtGuard g;
   const char* sql =
       "SELECT user_id, fingerprint, public_key_armored, status, created_at_ms, "
-      "retired_at_ms, revoked_at_ms FROM user_gpg_keys "
-      "WHERE user_id = ? ORDER BY created_at_ms DESC, fingerprint ASC";
+      "retired_at_ms, revoked_at_ms, handover_from_fingerprint, handover_sig_armored "
+      "FROM user_gpg_keys WHERE user_id = ? ORDER BY created_at_ms DESC, fingerprint ASC";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<std::vector<UserGpgKeyRecord>>::failure(
         ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -3613,6 +3656,8 @@ StorageResult<std::vector<UserGpgKeyRecord>> SqliteTrackAStore::list_user_gpg_ke
     if (sqlite3_column_type(g.stmt, 6) != SQLITE_NULL) {
       rec.revoked_at_ms = sqlite3_column_int64(g.stmt, 6);
     }
+    rec.handover_from_fingerprint = col_text(g.stmt, 7);
+    rec.handover_sig_armored = col_text(g.stmt, 8);
     out.push_back(std::move(rec));
   }
   return StorageResult<std::vector<UserGpgKeyRecord>>::success(std::move(out));
@@ -3625,8 +3670,8 @@ StorageResult<UserGpgKeyRecord> SqliteTrackAStore::find_user_gpg_key(
   StmtGuard g;
   const char* sql =
       "SELECT user_id, fingerprint, public_key_armored, status, created_at_ms, "
-      "retired_at_ms, revoked_at_ms FROM user_gpg_keys "
-      "WHERE user_id = ? AND fingerprint = ?";
+      "retired_at_ms, revoked_at_ms, handover_from_fingerprint, handover_sig_armored "
+      "FROM user_gpg_keys WHERE user_id = ? AND fingerprint = ?";
   if (sqlite3_prepare_v2(db_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return StorageResult<UserGpgKeyRecord>::failure(
         ProtocolErrorCode::InternalError, sqlite3_errmsg(db_));
@@ -3649,6 +3694,8 @@ StorageResult<UserGpgKeyRecord> SqliteTrackAStore::find_user_gpg_key(
   if (sqlite3_column_type(g.stmt, 6) != SQLITE_NULL) {
     rec.revoked_at_ms = sqlite3_column_int64(g.stmt, 6);
   }
+  rec.handover_from_fingerprint = col_text(g.stmt, 7);
+  rec.handover_sig_armored = col_text(g.stmt, 8);
   return StorageResult<UserGpgKeyRecord>::success(std::move(rec));
 }
 

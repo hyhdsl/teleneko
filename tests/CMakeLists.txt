@@ -212,6 +212,21 @@ if(TELENEKO_BUILD_SERVER AND TARGET teleneko_server_core)
           teleneko_project_options
       )
       gtest_discover_tests(teleneko_batch3_totp_gpg_session_crypto_tests)
+
+      add_executable(teleneko_batch4_vault_ext3_pinning_sync_tests
+        server/batch4_vault_ext3_pinning_sync_tests.cpp
+      )
+      target_compile_definitions(teleneko_batch4_vault_ext3_pinning_sync_tests PRIVATE
+        TELENEKO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+      )
+      target_link_libraries(teleneko_batch4_vault_ext3_pinning_sync_tests
+        PRIVATE
+          teleneko_server_core
+          teleneko_client_core
+          GTest::gtest_main
+          teleneko_project_options
+      )
+      gtest_discover_tests(teleneko_batch4_vault_ext3_pinning_sync_tests)
     endif()
   endif()
 endif()

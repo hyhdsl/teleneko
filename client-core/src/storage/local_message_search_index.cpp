@@ -295,6 +295,19 @@ void LocalMessageSearchIndex::clear_chat(std::string_view chat_id) {
   chats_.erase(std::string(chat_id));
 }
 
+void LocalMessageSearchIndex::purge_chat(std::string_view chat_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const std::string cid(chat_id);
+  chats_.erase(cid);
+  drafts_.erase(cid);
+}
+
+size_t LocalMessageSearchIndex::count_chat_messages(std::string_view chat_id) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto it = chats_.find(std::string(chat_id));
+  return it == chats_.end() ? 0U : it->second.by_seq.size();
+}
+
 void LocalMessageSearchIndex::clear_all() {
   std::lock_guard<std::mutex> lock(mutex_);
   chats_.clear();

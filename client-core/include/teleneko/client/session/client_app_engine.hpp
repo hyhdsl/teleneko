@@ -104,6 +104,9 @@ struct ChatSummaryView {
   uint32_t slow_mode_max_msgs_per_min = 0;
   bool has_epoch_key = false;  ///< True if this device holds the decrypted key for `current_epoch`.
   bool needs_epoch_rotation = false; ///< True when private chat awaits client-sealed epoch keys.
+  std::string status = "active";     ///< `"active"` or `"archived"` (read-only soft archive, `BD-9`).
+  bool is_archived = false;          ///< True when chat is soft-archived (`status == "archived"`, `BD-9`).
+  int64_t archived_at_ms = 0;        ///< UTC epoch ms when archived (0 if active).
 };
 
 /**
@@ -185,6 +188,8 @@ struct AuthSessionInfo {
   uint32_t active_audit_key_version = 1;
   shared::crypto::AuditPolicyMode audit_policy_mode = shared::crypto::AuditPolicyMode::Single;
   size_t auditor_count = 1;
+  bool audit_policy_pin_ok = true;           ///< True iff server audit policy matches Vault TOFU pin (`DB-1`).
+  bool audit_policy_changed_warning = false; ///< True when server audit policy mutated without confirmation (`DB-1`).
 };
 
 /**
@@ -199,6 +204,10 @@ struct UserDeviceView {
   bool is_revoked = false;
   int64_t last_seen_ms = 0;
   int64_t created_at_ms = 0;
+  std::string endorsed_by_device_id;     ///< Optional existing own device that cross-signed this device (`KEY-2`).
+  std::vector<uint8_t> endorsement_sig;  ///< Optional 64-byte Ed25519 cross-signature (`KEY-2`).
+  int64_t endorsed_at_ms = 0;            ///< UTC epoch ms of endorsement signature.
+  bool trusted = true;                   ///< False when newly discovered peer device lacks endorsement/confirmation (`KEY-2`).
 };
 
 /**
@@ -208,6 +217,44 @@ struct UserDeviceDirectoryView {
   std::string user_id;
   std::string username;
   std::vector<UserDeviceView> devices;
+  bool unknown_new_device_warning = false;     ///< True when server returned unverified new peer device(s) (`KEY-2`).
+  std::vector<std::string> untrusted_device_ids; ///< Device IDs excluded from automatic `K_epoch` sealing (`KEY-2`).
+};
+
+/**
+ * @brief Peer hosted OpenPGP/GPG key TOFU verification state (`GPG-4`).
+ */
+enum class GpgTofuStatus : uint8_t {
+  Unpinned = 0,       ///< Peer has no hosted GPG key.
+  Trusted = 1,        ///< Matches persisted Vault TOFU pin (or newly pinned / validated handover).
+  ChangedWarning = 2, ///< Fingerprint changed without valid old-key handover proof.
+};
+
+/**
+ * @brief Outcome of checking a peer's hosted GPG key against local Vault TOFU pin (`GPG-4`).
+ */
+struct PeerGpgTofuCheckResult {
+  GpgTofuStatus tofu_status = GpgTofuStatus::Unpinned;
+  bool tofu_changed_warning = false;
+  bool handover_verified = false;
+  std::string pinned_fingerprint;
+  std::string observed_fingerprint;
+  std::string public_key_armored;
+  std::string diagnostic;
+};
+
+/**
+ * @brief Hosted OpenPGP/GPG public key history entry returned by `list_user_gpg_keys()`.
+ */
+struct UserGpgKeyHistoryItem {
+  std::string fingerprint;
+  std::string public_key_armored;
+  std::string status;  ///< `"active"|"retired"|"revoked"`.
+  int64_t created_at_ms = 0;
+  int64_t retired_at_ms = 0;
+  int64_t revoked_at_ms = 0;
+  std::string handover_from_fingerprint;
+  std::string handover_sig_armored;
 };
 
 /**
@@ -296,6 +343,9 @@ struct ClientUiSnapshot {
   std::string device_name;
   shared::crypto::AuditPolicyMode audit_policy_mode = shared::crypto::AuditPolicyMode::Single;
   uint32_t active_audit_key_version = 1;
+  bool audit_policy_pin_ok = true;
+  bool audit_policy_changed_warning = false;
+  bool unknown_new_device_warning = false;
   uint64_t reconnect_recovery_count = 0;
   std::string last_status_message;
   std::vector<ChatSummaryView> chats;
@@ -409,6 +459,112 @@ class ClientAppEngine {
    *        so the client can re-pin after a deliberate operator key rotation.
    */
   void reset_pinned_server_checkpoint_key();
+
+  /**
+   * @brief Explicitly confirms a detected tenant `AuditPolicyConfig` / `TAK_pub` rotation (`DB-1`),
+   *        updating the local Vault pin and unblocking Track A message sending.
+   */
+  EngineResult<EmptyOk> confirm_audit_policy_rotation();
+
+  /// @brief Returns true if the active server audit policy matches the local Vault TOFU pin (`DB-1`).
+  bool audit_policy_pin_ok() const;
+
+  /// @brief Returns true if an unconfirmed server audit policy mutation was detected (`DB-1`).
+  bool audit_policy_changed_warning() const;
+
+  /**
+   * @brief Verifies a candidate Merkle checkpoint against the persisted local Vault pin (`DB-2`),
+   *        detecting root forks (equivocation) and sequence rollbacks even if the host & DB are compromised.
+   */
+  EngineResult<state::ClientCheckpointView> verify_checkpoint_against_pin(
+      const state::ClientCheckpointView& candidate);
+
+  /**
+   * @brief Lists a registered user's hosted GPG key history (`ControlListUserGpgKeys`).
+   */
+  EngineResult<std::vector<UserGpgKeyHistoryItem>> list_user_gpg_keys(
+      const std::string& user_id,
+      const std::string& username = "",
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Checks a peer's active hosted GPG key against the persisted Vault TOFU pin (`GPG-4`),
+   *        automatically verifying optional old-key handover signatures when present.
+   */
+  EngineResult<PeerGpgTofuCheckResult> check_peer_gpg_tofu(
+      const std::string& user_id,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Explicitly confirms and pins a peer's new GPG key fingerprint after out-of-band verification (`GPG-4`).
+   */
+  EngineResult<EmptyOk> confirm_peer_gpg_fingerprint(const std::string& user_id,
+                                                     const std::string& new_fingerprint);
+
+  /**
+   * @brief Cross-signs another active own device (`target_device_id`) with this device's Ed25519 key
+   *        and uploads the endorsement via `ControlEndorseDevice` (`KEY-2`).
+   */
+  EngineResult<EmptyOk> endorse_own_device(const std::string& target_device_id,
+                                           const std::array<uint8_t, 32>& target_sign_ed25519_pub,
+                                           const std::array<uint8_t, 32>& target_dh_x25519_pub,
+                                           std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Explicitly marks a newly discovered peer device as trusted after Safety Number verification (`KEY-2`).
+   */
+  EngineResult<EmptyOk> trust_peer_device(const std::string& user_id,
+                                          const std::string& device_id,
+                                          const std::array<uint8_t, 32>& sign_ed25519_pub,
+                                          const std::array<uint8_t, 32>& dh_x25519_pub);
+
+  /**
+   * @brief Returns true if any unverified new peer device was detected (optionally filtered to @p user_id) (`KEY-2`).
+   */
+  bool has_unknown_peer_device_warning(std::string_view user_id = "") const;
+
+  /**
+   * @brief End-to-end encrypts all locally held Track A (`c_*`) current & historical `K_epoch` keys
+   *        into a signed `"TKS1"` migration bundle addressed to @p target_device_id (`KEY-3`).
+   */
+  EngineResult<std::vector<uint8_t>> export_historical_epoch_keys_for_device(
+      const std::string& target_device_id,
+      const std::array<uint8_t, 32>& target_dh_x25519_pub) const;
+
+  /**
+   * @brief Authenticates and decrypts a `"TKS1"` historical epoch key migration bundle from an own
+   *        device and installs all recovered Track A epoch keys into local state (`KEY-3`).
+   */
+  EngineResult<size_t> import_historical_epoch_keys_bundle(
+      std::span<const uint8_t> sealed_bundle,
+      const std::array<uint8_t, 32>& sender_sign_ed25519_pub);
+
+  /**
+   * @brief Encrypts and relays all locally held Track A historical `K_epoch` keys to another online
+   *        own device via `ControlSyncHistoricalKeys` (server relays opaque ciphertext only, `KEY-3`).
+   */
+  EngineResult<size_t> send_historical_epoch_keys_to_own_device(
+      const std::string& target_device_id,
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Processes any queued incoming `ControlSyncHistoricalKeys` bundles whose sender device key
+   *        was not yet cached at push arrival time (`KEY-3`).
+   */
+  EngineResult<size_t> process_pending_historical_key_bundles(
+      std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Soft-archives or unarchives a Track A chat (`TrackAArchiveChat`, Owner-only, `BD-9`).
+   */
+  EngineResult<EmptyOk> archive_chat(const std::string& chat_id,
+                                     bool archived,
+                                     std::chrono::milliseconds timeout = kDefaultRpcTimeout);
+
+  /**
+   * @brief Returns the number of locally held epoch keys (current + historical) for @p chat_id.
+   */
+  size_t count_local_epoch_keys(std::string_view chat_id) const;
 
   /**
    * @brief Revokes one of the caller's enrolled devices (`ControlDeviceRevoke`).
@@ -925,6 +1081,12 @@ class ClientAppEngine {
   void trigger_reconnect_recovery();
   void notify_ui();
   void ensure_device_keys_locked();
+  void purge_chat_local_state_locked(const std::string& chat_id);
+  bool apply_checkpoint_key_rotations_locked(
+      const std::array<uint8_t, 32>& srv_ckpt,
+      const std::vector<shared::crypto::CheckpointKeyRotationCert>& certs);
+  void evaluate_audit_policy_pin_locked(const shared::crypto::AuditPolicyConfig& policy,
+                                        uint32_t key_ver);
   bool install_wrapped_epoch_key_locked(const std::string& chat_id,
                                         uint64_t epoch,
                                         std::span<const uint8_t> wrapped_bundle);
@@ -938,7 +1100,8 @@ class ClientAppEngine {
       uint64_t epoch,
       std::span<const uint8_t> epoch_key,
       const std::vector<std::string>& user_ids,
-      std::chrono::milliseconds timeout);
+      std::chrono::milliseconds timeout,
+      bool allow_unverified_own_devices = false);
   EngineResult<EvtResponseFrame> send_rpc_frame(
       shared::protocol::FrameTrack track,
       shared::protocol::FrameMsgType msg_type,
@@ -976,6 +1139,33 @@ class ClientAppEngine {
 
   uint32_t active_audit_key_version_ = 1;
   shared::crypto::AuditPolicyConfig active_audit_policy_{};
+  // DB-1: TOFU-pinned tenant AuditPolicyConfig persisted in Vault EXT3.
+  std::optional<shared::crypto::AuditPolicyConfig> pinned_audit_policy_;
+  uint32_t pinned_audit_key_version_ = 0;
+  bool audit_policy_pin_ok_ = true;
+  bool audit_policy_changed_warning_ = false;
+  std::optional<shared::crypto::AuditPolicyConfig> pending_audit_policy_;
+  uint32_t pending_audit_key_version_ = 0;
+
+  /// GPG-4: Persisted peer GPG fingerprint TOFU pins (`user_id -> (fingerprint, pinned_at_ms)`).
+  std::unordered_map<std::string, std::pair<std::string, int64_t>> pinned_gpg_keys_;
+
+  struct TrustedPeerDeviceInfo {
+    std::array<uint8_t, 32> sign_ed25519_pub{};
+    std::array<uint8_t, 32> dh_x25519_pub{};
+  };
+  /// KEY-2: Persisted peer active device roster (`user_id -> (device_id -> keys)`).
+  std::unordered_map<std::string, std::unordered_map<std::string, TrustedPeerDeviceInfo>>
+      trusted_peer_devices_;
+  /// KEY-2: Newly detected unendorsed peer devices (`user_id -> set<device_id>`).
+  std::unordered_map<std::string, std::vector<std::string>> untrusted_peer_devices_;
+
+  struct PendingHistoricalKeyBundle {
+    std::string sender_device_id;
+    std::vector<uint8_t> sealed_bundle;
+  };
+  /// KEY-3: Incoming opaque `"TKS1"` bundles awaiting sender device pubkey lookup.
+  std::vector<PendingHistoricalKeyBundle> pending_historical_key_bundles_;
 
   /// Current + historical Track A epoch keys: `chat_id -> (epoch -> 32-byte key)`.
   std::unordered_map<std::string, std::unordered_map<uint64_t, std::array<uint8_t, 32>>>
