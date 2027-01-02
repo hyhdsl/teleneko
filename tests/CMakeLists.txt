@@ -246,6 +246,23 @@ if(TELENEKO_BUILD_SERVER AND TARGET teleneko_server_core)
       )
       add_dependencies(teleneko_batch5_cli_keys_db3_hardening_tests teleneko-server teleneko)
       gtest_discover_tests(teleneko_batch5_cli_keys_db3_hardening_tests)
+
+      add_executable(teleneko_batch6_l3_forensics_and_golden_tests
+        server/batch6_l3_forensics_and_golden_tests.cpp
+      )
+      target_compile_definitions(teleneko_batch6_l3_forensics_and_golden_tests PRIVATE
+        TELENEKO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        TELENEKO_SERVER_BIN="$<TARGET_FILE:teleneko-server>"
+      )
+      target_link_libraries(teleneko_batch6_l3_forensics_and_golden_tests
+        PRIVATE
+          teleneko_server_core
+          teleneko_client_core
+          GTest::gtest_main
+          teleneko_project_options
+      )
+      add_dependencies(teleneko_batch6_l3_forensics_and_golden_tests teleneko-server)
+      gtest_discover_tests(teleneko_batch6_l3_forensics_and_golden_tests)
     endif()
   endif()
 endif()
