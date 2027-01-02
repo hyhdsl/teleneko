@@ -195,7 +195,7 @@ ProtocolErrorCode RamOnlyFrameForwarder::forward_frame(std::string_view session_
 
   // Invoke peer delivery callback outside mutex_ to avoid lock inversion with Asio strands.
   if (cb_copy) {
-    cb_copy(msg_type, std::move(payload));
+    cb_copy(msg_type, payload);
   }
   return ProtocolErrorCode::Ok;
 }

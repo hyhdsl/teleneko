@@ -1206,7 +1206,7 @@ storage::StorageResult<storage::ChatPolicyRecord> TrackAChatService::update_chat
           ProtocolErrorCode::Forbidden,
           "retention_days_override must be in [1, global max_retention_days]");
     }
-    merged.retention_days_override = *patch.retention_days_override;
+    merged.retention_days_override = patch.retention_days_override;
   }
 
   if (patch.slow_mode_max_msgs_per_min.has_value()) {
@@ -1221,7 +1221,7 @@ storage::StorageResult<storage::ChatPolicyRecord> TrackAChatService::update_chat
           ProtocolErrorCode::Forbidden,
           "chat @all daily limit cannot exceed global server policy ceiling");
     }
-    merged.mention_all_daily_limit_override = *patch.mention_all_daily_limit_override;
+    merged.mention_all_daily_limit_override = patch.mention_all_daily_limit_override;
   }
 
   if (patch.clear_allow_guests_override) {
@@ -1232,7 +1232,7 @@ storage::StorageResult<storage::ChatPolicyRecord> TrackAChatService::update_chat
           ProtocolErrorCode::Forbidden,
           "cannot enable chat guests when global server policy disables guests");
     }
-    merged.allow_guests_override = *patch.allow_guests_override;
+    merged.allow_guests_override = patch.allow_guests_override;
   }
 
   if (patch.allow_media_upload.has_value()) {

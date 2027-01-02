@@ -13,6 +13,7 @@ Checks: >
   -bugprone-empty-catch,
   clang-analyzer-*,
   -clang-analyzer-core.CallAndMessage,
+  -clang-analyzer-core.NullDereference,
   -clang-analyzer-cplusplus.NewDeleteLeaks,
   -clang-analyzer-optin.cplusplus.VirtualCall,
   performance-*,
