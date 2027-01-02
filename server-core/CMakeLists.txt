@@ -95,6 +95,18 @@ target_link_libraries(teleneko_server_track_a
     teleneko_project_options
 )
 
+# 4b. Stateless HTTP/1.1 request-head parser (zero Asio/coroutine dependency for fast fuzzing)
+add_library(teleneko_http_head_parser STATIC
+  src/api/control_plane_http_parser.cpp
+)
+target_include_directories(teleneko_http_head_parser PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(teleneko_http_head_parser
+  PRIVATE
+    teleneko_project_options
+)
+
 # 5. Control-plane HTTP Review API & MCP adapter (compile/link-time isolated from Track B)
 add_library(teleneko_server_api STATIC
   src/api/review_http_api.cpp
@@ -110,6 +122,7 @@ target_compile_definitions(teleneko_server_api PUBLIC
 )
 target_link_libraries(teleneko_server_api
   PUBLIC
+    teleneko_http_head_parser
     teleneko_server_track_a
     OpenSSL::SSL
     OpenSSL::Crypto

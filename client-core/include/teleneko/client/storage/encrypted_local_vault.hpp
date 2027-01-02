@@ -217,6 +217,16 @@ class EncryptedLocalVault {
                                                   std::string* error_out = nullptr);
 
   /**
+   * @brief Parses and validates decrypted vault plaintext bytes without KDF/AEAD overhead.
+   *
+   * Used both internally after AEAD decryption and directly by fuzzing harnesses to exercise
+   * the binary TLV / EXT1 / EXT2 / EXT3 parser and Track B isolation invariants at high speed.
+   */
+  static std::optional<LocalVaultData> deserialize_plaintext_bytes(
+      std::span<const uint8_t> plaintext,
+      std::string* error_out = nullptr);
+
+  /**
    * @brief Atomically writes an encrypted `"TKV1"` vault file with owner-only (`0600`) permissions.
    *
    * @param path       Destination filesystem path.

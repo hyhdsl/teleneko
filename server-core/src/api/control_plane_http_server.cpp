@@ -30,14 +30,6 @@ int64_t current_utc_ms() {
       .count();
 }
 
-// ASCII-lowercases a string for case-insensitive HTTP header name matching.
-std::string to_lower(std::string_view s) {
-  std::string out(s);
-  std::transform(out.begin(), out.end(), out.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return out;
-}
-
 // Maps control-plane HTTP status codes to standard HTTP/1.1 reason phrases.
 std::string status_reason(int code) {
   switch (code) {
@@ -53,31 +45,6 @@ std::string status_reason(int code) {
     case 501: return "Not Implemented";
     default: return "Internal Server Error";
   }
-}
-
-// Validates caller-supplied X-Request-Id against an ASCII safe alphabet to prevent header injection.
-bool is_safe_request_id(std::string_view s) noexcept {
-  if (s.empty() || s.size() > 128U) return false;
-  for (char ch : s) {
-    const unsigned char u = static_cast<unsigned char>(ch);
-    const bool ok = std::isalnum(u) != 0 || ch == '-' || ch == '_' || ch == '.';
-    if (!ok) return false;
-  }
-  return true;
-}
-
-// Strictly parses an unsigned base-10 Content-Length header value (rejects whitespace, signs, junk, overflow).
-bool parse_strict_content_length(std::string_view s, size_t& out) noexcept {
-  if (s.empty()) return false;
-  size_t acc = 0;
-  for (char ch : s) {
-    if (ch < '0' || ch > '9') return false;
-    const size_t digit = static_cast<size_t>(ch - '0');
-    if (acc > (std::numeric_limits<size_t>::max() - digit) / 10U) return false;
-    acc = acc * 10U + digit;
-  }
-  out = acc;
-  return true;
 }
 
 // Generates a compact 16-hex-char fallback request correlation ID when `X-Request-Id` is absent.
@@ -395,50 +362,17 @@ asio::awaitable<void> ControlPlaneHttpServer::handle_http_stream(AsyncStream& st
   buf.consume(header_bytes);
 
   // 2. Parse request line ("METHOD /target HTTP/1.1") and relevant headers.
-  std::istringstream iss(raw_headers);
-  std::string method, target, http_ver;
-  iss >> method >> target >> http_ver;
-  std::string line;
-  std::getline(iss, line);  // consume CRLF
-
-  size_t content_length = 0;
-  bool has_content_length = false;
-  bool bad_content_length = false;
-  bool has_transfer_encoding = false;
-  std::string auth_header;
-  std::string reviewer_header;
-  std::string actor_header;
-  std::string request_id_header;
-  while (std::getline(iss, line) && !line.empty() && line != "\r") {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    const size_t colon = line.find(':');
-    if (colon == std::string::npos) continue;
-    const std::string key = to_lower(std::string_view(line).substr(0, colon));
-    std::string val = line.substr(colon + 1);
-    while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(val.begin());
-    while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
-    if (key == "content-length") {
-      size_t parsed = 0;
-      if (has_content_length || !parse_strict_content_length(val, parsed)) {
-        bad_content_length = true;
-      } else {
-        content_length = parsed;
-        has_content_length = true;
-      }
-    } else if (key == "transfer-encoding") {
-      has_transfer_encoding = true;
-    } else if (key == "authorization") {
-      auth_header = val;
-    } else if (key == "x-teleneko-reviewer") {
-      reviewer_header = val;
-    } else if (key == "x-teleneko-actor" || key == "x-teleneko-mcp-actor") {
-      actor_header = val;
-    } else if (key == "x-request-id") {
-      if (is_safe_request_id(val)) request_id_header = val;
-    }
-  }
+  const ParsedHttpRequestHead head = parse_control_plane_http_head(raw_headers);
+  const std::string& method = head.method;
+  const std::string& target = head.target;
+  const size_t content_length = head.content_length;
+  const bool bad_content_length = head.bad_content_length;
+  const bool has_transfer_encoding = head.has_transfer_encoding;
+  const std::string& auth_header = head.auth_header;
+  const std::string& reviewer_header = head.reviewer_header;
+  const std::string& actor_header = head.actor_header;
   const std::string req_id =
-      request_id_header.empty() ? generate_request_id() : request_id_header;
+      head.request_id_header.empty() ? generate_request_id() : head.request_id_header;
 
   auto send_immediate_error = [&](int status, std::string_view code,
                                   std::string_view msg) -> asio::awaitable<void> {
