@@ -306,8 +306,14 @@ TEST(GroupManagementAndProfileAndBlockServiceTest, EnforcesRbacMuteBlockAndOwner
   EXPECT_FALSE(track_a.update_user_profile(*alice_id.value, std::string(65, 'a'), "", "").ok());
 
   // --- Group Creation & Roles ---
+  const TrackAChatService::ClientWrappedEpochKeyMap grp_keys = {
+      {*alice_id.value, {0x01, 0x02}},
+      {*bob_id.value, {0x01, 0x02}},
+      {*charlie_id.value, {0x01, 0x02}},
+  };
   const auto grp = track_a.create_chat_online(*alice_id.value, "group", "Initial Room",
-                                              {*bob_id.value, *charlie_id.value}, t0);
+                                              {*bob_id.value, *charlie_id.value}, t0,
+                                              nullptr, {}, &grp_keys);
   ASSERT_TRUE(grp.ok());
   const std::string chat_id = grp.value->chat.chat_id;
   ASSERT_TRUE(track_a.set_member_role(chat_id, *alice_id.value, *bob_id.value, ChatRole::Admin, t0).ok());
@@ -414,17 +420,20 @@ TEST(GroupManagementAndProfileAndBlockServiceTest, EnforcesRbacMuteBlockAndOwner
   EXPECT_EQ((*blocked.value)[0], *alice_id.value);
 
   // Direct chat creation and group invite must be rejected while blocked.
-  EXPECT_EQ(track_a.create_chat_online(*alice_id.value, "direct", "DM", {*charlie_id.value}, t0 + 4100).status.code,
+  EXPECT_EQ(track_a.create_chat_online(*alice_id.value, "direct", "DM", {*charlie_id.value}, t0 + 4100,
+                                       nullptr, {}, &grp_keys).status.code,
             ProtocolErrorCode::Forbidden);
-  const auto grp2 = track_a.create_chat_online(*alice_id.value, "group", "Room 2", {}, t0 + 4200);
+  const auto grp2 = track_a.create_chat_online(*alice_id.value, "group", "Room 2", {}, t0 + 4200,
+                                               nullptr, {}, &grp_keys);
   ASSERT_TRUE(grp2.ok());
   EXPECT_EQ(track_a.invite_member(grp2.value->chat.chat_id, *alice_id.value, *charlie_id.value,
-                                  ChatRole::Member, t0 + 4300).status.code,
+                                  ChatRole::Member, t0 + 4300, &grp_keys).status.code,
             ProtocolErrorCode::Forbidden);
 
   // Unblock Charlie -> direct chat succeeds; re-block -> sending in existing direct chat fails.
   ASSERT_TRUE(track_a.set_user_block(*charlie_id.value, *alice_id.value, false, t0 + 4400).ok());
-  const auto dm = track_a.create_chat_online(*alice_id.value, "direct", "DM", {*charlie_id.value}, t0 + 4500);
+  const auto dm = track_a.create_chat_online(*alice_id.value, "direct", "DM", {*charlie_id.value}, t0 + 4500,
+                                             nullptr, {}, &grp_keys);
   ASSERT_TRUE(dm.ok());
   // Renaming a direct chat must be forbidden.
   EXPECT_EQ(track_a.rename_chat(dm.value->chat.chat_id, *alice_id.value, "New DM", t0 + 4550).code,
@@ -538,11 +547,13 @@ TEST(GroupManagementAndProfileAndBlockServiceTest, EnforcesRbacMuteBlockAndOwner
   //    and guest invites are blocked when L2 allow_guests_override == false even if L1 enables guests.
   {
     const std::string dave_id = PrefixedUuidV7::generate(EntityPrefix::User).str();
+    TrackAChatService::ClientWrappedEpochKeyMap inv_keys = grp_keys;
+    inv_keys[dave_id] = {0x01, 0x02};
     EXPECT_EQ(track_a.invite_member(chat_id, *charlie_id.value, dave_id, ChatRole::Admin,
-                                    sm_t0 + 64'300).status.code,
+                                    sm_t0 + 64'300, &inv_keys).status.code,
               ProtocolErrorCode::Forbidden);
     ASSERT_TRUE(track_a.invite_member(chat_id, *charlie_id.value, dave_id, ChatRole::Member,
-                                      sm_t0 + 64'400).ok());
+                                      sm_t0 + 64'400, &inv_keys).ok());
 
     // Enable L1 guests, but disable guests at L2 -> guest invite MUST be forbidden.
     l1_pol.guest_enabled = true;
@@ -600,7 +611,10 @@ TEST(LiveTlsPresenceTypingReactionsAndBlocksE2E, FullDuplexPushAndInvisibleMaski
   const std::string alice_id = create_e2e_user("alice_e2e", "PassA#1234", alice_sign);
   const std::string bob_id = create_e2e_user("bob_e2e", "PassB#1234", bob_sign);
 
-  const auto grp = track_a.create_chat_online(alice_id, "group", "Live Group", {bob_id}, t0);
+  const TrackAChatService::ClientWrappedEpochKeyMap e2e_keys = {
+      {alice_id, {0x01, 0x02}}, {bob_id, {0x01, 0x02}}};
+  const auto grp = track_a.create_chat_online(alice_id, "group", "Live Group", {bob_id}, t0,
+                                              nullptr, {}, &e2e_keys);
   ASSERT_TRUE(grp.ok());
   const std::string chat_id = grp.value->chat.chat_id;
 
@@ -727,16 +741,9 @@ TEST(LiveTlsPresenceTypingReactionsAndBlocksE2E, FullDuplexPushAndInvisibleMaski
 
   // 3. Live Profile Update (including hosted GPG public key) + Peer Fetch over TLS 1.3.
   {
-    const std::string test_fpr = "0123456789abcdef0123456789abcdef01234567";
-    const std::string test_pub =
-        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n"
-        "mQENBFexampleTestKeyBlockDataOnly0000000000000000000000000000000\n"
-        "-----END PGP PUBLIC KEY BLOCK-----\n";
     teleneko::proto::control::UserProfileUpdateRequest up;
     up.set_display_name("Alice TLS");
     up.set_bio("Encrypted everywhere");
-    up.set_gpg_key_fingerprint(test_fpr);
-    up.set_gpg_public_key_armored(test_pub);
     std::string w;
     up.SerializeToString(&w);
     const uint16_t rid = alice->submit(CmdSendWireFrame{
@@ -748,10 +755,35 @@ TEST(LiveTlsPresenceTypingReactionsAndBlocksE2E, FullDuplexPushAndInvisibleMaski
     ASSERT_TRUE(prof.ParseFromArray(r->payload.data(), static_cast<int>(r->payload.size())));
     EXPECT_EQ(prof.display_name(), "Alice TLS");
     EXPECT_EQ(prof.bio(), "Encrypted everywhere");
-    EXPECT_EQ(prof.gpg_key_fingerprint(), "0123456789ABCDEF0123456789ABCDEF01234567");
-    EXPECT_EQ(prof.gpg_public_key_armored(), test_pub);
 
-    // Bob fetches Alice's hosted GPG public key via ControlGetProfile.
+    // GPG-2: Attempting to inject an unverified GPG key via ControlUpdateProfile must be rejected.
+    const std::string test_fpr = "0123456789abcdef0123456789abcdef01234567";
+    const std::string test_pub =
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n"
+        "mQENBFexampleTestKeyBlockDataOnly0000000000000000000000000000000\n"
+        "-----END PGP PUBLIC KEY BLOCK-----\n";
+    up.set_gpg_key_fingerprint(test_fpr);
+    up.set_gpg_public_key_armored(test_pub);
+    w.clear();
+    up.SerializeToString(&w);
+    const uint16_t bad_gpg_rid = alice->submit(CmdSendWireFrame{
+        FrameTrack::Control, FrameMsgType::ControlUpdateProfile,
+        std::vector<uint8_t>(w.begin(), w.end())});
+    bool saw_forbidden = false;
+    const auto err_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < err_deadline) {
+      auto ev = alice->wait_for_event(std::chrono::milliseconds(100));
+      if (!ev.has_value()) continue;
+      if (const auto* perr = std::get_if<EvtProtocolError>(&*ev);
+          perr != nullptr && perr->request_id == bad_gpg_rid) {
+        EXPECT_EQ(perr->code, ProtocolErrorCode::Forbidden);
+        saw_forbidden = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(saw_forbidden);
+
+    // Bob fetches Alice's public profile via ControlGetProfile.
     teleneko::proto::control::UserProfileGetRequest gp;
     gp.set_user_id(alice_id);
     std::string gw;
@@ -763,8 +795,9 @@ TEST(LiveTlsPresenceTypingReactionsAndBlocksE2E, FullDuplexPushAndInvisibleMaski
     ASSERT_TRUE(gr.has_value());
     teleneko::proto::control::UserProfilePayload fetched;
     ASSERT_TRUE(fetched.ParseFromArray(gr->payload.data(), static_cast<int>(gr->payload.size())));
-    EXPECT_EQ(fetched.gpg_key_fingerprint(), "0123456789ABCDEF0123456789ABCDEF01234567");
-    EXPECT_EQ(fetched.gpg_public_key_armored(), test_pub);
+    EXPECT_EQ(fetched.display_name(), "Alice TLS");
+    EXPECT_EQ(fetched.bio(), "Encrypted everywhere");
+    EXPECT_TRUE(fetched.gpg_key_fingerprint().empty());
   }
 
   bob->stop();
@@ -835,28 +868,19 @@ TEST(GpgMessageSigningAndHostingTest, ValidatesCodecHostingAuditAndStatusParser)
   u.created_at_ms = t0;
   ASSERT_TRUE(store.create_user(u).ok());
 
-  // Half-specified GPG key must be rejected.
-  EXPECT_FALSE(track_a.update_user_profile(u.user_id, "Alice", "", "", fpr_lower, "", t0).ok());
-  EXPECT_FALSE(track_a.update_user_profile(u.user_id, "Alice", "", "", "", armored_pub, t0).ok());
-  EXPECT_FALSE(track_a.update_user_profile(u.user_id, "Alice", "", "", "badfpr", armored_pub, t0).ok());
-
-  // Valid binding persists uppercase fingerprint and writes USER_GPG_KEY_UPDATED audit log.
-  const auto bound = track_a.update_user_profile(u.user_id, "Alice", "", "PGP user",
-                                                 fpr_lower, armored_pub, t0 + 10);
-  ASSERT_TRUE(bound.ok());
-  EXPECT_EQ(bound.value->gpg_key_fingerprint, fpr_upper);
-  EXPECT_EQ(bound.value->gpg_public_key_armored, armored_pub);
-
-  const auto logs = store.list_audit_logs(10);
-  ASSERT_TRUE(logs.ok());
-  bool found_gpg_audit = false;
-  for (const auto& entry : *logs.value) {
-    if (entry.action_type == "USER_GPG_KEY_UPDATED") {
-      found_gpg_audit = true;
-      break;
-    }
-  }
-  EXPECT_TRUE(found_gpg_audit);
+  // GPG-2: Plain profile updates must NOT allow unverified GPG key binding (PoP required).
+  EXPECT_EQ(track_a.update_user_profile(u.user_id, "Alice", "", "", fpr_lower, "", t0).status.code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.update_user_profile(u.user_id, "Alice", "", "", "", armored_pub, t0).status.code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.update_user_profile(u.user_id, "Alice", "", "", "badfpr", armored_pub, t0).status.code,
+            ProtocolErrorCode::Forbidden);
+  EXPECT_EQ(track_a.update_user_profile(u.user_id, "Alice", "", "PGP user", fpr_lower, armored_pub, t0 + 10).status.code,
+            ProtocolErrorCode::Forbidden);
+  // Updating display_name/bio without GPG fields succeeds and preserves existing GPG binding.
+  const auto prof_ok = track_a.update_user_profile(u.user_id, "Alice", "", "PGP user", "", "", t0 + 20);
+  ASSERT_TRUE(prof_ok.ok());
+  EXPECT_EQ(prof_ok.value->display_name, "Alice");
 
   // 3. Pure GnuPG --status-fd VALIDSIG parser (primary key & hardware subkey matching).
   const std::string subkey_fpr = "1111222233334444555566667777888899990000";
@@ -916,7 +940,9 @@ TEST(GatewayLimitsAndMessageRateLimitE2E, EnforcesConnectionCapAndReactionBurstL
   RamOnlyFrameForwarder track_b;
   TrackIsolationRouter router(track_a, track_b);
 
-  const auto grp = track_a.create_chat_online(alice_id, "group", "RateRoom", {}, now_utc_ms());
+  const TrackAChatService::ClientWrappedEpochKeyMap rate_keys = {{alice_id, {0x01, 0x02}}};
+  const auto grp = track_a.create_chat_online(alice_id, "group", "RateRoom", {}, now_utc_ms(),
+                                              nullptr, {}, &rate_keys);
   ASSERT_TRUE(grp.ok());
   const std::string chat_id = grp.value->chat.chat_id;
   TrackAMessageRecord seed_msg;
@@ -1079,9 +1105,15 @@ TEST(Batch1BoundaryTests, BD10AndBD7FiveTierRbacMatrixSingleOwnerAndRecallCleanu
   const auto [mem_id, mem_dev, mem_kp] = make_user("b1_member");
   const auto [custom_id, custom_dev, custom_kp] = make_user("b1_custom");
 
+  const TrackAChatService::ClientWrappedEpochKeyMap rbac_keys = {
+      {owner_id, {0x01, 0x02}},  {admin1_id, {0x01, 0x02}}, {admin2_id, {0x01, 0x02}},
+      {mod1_id, {0x01, 0x02}},   {mod2_id, {0x01, 0x02}},   {mem_id, {0x01, 0x02}},
+      {custom_id, {0x01, 0x02}},
+  };
   const auto grp = track_a.create_chat_online(
       owner_id, "group", "RBAC Matrix Room",
-      {admin1_id, admin2_id, mod1_id, mod2_id, mem_id, custom_id}, t0);
+      {admin1_id, admin2_id, mod1_id, mod2_id, mem_id, custom_id}, t0,
+      nullptr, {}, &rbac_keys);
   ASSERT_TRUE(grp.ok());
   const std::string cid = grp.value->chat.chat_id;
 
@@ -1326,7 +1358,10 @@ TEST(Batch1BoundaryTests, BD5JoinedEpochHistoryMediaCutoffAndPendingRejection) {
   const auto [bob_id, bob_dev, bob_kp] = make_user("bd5_bob");
   const auto [carol_id, carol_dev, carol_kp] = make_user("bd5_carol");
 
-  const auto grp = track_a.create_chat_online(alice_id, "group", "Epoch Cutoff Room", {}, t0);
+  const TrackAChatService::ClientWrappedEpochKeyMap bd5_keys = {
+      {alice_id, {0x01, 0x02}}, {bob_id, {0x01, 0x02}}};
+  const auto grp = track_a.create_chat_online(alice_id, "group", "Epoch Cutoff Room", {}, t0,
+                                              nullptr, {}, &bd5_keys);
   ASSERT_TRUE(grp.ok());
   const std::string cid = grp.value->chat.chat_id;
 
@@ -1377,7 +1412,8 @@ TEST(Batch1BoundaryTests, BD5JoinedEpochHistoryMediaCutoffAndPendingRejection) {
   }
 
   // 3. Invite Bob -> epoch rotates to 2, Bob's DB joined_epoch == 2.
-  const auto inv = track_a.invite_member(cid, alice_id, bob_id, ChatRole::Member, t0 + 100);
+  const auto inv =
+      track_a.invite_member(cid, alice_id, bob_id, ChatRole::Member, t0 + 100, &bd5_keys);
   ASSERT_TRUE(inv.ok());
   const auto bob_rec = store.find_chat_member(cid, bob_id);
   ASSERT_TRUE(bob_rec.ok());

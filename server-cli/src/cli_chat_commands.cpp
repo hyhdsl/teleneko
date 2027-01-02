@@ -349,10 +349,11 @@ CliExitCode run_cmd_chat_kick(const ChatKickOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
-  // Delegate kick + epoch+1 rotation + per-device X25519 epoch key sealing to TrackAChatService.
+  // Delegate kick + epoch+1 rotation (lazy rotation on private chats with zero server plaintext).
   server::track_a::TrackAChatService svc(*store, Ed25519KeyPair::generate());
   const auto res = svc.kick_member_and_rotate_epoch(
-      opts.chat_id, opts.actor_user_id, opts.target_principal_id, current_utc_ms());
+      opts.chat_id, opts.actor_user_id, opts.target_principal_id, current_utc_ms(),
+      nullptr, /*allow_lazy_rotation_for_offline_cli=*/true);
   if (!res.ok()) {
     err << style.err_tag() << "kick failed: " << res.status.message << "\n";
     return res.status.code == shared::protocol::ProtocolErrorCode::Forbidden

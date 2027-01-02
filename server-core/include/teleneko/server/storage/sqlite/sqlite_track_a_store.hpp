@@ -72,9 +72,18 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageStatus update_user_password_hash(std::string_view user_id,
                                           std::string_view new_password_hash) override;
   StorageStatus update_user_totp_step(std::string_view user_id, int64_t last_step) override;
+  StorageStatus update_user_totp_config(std::string_view user_id,
+                                        const std::vector<uint8_t>& totp_secret_enc,
+                                        bool totp_enabled,
+                                        int64_t totp_last_step,
+                                        std::string_view recovery_codes_hash_json) override;
   StorageStatus update_user_recovery_codes_json(
       std::string_view user_id,
       std::string_view recovery_codes_hash_json) override;
+  StorageStatus compare_and_swap_user_recovery_codes_json(
+      std::string_view user_id,
+      std::string_view expected_old_json,
+      std::string_view new_json) override;
   StorageStatus register_device(const DeviceRecord& device) override;
   StorageStatus revoke_device(std::string_view device_id, int64_t revoked_at_ms) override;
   StorageResult<std::vector<DeviceRecord>> list_active_devices(std::string_view user_id) override;
@@ -99,6 +108,8 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageStatus set_chat_status(std::string_view chat_id,
                                 std::string_view status,
                                 std::optional<int64_t> archived_at_ms) override;
+  StorageStatus set_chat_needs_epoch_rotation(std::string_view chat_id,
+                                              bool needs_rotation) override;
   StorageStatus purge_chat_hard_atomic(std::string_view chat_id) override;
   StorageResult<std::vector<PublicChatSummaryRecord>> list_public_chats(
       std::string_view query,
@@ -183,6 +194,11 @@ class SqliteTrackAStore final : public ITrackAStore {
   StorageResult<std::optional<MerkleCheckpointRecord>> latest_checkpoint(
       std::string_view chat_id) override;
   StorageStatus append_checkpoint(const MerkleCheckpointRecord& ckpt) override;
+  StorageStatus append_checkpoint_key_rotation(
+      const shared::crypto::CheckpointKeyRotationCert& cert,
+      int64_t created_at_ms) override;
+  StorageResult<std::vector<shared::crypto::CheckpointKeyRotationCert>>
+  list_checkpoint_key_rotations() override;
   StorageStatus append_audit_log(const AuditLogRecord& entry) override;
   StorageResult<std::vector<AuditLogRecord>> list_audit_logs(uint32_t limit) override;
 
@@ -235,6 +251,17 @@ class SqliteTrackAStore final : public ITrackAStore {
                                       std::string_view blocked_user_id) override;
   StorageResult<std::vector<std::string>> list_blocked_users(
       std::string_view blocker_user_id) override;
+  StorageStatus upsert_user_gpg_key(const UserGpgKeyRecord& key) override;
+  StorageResult<std::vector<UserGpgKeyRecord>> list_user_gpg_keys(
+      std::string_view user_id) override;
+  StorageResult<UserGpgKeyRecord> find_user_gpg_key(std::string_view user_id,
+                                                    std::string_view fingerprint) override;
+  StorageStatus retire_active_user_gpg_keys(std::string_view user_id,
+                                            int64_t retired_at_ms) override;
+  StorageStatus update_user_gpg_key_status(std::string_view user_id,
+                                           std::string_view fingerprint,
+                                           std::string_view status,
+                                           int64_t updated_at_ms) override;
 
  private:
   /// @brief Executes one or more SQL statements via `sqlite3_exec` (caller must hold `mutex_`).

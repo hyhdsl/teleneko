@@ -126,12 +126,41 @@ class TrackAChatService {
   /// @brief Opaque client-sealed epoch key bundles keyed by `principal_id` (`u_*` or `g_*`).
   using ClientWrappedEpochKeyMap = std::unordered_map<std::string, std::vector<uint8_t>>;
 
+  /// @brief Returns `true` for private Track A chat types (`direct`, `group`, `private_room`)
+  ///        where the server MUST NEVER generate or observe plaintext `K_epoch` (`BD-4`).
+  static bool is_private_chat_type(std::string_view chat_type) noexcept {
+    return chat_type == "direct" || chat_type == "group" || chat_type == "private_room";
+  }
+
   storage::StorageResult<uint64_t> kick_member_and_rotate_epoch(
       std::string_view chat_id,
       std::string_view actor_user_id,
       std::string_view target_principal_id,
       int64_t now_ms,
-      const ClientWrappedEpochKeyMap* client_wrapped_keys = nullptr);
+      const ClientWrappedEpochKeyMap* client_wrapped_keys = nullptr,
+      bool allow_lazy_rotation_for_offline_cli = false);
+
+  /**
+   * @brief Immediately rotates `current_epoch = old_epoch + 1` on every active Track A chat
+   *        belonging to @p user_id after revoking @p revoked_device_id (`BD-3`).
+   *
+   * Public channels are re-sealed for remaining active devices (excluding @p revoked_device_id);
+   * private chats clear @p user_id's stale device bundle and set `needs_epoch_rotation = true`
+   * to uphold the zero-plaintext server invariant (`BD-4`).
+   */
+  storage::StorageResult<std::vector<std::pair<std::string, uint64_t>>>
+  rotate_epochs_after_device_revocation(std::string_view user_id,
+                                        std::string_view revoked_device_id,
+                                        int64_t now_ms);
+
+  /**
+   * @brief Smoothly rotates the server's Merkle checkpoint Ed25519 key by signing a
+   *        `CheckpointKeyRotationCert` with the current key, persisting it, and activating @p new_keypair (`KEY-4`).
+   */
+  storage::StorageResult<shared::crypto::CheckpointKeyRotationCert>
+  rotate_checkpoint_signing_key(shared::crypto::Ed25519KeyPair new_keypair,
+                                uint32_t new_key_version,
+                                int64_t now_ms);
 
   /**
    * @brief Verifies an Ed25519 signature against an active (non-revoked) registered device's signing key.

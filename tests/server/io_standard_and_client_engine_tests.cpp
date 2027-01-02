@@ -422,6 +422,12 @@ TEST(ServerP1LifecycleAndAsyncClientEngineE2E, FullDuplexCorrelationDedupRolesLe
     req.set_chat_type(type);
     req.set_title(title);
     req.add_initial_member_ids(bob_id);
+    const std::vector<uint8_t> opaque_bundle = {0x01, 0x02, 0x03, 0x04};
+    for (const auto& pid : {alice_id, bob_id}) {
+      auto* kw = req.add_client_wrapped_epoch_keys();
+      kw->set_principal_id(pid);
+      kw->set_wrapped_epoch_key_for_devices(opaque_bundle.data(), opaque_bundle.size());
+    }
     std::string wire;
     req.SerializeToString(&wire);
     const uint16_t rid = sess.submit(CmdSendWireFrame{
@@ -774,9 +780,13 @@ TEST(MentionsAllQuotaAndRepliesE2E, EnforcesGroupOnlyMentionsDailyAllQuotaAndRep
   seed_user(bob_id, "bob", bob_sign.public_key);
 
   TrackAChatService track_a(store, Ed25519KeyPair::generate());
-  const auto dm = track_a.create_chat_online(alice_id, "direct", "DM", {bob_id}, day1_ms);
+  const TrackAChatService::ClientWrappedEpochKeyMap init_keys = {
+      {alice_id, {0x01, 0x02}}, {bob_id, {0x01, 0x02}}};
+  const auto dm =
+      track_a.create_chat_online(alice_id, "direct", "DM", {bob_id}, day1_ms, nullptr, {}, &init_keys);
   ASSERT_TRUE(dm.ok());
-  const auto grp = track_a.create_chat_online(alice_id, "group", "Eng Group", {bob_id}, day1_ms);
+  const auto grp = track_a.create_chat_online(
+      alice_id, "group", "Eng Group", {bob_id}, day1_ms, nullptr, {}, &init_keys);
   ASSERT_TRUE(grp.ok());
 
   auto make_signed_msg = [&](const std::string& chat_id, int64_t ts_ms,

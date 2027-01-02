@@ -413,6 +413,9 @@ int main(int argc, char** argv) {
   hcfg.tls_cert_pem_path = cfg.control_tls_cert_pem;
   hcfg.tls_key_pem_path = cfg.control_tls_key_pem;
   hcfg.tls_client_ca_pem_path = cfg.control_tls_client_ca_pem;
+  hcfg.session_invalidate_callback = [&](std::string_view uid, std::string_view did) -> size_t {
+    return gateway.invalidate_sessions(uid, did);
+  };
   hcfg.extra_metrics_provider = [&]() -> std::string {
     std::ostringstream oss;
     oss << "# HELP teleneko_tls_active_connections Current active TLS 1.3 gateway connections.\n"

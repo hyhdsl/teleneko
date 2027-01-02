@@ -20,6 +20,7 @@
 #include <string_view>
 #include <vector>
 
+#include "teleneko/shared/crypto/checkpoint_key_rotation.hpp"
 #include "teleneko/shared/crypto/dual_key_envelope.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
 #include "teleneko/shared/identity/rbac_permission_mask.hpp"
@@ -137,6 +138,19 @@ struct UserRecord {
 };
 
 /**
+ * @brief Historical OpenPGP/GPG hosted public key record (`user_gpg_keys` table).
+ */
+struct UserGpgKeyRecord {
+  std::string user_id;                          ///< Owning user ID (`u_<uuidv7>`).
+  std::string fingerprint;                      ///< Uppercase 40-hex (v4) or 64-hex (v5/v6) primary fingerprint.
+  std::string public_key_armored;               ///< ASCII-armored PGP public key block.
+  std::string status = "active";                ///< Lifecycle state: `"active"`, `"retired"`, or `"revoked"`.
+  int64_t created_at_ms = 0;                    ///< UTC epoch ms when bound.
+  std::optional<int64_t> retired_at_ms = std::nullopt; ///< UTC epoch ms when rotated/retired.
+  std::optional<int64_t> revoked_at_ms = std::nullopt; ///< UTC epoch ms when explicitly revoked.
+};
+
+/**
  * @brief Enrolled client device key bundle (`devices` table).
  */
 struct DeviceRecord {
@@ -237,6 +251,7 @@ struct ChatRecord {
   std::string extra_policy_json = "{}";         ///< Forward-compatible L2 JSON extension object (`<= 4 KiB`).
   std::string status = "active";                ///< Chat lifecycle state: `"active"` or `"archived"` (soft-archived; never hard-deleted).
   std::optional<int64_t> archived_at_ms = std::nullopt; ///< UTC epoch ms when soft-archived (`std::nullopt` while active).
+  bool needs_epoch_rotation = false;            ///< True when a private chat awaits client-sealed epoch keys (`BD-4`).
 
   /** @brief Projects the L2 policy columns of this `ChatRecord` into a unified `ChatPolicyRecord`. */
   ChatPolicyRecord policy() const {
@@ -504,12 +519,23 @@ class ITrackAStore {
   /// @brief Replaces a registered user's Argon2id password hash.
   virtual StorageStatus update_user_password_hash(std::string_view user_id,
                                                   std::string_view new_password_hash) = 0;
-  /// @brief Atomically advances `totp_last_step` to prevent TOTP code replay.
+  /// @brief Atomically advances `totp_last_step` only if `totp_last_step < last_step` (replay protection).
   virtual StorageStatus update_user_totp_step(std::string_view user_id, int64_t last_step) = 0;
+  /// @brief Atomically replaces a user's full TOTP configuration (secret, enabled flag, last step, recovery codes).
+  virtual StorageStatus update_user_totp_config(std::string_view user_id,
+                                                const std::vector<uint8_t>& totp_secret_enc,
+                                                bool totp_enabled,
+                                                int64_t totp_last_step,
+                                                std::string_view recovery_codes_hash_json) = 0;
   /// @brief Replaces a user's JSON array of hashed single-use TOTP recovery codes.
   virtual StorageStatus update_user_recovery_codes_json(
       std::string_view user_id,
       std::string_view recovery_codes_hash_json) = 0;
+  /// @brief Atomically compares and swaps `recovery_codes_hash_json` to prevent concurrent recovery-code replay.
+  virtual StorageStatus compare_and_swap_user_recovery_codes_json(
+      std::string_view user_id,
+      std::string_view expected_old_json,
+      std::string_view new_json) = 0;
   /// @brief Registers or updates an enrolled device key bundle for a user.
   virtual StorageStatus register_device(const DeviceRecord& device) = 0;
   /// @brief Marks a device as revoked at @p revoked_at_ms.
@@ -554,6 +580,9 @@ class ITrackAStore {
   virtual StorageStatus set_chat_status(std::string_view chat_id,
                                         std::string_view status,
                                         std::optional<int64_t> archived_at_ms) = 0;
+  /// @brief Sets or clears the `needs_epoch_rotation` barrier on a Track A chat (`BD-4`).
+  virtual StorageStatus set_chat_needs_epoch_rotation(std::string_view chat_id,
+                                                      bool needs_rotation) = 0;
   /// @brief Hard-purges a Track A chat and all dependent rows in FK-safe order (CLI-only physical destruction).
   virtual StorageStatus purge_chat_hard_atomic(std::string_view chat_id) = 0;
   /// @brief Lists discoverable `public_channel` Track A chats matching optional title substring @p query.
@@ -721,6 +750,13 @@ class ITrackAStore {
       std::string_view chat_id) = 0;
   /// @brief Appends a newly signed `MerkleCheckpointRecord` for a Track A chat.
   virtual StorageStatus append_checkpoint(const MerkleCheckpointRecord& ckpt) = 0;
+  /// @brief Persists a signed `CheckpointKeyRotationCert` delegating `checkpoint_ed25519.key` (`KEY-4`).
+  virtual StorageStatus append_checkpoint_key_rotation(
+      const shared::crypto::CheckpointKeyRotationCert& cert,
+      int64_t created_at_ms) = 0;
+  /// @brief Lists all persisted `CheckpointKeyRotationCert` records ordered by `key_version ASC`.
+  virtual StorageResult<std::vector<shared::crypto::CheckpointKeyRotationCert>>
+  list_checkpoint_key_rotations() = 0;
   /// @brief Atomically links `prev_log_hash` to the chain tip and appends a tamper-evident `AuditLogRecord`.
   virtual StorageStatus append_audit_log(const AuditLogRecord& entry) = 0;
   /// @brief Lists up to @p limit recent audit log entries in reverse chronological order.
@@ -801,6 +837,27 @@ class ITrackAStore {
   /// @brief Lists all user IDs (`u_<uuidv7>`) currently blocked by @p blocker_user_id.
   virtual StorageResult<std::vector<std::string>> list_blocked_users(
       std::string_view blocker_user_id) = 0;
+
+  // ---------------------------------------------------------------------------
+  // Hosted GPG public key history (`user_gpg_keys` table)
+  // ---------------------------------------------------------------------------
+
+  /// @brief Inserts or updates a user's hosted OpenPGP public key history entry.
+  virtual StorageStatus upsert_user_gpg_key(const UserGpgKeyRecord& key) = 0;
+  /// @brief Lists all hosted OpenPGP keys (active, retired, revoked) for @p user_id, newest first.
+  virtual StorageResult<std::vector<UserGpgKeyRecord>> list_user_gpg_keys(
+      std::string_view user_id) = 0;
+  /// @brief Looks up a specific hosted OpenPGP key by `(user_id, fingerprint)`.
+  virtual StorageResult<UserGpgKeyRecord> find_user_gpg_key(std::string_view user_id,
+                                                            std::string_view fingerprint) = 0;
+  /// @brief Transitions all currently `"active"` hosted GPG keys for @p user_id to `"retired"`.
+  virtual StorageStatus retire_active_user_gpg_keys(std::string_view user_id,
+                                                    int64_t retired_at_ms) = 0;
+  /// @brief Updates a specific hosted GPG key's status (`"active"|"retired"|"revoked"`) and timestamp.
+  virtual StorageStatus update_user_gpg_key_status(std::string_view user_id,
+                                                   std::string_view fingerprint,
+                                                   std::string_view status,
+                                                   int64_t updated_at_ms) = 0;
 };
 
 }  // namespace teleneko::server::storage

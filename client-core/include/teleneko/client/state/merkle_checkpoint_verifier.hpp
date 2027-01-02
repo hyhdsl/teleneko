@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "teleneko/shared/crypto/checkpoint_key_rotation.hpp"
 #include "teleneko/shared/crypto/merkle_hash_tree.hpp"
 
 namespace teleneko::client::state {
@@ -76,6 +77,17 @@ class MerkleCheckpointVerifier {
       const std::array<uint8_t, 32>& leaf_hash,
       const std::vector<shared::crypto::MerkleProofStep>& proof,
       const ClientCheckpointView& checkpoint) noexcept;
+
+  /**
+   * @brief Smoothly rotates the pinned server checkpoint Ed25519 public key if and only if
+   *        @p cert carries a valid Ed25519 signature from the currently pinned public key (`KEY-4`).
+   *
+   * On failure, the currently pinned public key remains strictly unchanged.
+   */
+  bool apply_key_rotation_cert(const shared::crypto::CheckpointKeyRotationCert& cert) noexcept;
+
+  /// @brief Returns the currently pinned 32-byte server checkpoint Ed25519 public key.
+  const std::array<uint8_t, 32>& pinned_public_key() const noexcept { return server_pub_; }
 
  private:
   std::array<uint8_t, 32> server_pub_{};  ///< Pinned 32-byte Ed25519 server checkpoint public key.

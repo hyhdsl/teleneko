@@ -227,4 +227,108 @@ std::optional<SecureByteBuffer> TotpAuthenticator::decrypt_totp_secret(
   return XChaCha20Poly1305Cipher::decrypt(kek, nonce, ct, aad);
 }
 
+std::string TotpAuthenticator::base32_encode(std::span<const uint8_t> data) {
+  static constexpr char kBase32[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  std::string out;
+  out.reserve(((data.size() * 8U) + 4U) / 5U);
+  uint32_t buffer = 0;
+  int bits_left = 0;
+  for (uint8_t byte : data) {
+    buffer = (buffer << 8U) | static_cast<uint32_t>(byte);
+    bits_left += 8;
+    while (bits_left >= 5) {
+      bits_left -= 5;
+      out.push_back(kBase32[(buffer >> static_cast<uint32_t>(bits_left)) & 0x1FU]);
+    }
+  }
+  if (bits_left > 0) {
+    out.push_back(kBase32[(buffer << static_cast<uint32_t>(5 - bits_left)) & 0x1FU]);
+  }
+  return out;
+}
+
+std::optional<SecureByteBuffer> TotpAuthenticator::base32_decode(std::string_view encoded) {
+  std::vector<uint8_t> bytes;
+  bytes.reserve((encoded.size() * 5U) / 8U + 1U);
+  uint32_t buffer = 0;
+  int bits_left = 0;
+  bool seen_padding = false;
+  for (char ch : encoded) {
+    if (ch == ' ' || ch == '-' || ch == '\t' || ch == '\r' || ch == '\n') {
+      continue;
+    }
+    if (ch == '=') {
+      seen_padding = true;
+      continue;
+    }
+    if (seen_padding) {
+      return std::nullopt;
+    }
+    int val = -1;
+    if (ch >= 'A' && ch <= 'Z') {
+      val = ch - 'A';
+    } else if (ch >= 'a' && ch <= 'z') {
+      val = ch - 'a';
+    } else if (ch >= '2' && ch <= '7') {
+      val = 26 + (ch - '2');
+    } else {
+      return std::nullopt;
+    }
+    buffer = (buffer << 5U) | static_cast<uint32_t>(val);
+    bits_left += 5;
+    if (bits_left >= 8) {
+      bits_left -= 8;
+      bytes.push_back(static_cast<uint8_t>((buffer >> static_cast<uint32_t>(bits_left)) & 0xFFU));
+    }
+  }
+  if (bytes.empty()) {
+    return std::nullopt;
+  }
+  SecureByteBuffer out(bytes.size());
+  std::copy(bytes.begin(), bytes.end(), out.data());
+  wipe_memory(bytes.data(), bytes.size());
+  return out;
+}
+
+namespace {
+
+std::string percent_encode_uri_component(std::string_view s) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(s.size() * 2U);
+  for (char raw : s) {
+    const auto c = static_cast<unsigned char>(raw);
+    const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
+                            c == '~';
+    if (unreserved) {
+      out.push_back(static_cast<char>(c));
+    } else {
+      out.push_back('%');
+      out.push_back(kHex[(c >> 4U) & 0x0FU]);
+      out.push_back(kHex[c & 0x0FU]);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string TotpAuthenticator::build_otpauth_uri(std::string_view issuer,
+                                                 std::string_view account_name,
+                                                 std::span<const uint8_t> secret,
+                                                 uint32_t digits,
+                                                 uint32_t period_sec) {
+  const std::string eff_issuer = issuer.empty() ? "Teleneko" : std::string(issuer);
+  const std::string enc_issuer = percent_encode_uri_component(eff_issuer);
+  const std::string enc_account = percent_encode_uri_component(account_name);
+  const std::string b32 = base32_encode(secret);
+  return "otpauth://totp/" + enc_issuer + ":" + enc_account +
+         "?secret=" + b32 +
+         "&issuer=" + enc_issuer +
+         "&algorithm=SHA1" +
+         "&digits=" + std::to_string(digits) +
+         "&period=" + std::to_string(period_sec);
+}
+
 }  // namespace teleneko::shared::crypto

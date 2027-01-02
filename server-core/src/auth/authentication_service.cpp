@@ -7,8 +7,10 @@
 #include <nlohmann/json.hpp>
 #include <sodium.h>
 
+#include "teleneko/shared/crypto/gpg_detached_signer.hpp"
 #include "teleneko/shared/crypto/totp_authenticator.hpp"
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
+#include "teleneko/shared/protocol/message_content_codec.hpp"
 
 namespace teleneko::server::auth {
 
@@ -46,8 +48,71 @@ using shared::protocol::ProtocolErrorCode;
 
 AuthenticationService::AuthenticationService(
     storage::ITrackAStore& store,
-    std::optional<std::array<uint8_t, 32>> totp_kek)
-    : store_(store), totp_kek_(totp_kek) {}
+    std::optional<std::array<uint8_t, 32>> totp_kek,
+    bool require_totp_kek)
+    : store_(store), totp_kek_(totp_kek), require_totp_kek_(require_totp_kek) {}
+
+storage::StorageStatus AuthenticationService::verify_totp_or_recovery_atomic(
+    const storage::UserRecord& user,
+    std::string_view totp_code,
+    int64_t now_ms,
+    bool allow_recovery_code) {
+  if (!user.totp_enabled) {
+    return storage::StorageStatus::success();
+  }
+  if (totp_code.empty()) {
+    return storage::StorageStatus::error(ProtocolErrorCode::TotpRequired, "TOTP code required");
+  }
+
+  // Pre-classify 6-digit numeric TOTP vs recovery code format so an incorrect 6-digit TOTP
+  // NEVER triggers an 8x Argon2id scan across all stored recovery code hashes.
+  const bool looks_like_totp = is_six_digit_totp(totp_code);
+  if (looks_like_totp) {
+    std::optional<int64_t> accepted_step;
+    if (totp_kek_.has_value()) {
+      const auto decrypted = TotpAuthenticator::decrypt_totp_secret(
+          user.totp_secret_enc, *totp_kek_, user.user_id);
+      if (decrypted.has_value()) {
+        accepted_step = TotpAuthenticator::verify_code(
+            decrypted->span(), totp_code, now_ms / 1000LL, user.totp_last_step, 1);
+      }
+    } else if (!TotpAuthenticator::is_encrypted_totp_secret(user.totp_secret_enc)) {
+      accepted_step = TotpAuthenticator::verify_code(
+          user.totp_secret_enc, totp_code, now_ms / 1000LL, user.totp_last_step, 1);
+    }
+    if (!accepted_step.has_value()) {
+      return storage::StorageStatus::error(
+          ProtocolErrorCode::TotpInvalid, "invalid or replayed TOTP / recovery code");
+    }
+    // Conditional atomic advance: WHERE user_id = ? AND totp_last_step < ?
+    return store_.update_user_totp_step(user.user_id, *accepted_step);
+  }
+
+  if (allow_recovery_code && totp_code.size() >= 8U) {
+    try {
+      auto hashes = nlohmann::json::parse(user.recovery_codes_hash_json);
+      if (hashes.is_array()) {
+        for (size_t i = 0; i < hashes.size(); ++i) {
+          if (!hashes[i].is_string()) {
+            continue;
+          }
+          const std::string encoded = hashes[i].get<std::string>();
+          if (TotpAuthenticator::verify_secret_argon2id(encoded, totp_code)) {
+            hashes.erase(hashes.begin() + static_cast<ptrdiff_t>(i));
+            return store_.compare_and_swap_user_recovery_codes_json(
+                user.user_id, user.recovery_codes_hash_json, hashes.dump());
+          }
+        }
+      }
+    } catch (...) {
+      return storage::StorageStatus::error(
+          ProtocolErrorCode::TotpInvalid, "invalid or replayed TOTP / recovery code");
+    }
+  }
+
+  return storage::StorageStatus::error(
+      ProtocolErrorCode::TotpInvalid, "invalid or replayed TOTP / recovery code");
+}
 
 storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authenticate_user(
     std::string_view username,
@@ -80,69 +145,12 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::authentica
         ProtocolErrorCode::AuthenticationFailed, "invalid credentials");
   }
 
-  // 3. Enforce RFC 6238 TOTP 2FA with replay protection or single-use recovery code fallback.
+  // 3. Enforce RFC 6238 TOTP 2FA with atomic replay protection or single-use recovery code fallback.
   if (user.totp_enabled) {
-    if (totp_code.empty()) {
+    const auto totp_st = verify_totp_or_recovery_atomic(user, totp_code, now_ms, true);
+    if (!totp_st.ok()) {
       return storage::StorageResult<AuthenticatedPrincipal>::failure(
-          ProtocolErrorCode::TotpRequired, "TOTP code required");
-    }
-
-    // Pre-classify 6-digit numeric TOTP vs recovery code format so an incorrect 6-digit TOTP
-    // NEVER triggers an 8x Argon2id scan across all stored recovery code hashes (anti-CPU-amplification).
-    const bool looks_like_totp = is_six_digit_totp(totp_code);
-    std::optional<int64_t> accepted_step;
-    if (looks_like_totp) {
-      if (totp_kek_.has_value()) {
-        const auto decrypted = TotpAuthenticator::decrypt_totp_secret(
-            user.totp_secret_enc, *totp_kek_, user.user_id);
-        if (decrypted.has_value()) {
-          accepted_step = TotpAuthenticator::verify_code(
-              decrypted->span(), totp_code, now_ms / 1000LL, user.totp_last_step, 1);
-        }
-      } else if (!TotpAuthenticator::is_encrypted_totp_secret(user.totp_secret_enc)) {
-        accepted_step = TotpAuthenticator::verify_code(
-            user.totp_secret_enc, totp_code, now_ms / 1000LL, user.totp_last_step, 1);
-      }
-    }
-    if (accepted_step.has_value()) {
-      // Advance last_step monotonically so the same 30s TOTP code cannot be replayed.
-      if (auto st = store_.update_user_totp_step(user.user_id, *accepted_step); !st.ok()) {
-        return storage::StorageResult<AuthenticatedPrincipal>::failure(st.code, st.message);
-      }
-    } else if (!looks_like_totp && totp_code.size() >= 8U) {
-      // Fallback: check single-use Argon2id-hashed TOTP recovery codes and atomically consume on hit.
-      bool consumed_recovery = false;
-      try {
-        auto hashes = nlohmann::json::parse(user.recovery_codes_hash_json);
-        if (hashes.is_array()) {
-          for (size_t i = 0; i < hashes.size(); ++i) {
-            if (!hashes[i].is_string()) {
-              continue;
-            }
-            const std::string encoded = hashes[i].get<std::string>();
-            if (TotpAuthenticator::verify_secret_argon2id(encoded, totp_code)) {
-              // Remove matched hash immediately and persist updated array before granting access.
-              hashes.erase(hashes.begin() + static_cast<ptrdiff_t>(i));
-              const auto st = store_.update_user_recovery_codes_json(user.user_id, hashes.dump());
-              if (!st.ok()) {
-                return storage::StorageResult<AuthenticatedPrincipal>::failure(
-                    st.code, st.message);
-              }
-              consumed_recovery = true;
-              break;
-            }
-          }
-        }
-      } catch (...) {
-        consumed_recovery = false;
-      }
-      if (!consumed_recovery) {
-        return storage::StorageResult<AuthenticatedPrincipal>::failure(
-            ProtocolErrorCode::TotpInvalid, "invalid or replayed TOTP / recovery code");
-      }
-    } else {
-      return storage::StorageResult<AuthenticatedPrincipal>::failure(
-          ProtocolErrorCode::TotpInvalid, "invalid or replayed TOTP / recovery code");
+          totp_st.code, totp_st.message);
     }
   }
 
@@ -240,6 +248,10 @@ storage::StorageResult<std::vector<std::string>> AuthenticationService::provisio
     return storage::StorageResult<std::vector<std::string>>::failure(
         ProtocolErrorCode::NotFound, "active user not found");
   }
+  if (!user_res.value->totp_enabled) {
+    return storage::StorageResult<std::vector<std::string>>::failure(
+        ProtocolErrorCode::Forbidden, "cannot provision recovery codes when TOTP is disabled");
+  }
 
   // Generate fresh high-entropy codes, hash each with Argon2id, and store only the hashes.
   auto plaintext_codes = TotpAuthenticator::generate_recovery_codes(count);
@@ -283,26 +295,7 @@ storage::StorageStatus AuthenticationService::change_user_password(
   }
 
   if (user.totp_enabled) {
-    if (totp_code.empty()) {
-      return storage::StorageStatus::error(ProtocolErrorCode::TotpRequired, "TOTP code required");
-    }
-    std::optional<int64_t> accepted_step;
-    if (totp_kek_.has_value()) {
-      const auto decrypted = TotpAuthenticator::decrypt_totp_secret(
-          user.totp_secret_enc, *totp_kek_, user.user_id);
-      if (decrypted.has_value()) {
-        accepted_step = TotpAuthenticator::verify_code(
-            decrypted->span(), totp_code, now_ms / 1000LL, user.totp_last_step, 1);
-      }
-    } else if (!TotpAuthenticator::is_encrypted_totp_secret(user.totp_secret_enc)) {
-      accepted_step = TotpAuthenticator::verify_code(
-          user.totp_secret_enc, totp_code, now_ms / 1000LL, user.totp_last_step, 1);
-    }
-    if (!accepted_step.has_value()) {
-      return storage::StorageStatus::error(
-          ProtocolErrorCode::TotpInvalid, "invalid or replayed TOTP code");
-    }
-    if (auto st = store_.update_user_totp_step(user.user_id, *accepted_step); !st.ok()) {
+    if (auto st = verify_totp_or_recovery_atomic(user, totp_code, now_ms, true); !st.ok()) {
       return st;
     }
   }
@@ -430,6 +423,435 @@ void AuthenticationService::revoke_resume_tokens_for_user(std::string_view user_
       ++it;
     }
   }
+}
+
+storage::StorageResult<AuthenticationService::BeginTotpSetupResult>
+AuthenticationService::begin_totp_setup(std::string_view user_id,
+                                        std::string_view current_password,
+                                        std::string_view current_totp_code,
+                                        std::string_view issuer,
+                                        int64_t now_ms,
+                                        int64_t ttl_ms) {
+  if (require_totp_kek_ && !totp_kek_.has_value()) {
+    return storage::StorageResult<BeginTotpSetupResult>::failure(
+        ProtocolErrorCode::Forbidden,
+        "server requires TOTP KEK for at-rest encryption; refusing plaintext TOTP setup");
+  }
+  const auto user_res = store_.find_user_by_id(user_id);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageResult<BeginTotpSetupResult>::failure(
+        ProtocolErrorCode::NotFound, "active user not found");
+  }
+  const auto& user = *user_res.value;
+  if (!TotpAuthenticator::verify_secret_argon2id(user.password_hash, current_password)) {
+    return storage::StorageResult<BeginTotpSetupResult>::failure(
+        ProtocolErrorCode::AuthenticationFailed, "current password verification failed");
+  }
+  if (user.totp_enabled) {
+    const auto st = verify_totp_or_recovery_atomic(user, current_totp_code, now_ms, true);
+    if (!st.ok()) {
+      return storage::StorageResult<BeginTotpSetupResult>::failure(st.code, st.message);
+    }
+  }
+
+  auto secret = TotpAuthenticator::generate_secret();
+  const std::string base32 = TotpAuthenticator::base32_encode(secret.span());
+  const std::string uri = TotpAuthenticator::build_otpauth_uri(issuer, user.username, secret.span());
+  const int64_t expires_at = now_ms + std::max<int64_t>(1000LL, ttl_ms);
+
+  {
+    std::lock_guard<std::mutex> lock(pending_totp_mutex_);
+    // Evict expired entries opportunistically to bound memory.
+    for (auto it = pending_totp_setups_.begin(); it != pending_totp_setups_.end();) {
+      if (it->second.expires_at_ms <= now_ms) {
+        shared::crypto::wipe_memory(it->second.raw_secret.data(), it->second.raw_secret.size());
+        it = pending_totp_setups_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    auto prev = pending_totp_setups_.find(user.user_id);
+    if (prev != pending_totp_setups_.end()) {
+      shared::crypto::wipe_memory(prev->second.raw_secret.data(), prev->second.raw_secret.size());
+    }
+    PendingTotpSetupEntry entry;
+    entry.raw_secret.assign(secret.span().begin(), secret.span().end());
+    entry.expires_at_ms = expires_at;
+    entry.was_rotation = user.totp_enabled;
+    pending_totp_setups_[user.user_id] = std::move(entry);
+  }
+
+  return storage::StorageResult<BeginTotpSetupResult>::success(
+      BeginTotpSetupResult{base32, uri, expires_at});
+}
+
+storage::StorageResult<AuthenticationService::ConfirmTotpSetupResult>
+AuthenticationService::confirm_totp_setup(std::string_view user_id,
+                                          std::string_view new_totp_code,
+                                          int64_t now_ms,
+                                          size_t recovery_code_count) {
+  if (require_totp_kek_ && !totp_kek_.has_value()) {
+    return storage::StorageResult<ConfirmTotpSetupResult>::failure(
+        ProtocolErrorCode::Forbidden,
+        "server requires TOTP KEK for at-rest encryption; refusing plaintext TOTP commit");
+  }
+  const auto user_res = store_.find_user_by_id(user_id);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageResult<ConfirmTotpSetupResult>::failure(
+        ProtocolErrorCode::NotFound, "active user not found");
+  }
+
+  std::vector<uint8_t> candidate_secret;
+  bool was_rotation = false;
+  {
+    std::lock_guard<std::mutex> lock(pending_totp_mutex_);
+    const auto it = pending_totp_setups_.find(std::string(user_id));
+    if (it == pending_totp_setups_.end()) {
+      return storage::StorageResult<ConfirmTotpSetupResult>::failure(
+          ProtocolErrorCode::Forbidden, "no pending TOTP setup found for user");
+    }
+    if (now_ms > it->second.expires_at_ms) {
+      shared::crypto::wipe_memory(it->second.raw_secret.data(), it->second.raw_secret.size());
+      pending_totp_setups_.erase(it);
+      return storage::StorageResult<ConfirmTotpSetupResult>::failure(
+          ProtocolErrorCode::Forbidden, "pending TOTP setup expired; restart setup");
+    }
+    candidate_secret = it->second.raw_secret;
+    was_rotation = it->second.was_rotation;
+  }
+
+  struct SecretWiper {
+    std::vector<uint8_t>& buf;
+    ~SecretWiper() { shared::crypto::wipe_memory(buf.data(), buf.size()); }
+  } wiper{candidate_secret};
+
+  const auto accepted_step = TotpAuthenticator::verify_code(
+      candidate_secret, new_totp_code, now_ms / 1000LL, -1, 1);
+  if (!accepted_step.has_value()) {
+    return storage::StorageResult<ConfirmTotpSetupResult>::failure(
+        ProtocolErrorCode::TotpInvalid, "invalid 6-digit TOTP verification code");
+  }
+
+  std::vector<uint8_t> stored_secret;
+  if (totp_kek_.has_value()) {
+    const auto enc = TotpAuthenticator::encrypt_totp_secret(candidate_secret, *totp_kek_, user_id);
+    if (!enc.has_value()) {
+      return storage::StorageResult<ConfirmTotpSetupResult>::failure(
+          ProtocolErrorCode::InternalError, "failed to encrypt TOTP secret with server KEK");
+    }
+    stored_secret = *enc;
+  } else {
+    stored_secret = candidate_secret;
+  }
+
+  auto plaintext_codes = TotpAuthenticator::generate_recovery_codes(
+      recovery_code_count == 0 ? 8U : recovery_code_count);
+  nlohmann::json hashed = nlohmann::json::array();
+  for (const auto& code : plaintext_codes) {
+    const auto h = TotpAuthenticator::hash_secret_argon2id(code);
+    if (!h.has_value()) {
+      return storage::StorageResult<ConfirmTotpSetupResult>::failure(
+          ProtocolErrorCode::InternalError, "failed to hash recovery code");
+    }
+    hashed.push_back(*h);
+  }
+
+  const auto st = store_.update_user_totp_config(
+      user_id, stored_secret, true, *accepted_step, hashed.dump());
+  if (!st.ok()) {
+    return storage::StorageResult<ConfirmTotpSetupResult>::failure(st.code, st.message);
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(pending_totp_mutex_);
+    const auto it = pending_totp_setups_.find(std::string(user_id));
+    if (it != pending_totp_setups_.end()) {
+      shared::crypto::wipe_memory(it->second.raw_secret.data(), it->second.raw_secret.size());
+      pending_totp_setups_.erase(it);
+    }
+  }
+  revoke_resume_tokens_for_user(user_id);
+
+  return storage::StorageResult<ConfirmTotpSetupResult>::success(
+      ConfirmTotpSetupResult{was_rotation, std::move(plaintext_codes)});
+}
+
+storage::StorageStatus AuthenticationService::disable_totp(
+    std::string_view user_id,
+    std::string_view current_password,
+    std::string_view totp_or_recovery_code,
+    int64_t now_ms) {
+  const auto user_res = store_.find_user_by_id(user_id);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageStatus::error(ProtocolErrorCode::NotFound, "active user not found");
+  }
+  const auto& user = *user_res.value;
+  if (!TotpAuthenticator::verify_secret_argon2id(user.password_hash, current_password)) {
+    return storage::StorageStatus::error(
+        ProtocolErrorCode::AuthenticationFailed, "current password verification failed");
+  }
+  if (user.totp_enabled) {
+    if (auto st = verify_totp_or_recovery_atomic(user, totp_or_recovery_code, now_ms, true);
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  const auto st = store_.update_user_totp_config(user.user_id, {}, false, 0, "[]");
+  if (!st.ok()) {
+    return st;
+  }
+  {
+    std::lock_guard<std::mutex> lock(pending_totp_mutex_);
+    const auto it = pending_totp_setups_.find(user.user_id);
+    if (it != pending_totp_setups_.end()) {
+      shared::crypto::wipe_memory(it->second.raw_secret.data(), it->second.raw_secret.size());
+      pending_totp_setups_.erase(it);
+    }
+  }
+  revoke_resume_tokens_for_user(user.user_id);
+  return storage::StorageStatus::success();
+}
+
+storage::StorageResult<std::vector<std::string>>
+AuthenticationService::regenerate_recovery_codes(std::string_view user_id,
+                                                 std::string_view current_password,
+                                                 std::string_view totp_code,
+                                                 int64_t now_ms,
+                                                 size_t count) {
+  const auto user_res = store_.find_user_by_id(user_id);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageResult<std::vector<std::string>>::failure(
+        ProtocolErrorCode::NotFound, "active user not found");
+  }
+  const auto& user = *user_res.value;
+  if (!user.totp_enabled) {
+    return storage::StorageResult<std::vector<std::string>>::failure(
+        ProtocolErrorCode::Forbidden, "cannot regenerate recovery codes when TOTP is disabled");
+  }
+  if (!TotpAuthenticator::verify_secret_argon2id(user.password_hash, current_password)) {
+    return storage::StorageResult<std::vector<std::string>>::failure(
+        ProtocolErrorCode::AuthenticationFailed, "current password verification failed");
+  }
+  if (auto st = verify_totp_or_recovery_atomic(user, totp_code, now_ms, false); !st.ok()) {
+    return storage::StorageResult<std::vector<std::string>>::failure(st.code, st.message);
+  }
+  auto res = provision_totp_recovery_codes(user.user_id, count == 0 ? 8U : count);
+  if (res.ok()) {
+    revoke_resume_tokens_for_user(user.user_id);
+  }
+  return res;
+}
+
+storage::StorageResult<AuthenticationService::BeginGpgBindResult>
+AuthenticationService::begin_gpg_key_bind(std::string_view user_id,
+                                          std::string_view current_password,
+                                          std::string_view totp_code,
+                                          int64_t now_ms,
+                                          int64_t ttl_ms) {
+  const auto user_res = store_.find_user_by_id(user_id);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageResult<BeginGpgBindResult>::failure(
+        ProtocolErrorCode::NotFound, "active user not found");
+  }
+  const auto& user = *user_res.value;
+  if (!TotpAuthenticator::verify_secret_argon2id(user.password_hash, current_password)) {
+    return storage::StorageResult<BeginGpgBindResult>::failure(
+        ProtocolErrorCode::AuthenticationFailed, "current password verification failed");
+  }
+  if (user.totp_enabled) {
+    if (auto st = verify_totp_or_recovery_atomic(user, totp_code, now_ms, true); !st.ok()) {
+      return storage::StorageResult<BeginGpgBindResult>::failure(st.code, st.message);
+    }
+  }
+
+  auto raw = shared::crypto::SecureByteBuffer::random(16);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string nonce;
+  nonce.reserve(32U);
+  for (uint8_t b : raw.span()) {
+    nonce.push_back(kHex[(b >> 4U) & 0x0FU]);
+    nonce.push_back(kHex[b & 0x0FU]);
+  }
+  const int64_t expires_at = now_ms + std::max<int64_t>(1000LL, ttl_ms);
+  const std::string challenge = "teleneko.v1.gpg.pop\nuser_id=" + user.user_id +
+                                "\nnonce=" + nonce +
+                                "\nexpires_at_ms=" + std::to_string(expires_at) + "\n";
+  {
+    std::lock_guard<std::mutex> lock(pending_gpg_mutex_);
+    for (auto it = pending_gpg_challenges_.begin(); it != pending_gpg_challenges_.end();) {
+      if (it->second.expires_at_ms <= now_ms) {
+        it = pending_gpg_challenges_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    pending_gpg_challenges_[user.user_id] = PendingGpgBindEntry{nonce, challenge, expires_at};
+  }
+  return storage::StorageResult<BeginGpgBindResult>::success(
+      BeginGpgBindResult{std::move(nonce), std::move(challenge), expires_at});
+}
+
+storage::StorageResult<storage::UserGpgKeyRecord>
+AuthenticationService::commit_gpg_key_bind(std::string_view user_id,
+                                           std::string_view declared_fingerprint,
+                                           std::string_view public_key_armored,
+                                           std::string_view pop_armored_signature,
+                                           int64_t now_ms) {
+  const auto user_res = store_.find_user_by_id(user_id);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::NotFound, "active user not found");
+  }
+  if (!shared::protocol::MessageContentCodec::is_valid_gpg_fingerprint(declared_fingerprint)) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "declared GPG fingerprint must be 40 or 64 hex chars");
+  }
+  if (!shared::protocol::MessageContentCodec::is_valid_gpg_public_key_armored(public_key_armored)) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier, "invalid ASCII-armored PGP public key block");
+  }
+  if (!shared::protocol::MessageContentCodec::is_valid_gpg_signature_armored(pop_armored_signature)) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InvalidSignature, "missing or invalid detached GPG PoP signature");
+  }
+
+  PendingGpgBindEntry challenge;
+  {
+    std::lock_guard<std::mutex> lock(pending_gpg_mutex_);
+    const auto it = pending_gpg_challenges_.find(std::string(user_id));
+    if (it == pending_gpg_challenges_.end()) {
+      return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+          ProtocolErrorCode::Forbidden, "no active GPG bind challenge; call begin_gpg_key_bind first");
+    }
+    if (now_ms > it->second.expires_at_ms) {
+      pending_gpg_challenges_.erase(it);
+      return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+          ProtocolErrorCode::Forbidden, "GPG bind challenge expired");
+    }
+    challenge = it->second;
+  }
+
+  const std::string norm_fpr =
+      shared::protocol::MessageContentCodec::normalize_gpg_fingerprint(declared_fingerprint);
+
+  // Inspect public key block in an isolated keyring: enforce strictly 1 valid primary key
+  // and exact fingerprint match with the declared fingerprint.
+  const auto insp = shared::crypto::GpgDetachedSigner::inspect_public_key_armored(public_key_armored);
+  if (!insp.gpg_available) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InternalError, "server gpg binary unavailable for key verification");
+  }
+  if (!insp.ok) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier, insp.diagnostic);
+  }
+  if (insp.primary_fingerprint != norm_fpr) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InvalidIdentifier,
+        "declared GPG fingerprint does not match parsed primary key fingerprint");
+  }
+
+  // Verify Proof-of-Possession detached signature over the one-time server challenge.
+  const auto ver = shared::crypto::GpgDetachedSigner::verify_detached(
+      challenge.challenge_text, pop_armored_signature, public_key_armored, norm_fpr,
+      shared::crypto::GpgVerifyMode::Live);
+  if (!ver.valid) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::InvalidSignature, "GPG Proof-of-Possession signature verification failed");
+  }
+
+  // Prevent re-activating a previously revoked key fingerprint for this user.
+  const auto existing_key = store_.find_user_gpg_key(user_id, norm_fpr);
+  if (existing_key.ok() && existing_key.value->status == "revoked") {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(
+        ProtocolErrorCode::Forbidden, "cannot re-bind a previously revoked GPG key fingerprint");
+  }
+
+  // Retire any previously active key so historical messages signed by it remain verifiable.
+  if (auto st = store_.retire_active_user_gpg_keys(user_id, now_ms); !st.ok()) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(st.code, st.message);
+  }
+
+  storage::UserGpgKeyRecord rec;
+  rec.user_id = std::string(user_id);
+  rec.fingerprint = norm_fpr;
+  rec.public_key_armored = std::string(public_key_armored);
+  rec.status = "active";
+  rec.created_at_ms = now_ms;
+  if (auto st = store_.upsert_user_gpg_key(rec); !st.ok()) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(st.code, st.message);
+  }
+
+  // Mirror active key onto users profile columns for backward-compatible profile queries.
+  const auto& u = *user_res.value;
+  if (auto st = store_.update_user_profile(u.user_id, u.display_name, u.avatar_sha256, u.bio,
+                                           norm_fpr, public_key_armored);
+      !st.ok()) {
+    return storage::StorageResult<storage::UserGpgKeyRecord>::failure(st.code, st.message);
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(pending_gpg_mutex_);
+    pending_gpg_challenges_.erase(std::string(user_id));
+  }
+  return storage::StorageResult<storage::UserGpgKeyRecord>::success(std::move(rec));
+}
+
+storage::StorageStatus AuthenticationService::revoke_gpg_key(std::string_view user_id,
+                                                             std::string_view fingerprint,
+                                                             std::string_view current_password,
+                                                             std::string_view totp_code,
+                                                             int64_t now_ms) {
+  const auto user_res = store_.find_user_by_id(user_id);
+  if (!user_res.ok() || user_res.value->status != "active") {
+    return storage::StorageStatus::error(ProtocolErrorCode::NotFound, "active user not found");
+  }
+  const auto& user = *user_res.value;
+  if (!TotpAuthenticator::verify_secret_argon2id(user.password_hash, current_password)) {
+    return storage::StorageStatus::error(
+        ProtocolErrorCode::AuthenticationFailed, "current password verification failed");
+  }
+  if (user.totp_enabled) {
+    if (auto st = verify_totp_or_recovery_atomic(user, totp_code, now_ms, true); !st.ok()) {
+      return st;
+    }
+  }
+  if (!shared::protocol::MessageContentCodec::is_valid_gpg_fingerprint(fingerprint)) {
+    return storage::StorageStatus::error(
+        ProtocolErrorCode::InvalidIdentifier, "invalid GPG fingerprint");
+  }
+  const std::string norm_fpr =
+      shared::protocol::MessageContentCodec::normalize_gpg_fingerprint(fingerprint);
+  if (auto st = store_.update_user_gpg_key_status(user.user_id, norm_fpr, "revoked", now_ms);
+      !st.ok()) {
+    return st;
+  }
+  if (user.gpg_key_fingerprint == norm_fpr) {
+    (void)store_.update_user_profile(user.user_id, user.display_name, user.avatar_sha256,
+                                     user.bio, "", "");
+  }
+  return storage::StorageStatus::success();
+}
+
+storage::StorageResult<std::pair<std::string, std::vector<storage::UserGpgKeyRecord>>>
+AuthenticationService::list_user_gpg_keys(std::string_view user_id, std::string_view username) {
+  auto ures = !user_id.empty() ? store_.find_user_by_id(user_id)
+                               : store_.find_user_by_username(username);
+  if (!ures.ok() || ures.value->status != "active") {
+    return storage::StorageResult<
+        std::pair<std::string, std::vector<storage::UserGpgKeyRecord>>>::failure(
+        ProtocolErrorCode::NotFound, "active user not found");
+  }
+  auto keys = store_.list_user_gpg_keys(ures.value->user_id);
+  if (!keys.ok()) {
+    return storage::StorageResult<
+        std::pair<std::string, std::vector<storage::UserGpgKeyRecord>>>::failure(
+        keys.status.code, keys.status.message);
+  }
+  return storage::StorageResult<
+      std::pair<std::string, std::vector<storage::UserGpgKeyRecord>>>::success(
+      std::make_pair(ures.value->user_id, std::move(*keys.value)));
 }
 
 namespace {

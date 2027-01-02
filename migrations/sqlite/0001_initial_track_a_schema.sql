@@ -95,7 +95,8 @@ CREATE TABLE IF NOT EXISTS chats (
   allow_member_invite INTEGER NOT NULL DEFAULT 0 CHECK (allow_member_invite IN (0, 1)),
   extra_policy_json TEXT NOT NULL DEFAULT '{}',
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
-  archived_at_ms INTEGER
+  archived_at_ms INTEGER,
+  needs_epoch_rotation INTEGER NOT NULL DEFAULT 0 CHECK (needs_epoch_rotation IN (0, 1))
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS chat_members (
@@ -273,4 +274,25 @@ CREATE TABLE IF NOT EXISTS user_blocks (
   created_at_ms INTEGER NOT NULL,
   PRIMARY KEY (blocker_user_id, blocked_user_id),
   CHECK (blocker_user_id <> blocked_user_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS user_gpg_keys (
+  user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+  fingerprint TEXT NOT NULL CHECK (length(fingerprint) IN (40, 64)),
+  public_key_armored TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'retired', 'revoked')),
+  created_at_ms INTEGER NOT NULL,
+  retired_at_ms INTEGER,
+  revoked_at_ms INTEGER,
+  PRIMARY KEY (user_id, fingerprint)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_user_gpg_keys_user_status ON user_gpg_keys(user_id, status);
+
+CREATE TABLE IF NOT EXISTS checkpoint_key_rotations (
+  key_version INTEGER PRIMARY KEY CHECK (key_version >= 2),
+  old_ed25519_pub BLOB NOT NULL,
+  new_ed25519_pub BLOB NOT NULL,
+  valid_from_ms INTEGER NOT NULL,
+  signed_by_old_key BLOB NOT NULL,
+  created_at_ms INTEGER NOT NULL
 ) STRICT;

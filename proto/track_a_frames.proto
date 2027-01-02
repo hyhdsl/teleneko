@@ -135,6 +135,8 @@ message ChatSummaryItem {
   uint64 unread_mention_count = 18;        // Unread active messages mentioning caller or @all
   string status = 19;                      // "active" or "archived" (soft-archived; read-only)
   int64 archived_at_ms = 20;               // Archive timestamp (UTC ms) when status == "archived"
+  bytes announcement_sig = 21;             // 64-byte Ed25519 signature over the latest announcement
+  bool needs_epoch_rotation = 22;          // True when a private chat awaits client-sealed epoch keys
 }
 
 message ListChatsResponse {

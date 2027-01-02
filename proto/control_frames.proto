@@ -27,6 +27,15 @@ message AuditorPublicKeyInfo {
   bytes tak_x25519_pub = 2;      // 32-byte X25519 public key
 }
 
+// Signed delegation certificate for smooth checkpoint_ed25519.key rotation (KEY-4).
+message CheckpointKeyRotationCertPayload {
+  uint32 key_version = 1;
+  bytes old_ed25519_pub = 2;
+  bytes new_ed25519_pub = 3;
+  int64 valid_from_ms = 4;
+  bytes signed_by_old_key = 5;
+}
+
 message LoginResponse {
   string user_id = 1;            // u_<uuidv7>
   string device_id = 2;          // d_<uuidv7>
@@ -37,6 +46,7 @@ message LoginResponse {
   string audit_policy_mode = 7;  // "single" | "any_of_n" | "all_of_n"
   repeated AuditorPublicKeyInfo active_audit_auditors = 8;
   string session_resume_token = 9; // Single-use rotating RAM-only reconnect token (24h TTL)
+  repeated CheckpointKeyRotationCertPayload checkpoint_key_rotations = 10;
 }
 
 // Guest lease request (Track A only, gated by server_policies.guest_enabled).
@@ -120,6 +130,7 @@ message RegisterWithInviteResponse {
   string audit_policy_mode = 6;  // "single" | "any_of_n" | "all_of_n"
   repeated AuditorPublicKeyInfo active_audit_auditors = 7;
   string session_resume_token = 8; // Single-use rotating RAM-only reconnect token (24h TTL)
+  repeated CheckpointKeyRotationCertPayload checkpoint_key_rotations = 9;
 }
 
 // Public user profile update request (registered users only).
@@ -194,4 +205,90 @@ message UserSearchItem {
 
 message SearchUsersResponse {
   repeated UserSearchItem users = 1;
+}
+
+// Step 1 of two-step TOTP enrollment or secret rotation (pending in RAM with 5-minute TTL).
+message BeginTotpSetupRequest {
+  bytes current_password_proof = 1;
+  string current_totp_code = 2;      // Required when TOTP is already enabled (6-digit TOTP or recovery code)
+  string issuer = 3;                 // Optional authenticator app issuer label (defaults to "Teleneko")
+}
+
+message BeginTotpSetupResponse {
+  string secret_base32 = 1;          // RFC 4648 unpadded Base32 seed
+  string otpauth_uri = 2;            // Standard otpauth://totp/... provisioning URI
+  int64 expires_at_ms = 3;           // UTC epoch ms deadline for ConfirmTotpSetupRequest
+}
+
+// Step 2 of two-step TOTP enrollment or secret rotation.
+message ConfirmTotpSetupRequest {
+  string totp_code = 1;              // 6-digit TOTP generated from the pending secret
+}
+
+message ConfirmTotpSetupResponse {
+  bool totp_enabled = 1;
+  repeated string recovery_codes = 2; // Fresh single-use recovery codes shown once
+}
+
+// Disable TOTP 2FA and zero all stored TOTP state & recovery codes.
+message DisableTotpRequest {
+  bytes current_password_proof = 1;
+  string totp_code = 2;              // Current 6-digit TOTP or single-use recovery code
+}
+
+// Regenerate single-use recovery codes (requires totp_enabled == true).
+message RegenerateRecoveryCodesRequest {
+  bytes current_password_proof = 1;
+  string totp_code = 2;              // Current 6-digit TOTP code
+  uint32 count = 3;                  // Desired count (defaults to 8)
+}
+
+message RegenerateRecoveryCodesResponse {
+  repeated string recovery_codes = 1;
+}
+
+// Step 1 of Proof-of-Possession GPG public key bind or rotation.
+message BeginGpgBindRequest {
+  bytes current_password_proof = 1;
+  string totp_code = 2;              // Required when TOTP is enabled
+}
+
+message BeginGpgBindResponse {
+  string nonce = 1;                  // Hex one-time challenge nonce
+  string challenge_text = 2;         // Exact UTF-8 challenge text to detach-sign with the GPG private key
+  int64 expires_at_ms = 3;
+}
+
+// Step 2 of Proof-of-Possession GPG public key bind or rotation.
+message CommitGpgBindRequest {
+  string gpg_key_fingerprint = 1;    // Declared 40-hex (v4) or 64-hex (v5/v6) primary fingerprint
+  string gpg_public_key_armored = 2; // Single non-revoked ASCII-armored PGP public key block
+  string pop_armored_signature = 3;  // Detached PGP signature over BeginGpgBindResponse.challenge_text
+}
+
+message UserGpgKeyItem {
+  string fingerprint = 1;
+  string public_key_armored = 2;
+  string status = 3;                 // "active" | "retired" | "revoked"
+  int64 created_at_ms = 4;
+  int64 retired_at_ms = 5;
+  int64 revoked_at_ms = 6;
+}
+
+// Explicitly revoke a hosted GPG key (active or retired).
+message RevokeGpgKeyRequest {
+  string gpg_key_fingerprint = 1;
+  bytes current_password_proof = 2;
+  string totp_code = 3;
+}
+
+// Fetch a registered user's complete hosted GPG key history.
+message ListUserGpgKeysRequest {
+  string user_id = 1;
+  string username = 2;
+}
+
+message ListUserGpgKeysResponse {
+  string user_id = 1;
+  repeated UserGpgKeyItem keys = 2;
 }

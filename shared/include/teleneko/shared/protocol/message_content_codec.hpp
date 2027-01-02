@@ -90,6 +90,16 @@ struct GpgSignature {
 };
 
 /**
+ * @brief Context binding metadata for `teleneko.v2.gpg.content` anti-replay GPG signatures.
+ */
+struct GpgSignContext {
+  std::string chat_id;                   ///< Canonical Track A `c_<uuidv7>` chat identifier.
+  std::string sender_id;                 ///< Canonical `u_<uuidv7>` author identifier.
+  int64_t created_at_ms = 0;             ///< Canonical UTC epoch timestamp in milliseconds.
+  std::string content_scope = "message"; ///< `"message"` or `"announcement"`.
+};
+
+/**
  * @brief Canonical structured plaintext payload encrypted inside Track A & Track B messages.
  */
 struct StructuredMessageContent {
@@ -153,6 +163,13 @@ class MessageContentCodec {
    * announcements verify identically across platforms.
    */
   static std::string canonical_gpg_signable_text(const StructuredMessageContent& content);
+
+  /**
+   * @brief Produces the context-bound `teleneko.v2.gpg.content` canonical document preventing
+   *        cross-chat, cross-sender, cross-timestamp, and cross-scope GPG signature replay.
+   */
+  static std::string canonical_gpg_signable_text_v2(const StructuredMessageContent& content,
+                                                    const GpgSignContext& ctx);
 
   /**
    * @brief Validates all schema invariants on @p content.

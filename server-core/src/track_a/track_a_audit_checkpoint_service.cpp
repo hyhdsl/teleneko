@@ -137,6 +137,28 @@ storage::StorageResult<storage::MerkleCheckpointRecord> TrackAChatService::creat
   return storage::StorageResult<storage::MerkleCheckpointRecord>::success(std::move(ckpt));
 }
 
+storage::StorageResult<shared::crypto::CheckpointKeyRotationCert>
+TrackAChatService::rotate_checkpoint_signing_key(shared::crypto::Ed25519KeyPair new_keypair,
+                                                 uint32_t new_key_version,
+                                                 int64_t now_ms) {
+  const auto cert = shared::crypto::sign_checkpoint_key_rotation(
+      server_checkpoint_key_, new_keypair.public_key, new_key_version, now_ms);
+  if (!cert.has_value()) {
+    return storage::StorageResult<shared::crypto::CheckpointKeyRotationCert>::failure(
+        ProtocolErrorCode::InvalidIdentifier,
+        "invalid checkpoint key rotation parameters (key_version >= 2 and distinct key required)");
+  }
+  if (auto st = store_.append_checkpoint_key_rotation(*cert, now_ms); !st.ok()) {
+    return storage::StorageResult<shared::crypto::CheckpointKeyRotationCert>::failure(
+        st.code, st.message);
+  }
+  server_checkpoint_key_ = std::move(new_keypair);
+  (void)record_audit_event(
+      "system", "system", "SERVER_CHECKPOINT_KEY_ROTATED", std::nullopt, std::nullopt,
+      "{\"key_version\":" + std::to_string(new_key_version) + "}", now_ms);
+  return storage::StorageResult<shared::crypto::CheckpointKeyRotationCert>::success(*cert);
+}
+
 storage::StorageStatus TrackAChatService::record_audit_event(
     std::string_view actor_id,
     std::string_view actor_kind,

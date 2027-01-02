@@ -499,7 +499,8 @@ TEST(CoreDeepAdversarialTest, RbacGuestMuteKickBlockAndRevocationMatrix) {
   EXPECT_EQ(inv_blocked.status.code, ProtocolErrorCode::Forbidden);
 
   // 2e. Owner kicks member -> kicked member MUST be denied sync and read cursor updates.
-  ASSERT_TRUE(fx.track_a.kick_member_and_rotate_epoch(chat_id, owner.user_id, member.user_id, fx.now).ok());
+  const TrackAChatService::ClientWrappedEpochKeyMap kick_keys = {{owner.user_id, {0x01, 0x02}}};
+  ASSERT_TRUE(fx.track_a.kick_member_and_rotate_epoch(chat_id, owner.user_id, member.user_id, fx.now, &kick_keys).ok());
   EXPECT_EQ(fx.track_a.sync_messages(chat_id, member.user_id, 0, 10, fx.now).status.code,
             ProtocolErrorCode::Forbidden);
   EXPECT_EQ(fx.track_a.update_read_cursor(chat_id, member.user_id, 1, fx.now).code,

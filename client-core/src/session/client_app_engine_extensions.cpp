@@ -397,10 +397,138 @@ EngineResult<EmptyOk> ClientAppEngine::set_announcement(
     if (it != chats_.end()) {
       it->second.latest_announcement_id = ann_id;
       it->second.latest_announcement_blob = announcement_blob;
+      it->second.latest_announcement_sig = announcement_sig;
     }
   }
   notify_ui();
   return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<EmptyOk> ClientAppEngine::set_encrypted_announcement(
+    const std::string& chat_id,
+    std::string_view plaintext_body,
+    std::chrono::milliseconds timeout) {
+  uint64_t epoch = 0;
+  std::array<uint8_t, 32> epoch_key{};
+  std::string sender_id;
+  std::string sender_device_id;
+  SecureByteBuffer sign_sk(Ed25519KeyPair::kSecretKeyBytes);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!authenticated_ || is_guest_) {
+      return EngineResult<EmptyOk>::failure(ProtocolErrorCode::Forbidden,
+                                            "registered user required to set announcement");
+    }
+    const auto cit = chats_.find(chat_id);
+    if (cit == chats_.end()) {
+      return EngineResult<EmptyOk>::failure(ProtocolErrorCode::NotFound,
+                                            "chat not found in local state");
+    }
+    epoch = cit->second.current_epoch;
+    const auto key_opt = lookup_epoch_key_locked(chat_id, epoch);
+    if (!key_opt.has_value()) {
+      return EngineResult<EmptyOk>::failure(ProtocolErrorCode::NotFound,
+                                            "missing epoch key for encrypted announcement");
+    }
+    epoch_key = *key_opt;
+    sender_id = user_id_;
+    sender_device_id = device_id_;
+    std::copy(device_sign_seed_.begin(), device_sign_seed_.end(), sign_sk.data());
+    std::copy(device_sign_pub_.begin(), device_sign_pub_.end(), sign_sk.data() + 32U);
+  }
+
+  const std::string ann_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
+  const int64_t now = now_utc_ms();
+  const auto sealed = shared::crypto::EncryptedAnnouncementCodec::seal(
+      chat_id, ann_id, epoch, sender_id, sender_device_id, now, plaintext_body, epoch_key, sign_sk);
+  sodium_memzero(epoch_key.data(), epoch_key.size());
+  if (!sealed.has_value()) {
+    return EngineResult<EmptyOk>::failure(ProtocolErrorCode::InternalError,
+                                          "failed to seal encrypted announcement");
+  }
+
+  teleneko::proto::track_a::AnnouncementSetRequest req;
+  req.set_chat_id(chat_id);
+  req.set_announcement_id(ann_id);
+  req.set_announcement_blob(sealed->blob.data(), sealed->blob.size());
+  req.set_announcement_sig(sealed->sig.data(), sealed->sig.size());
+  const auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackAAnnouncementSet,
+                                  serialize_proto(req), timeout);
+  if (!rpc.ok) return EngineResult<EmptyOk>::failure(rpc.code, rpc.error);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto it = chats_.find(chat_id);
+    if (it != chats_.end()) {
+      it->second.latest_announcement_id = ann_id;
+      it->second.latest_announcement_blob = sealed->blob;
+      it->second.latest_announcement_sig.assign(sealed->sig.begin(), sealed->sig.end());
+    }
+  }
+  notify_ui();
+  return EngineResult<EmptyOk>::success(EmptyOk{});
+}
+
+EngineResult<shared::crypto::OpenedAnnouncement> ClientAppEngine::decrypt_chat_announcement(
+    const std::string& chat_id,
+    std::chrono::milliseconds timeout) {
+  std::string ann_id;
+  std::vector<uint8_t> blob;
+  std::vector<uint8_t> sig;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto cit = chats_.find(chat_id);
+    if (cit == chats_.end() || cit->second.latest_announcement_blob.empty()) {
+      return EngineResult<shared::crypto::OpenedAnnouncement>::failure(
+          ProtocolErrorCode::NotFound, "no announcement available for chat");
+    }
+    ann_id = cit->second.latest_announcement_id;
+    blob = cit->second.latest_announcement_blob;
+    sig = cit->second.latest_announcement_sig;
+  }
+
+  const auto meta = shared::crypto::EncryptedAnnouncementCodec::peek_metadata(blob);
+  if (!meta.has_value()) {
+    return EngineResult<shared::crypto::OpenedAnnouncement>::failure(
+        ProtocolErrorCode::InvalidSignature, "announcement blob is not a valid TKA1 envelope");
+  }
+
+  std::optional<std::array<uint8_t, 32>> epoch_key;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    epoch_key = lookup_epoch_key_locked(chat_id, meta->epoch);
+  }
+  if (!epoch_key.has_value()) {
+    return EngineResult<shared::crypto::OpenedAnnouncement>::failure(
+        ProtocolErrorCode::NotFound, "missing chat epoch key for announcement decryption");
+  }
+
+  const auto dir = lookup_user_devices(meta->sender_id, "", timeout, /*include_revoked=*/true);
+  if (!dir.ok) {
+    sodium_memzero(epoch_key->data(), epoch_key->size());
+    return EngineResult<shared::crypto::OpenedAnnouncement>::failure(dir.code, dir.error);
+  }
+  std::optional<std::array<uint8_t, 32>> sender_pub;
+  for (const auto& d : dir.value->devices) {
+    if (d.device_id == meta->sender_device_id) {
+      sender_pub = d.sign_ed25519_pub;
+      break;
+    }
+  }
+  if (!sender_pub.has_value()) {
+    sodium_memzero(epoch_key->data(), epoch_key->size());
+    return EngineResult<shared::crypto::OpenedAnnouncement>::failure(
+        ProtocolErrorCode::InvalidSignature, "announcement sender device public key not found");
+  }
+
+  auto opened = shared::crypto::EncryptedAnnouncementCodec::open_and_verify(
+      chat_id, ann_id, blob, sig, *epoch_key, *sender_pub);
+  sodium_memzero(epoch_key->data(), epoch_key->size());
+  if (!opened.has_value()) {
+    return EngineResult<shared::crypto::OpenedAnnouncement>::failure(
+        ProtocolErrorCode::InvalidSignature,
+        "announcement Ed25519 signature or AEAD verification failed");
+  }
+  return EngineResult<shared::crypto::OpenedAnnouncement>::success(std::move(*opened));
 }
 
 EngineResult<SendMessageResult> ClientAppEngine::forward_track_a_message(

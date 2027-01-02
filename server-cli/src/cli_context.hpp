@@ -69,6 +69,7 @@ struct StoreConnectionConfig {
   std::string mysql_ssl_key_pem;           ///< Optional PEM client private key for MySQL 8.0 mTLS.
   bool mysql_ssl_verify_server_cert = true;///< Verify MySQL server certificate when `mysql_ssl_ca_pem` is set.
   std::filesystem::path totp_kek_file;     ///< Optional 32-byte hex KEK file (`--totp-kek-file` / `TELENEKO_TOTP_KEK_FILE`).
+  bool require_totp_kek = false;           ///< When true, refuse writing plaintext TOTP secrets without a KEK file (`--require-totp-kek` / `TELENEKO_REQUIRE_TOTP_KEK`).
 
   /** @brief Returns `true` when MySQL backend is selected (`mysql_host` is non-empty). */
   bool uses_mysql() const noexcept { return !mysql_host.empty(); }

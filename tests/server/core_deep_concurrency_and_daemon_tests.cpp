@@ -790,6 +790,16 @@ TEST(CoreDeepDaemonTest, LiveServerDaemonBlackBoxTlsHttpAndSigtermGracefulExit) 
             "--config", toml_path.string().c_str(), static_cast<char*>(nullptr));
     ::_exit(127);
   }
+  struct DaemonKillGuard {
+    pid_t child = -1;
+    ~DaemonKillGuard() {
+      if (child > 0) {
+        ::kill(child, SIGKILL);
+        int st = 0;
+        (void)::waitpid(child, &st, 0);
+      }
+    }
+  } daemon_guard{pid};
 
   // Wait for TLS port to come online (up to 5 seconds).
   TlsClientConfig ccfg;
@@ -816,6 +826,10 @@ TEST(CoreDeepDaemonTest, LiveServerDaemonBlackBoxTlsHttpAndSigtermGracefulExit) 
   teleneko::proto::track_a::CreateChatRequest creq;
   creq.set_chat_type("group");
   creq.set_title("BlackBoxGroup");
+  const std::vector<uint8_t> opaque_bundle = {0x01, 0x02, 0x03, 0x04};
+  auto* kw = creq.add_client_wrapped_epoch_keys();
+  kw->set_principal_id(login->user_id());
+  kw->set_wrapped_epoch_key_for_devices(opaque_bundle.data(), opaque_bundle.size());
   std::string cwire;
   ASSERT_TRUE(creq.SerializeToString(&cwire));
   ASSERT_TRUE(cli.send_frame(

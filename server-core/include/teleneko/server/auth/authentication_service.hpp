@@ -46,13 +46,22 @@ class AuthenticationService {
   /**
    * @brief Constructs the authentication service backed by Track A storage.
    *
-   * @param store     Track A persistent repository (must outlive this service).
-   * @param totp_kek  Optional 32-byte server Key Encryption Key used to decrypt
-   *                  `"TKT1"` XChaCha20-Poly1305 encrypted TOTP secrets at rest.
+   * @param store            Track A persistent repository (must outlive this service).
+   * @param totp_kek         Optional 32-byte server Key Encryption Key used to encrypt/decrypt
+   *                         `"TKT1"` XChaCha20-Poly1305 encrypted TOTP secrets at rest.
+   * @param require_totp_kek When `true`, refuses to persist unencrypted plaintext TOTP secrets
+   *                         if @p totp_kek is not configured (production KEK enforcement).
    */
   explicit AuthenticationService(
       storage::ITrackAStore& store,
-      std::optional<std::array<uint8_t, 32>> totp_kek = std::nullopt);
+      std::optional<std::array<uint8_t, 32>> totp_kek = std::nullopt,
+      bool require_totp_kek = false);
+
+  /// @brief Toggles mandatory TOTP KEK enforcement (rejects plaintext secret writes when true).
+  void set_require_totp_kek(bool require) noexcept { require_totp_kek_ = require; }
+
+  /// @brief Returns true if mandatory TOTP KEK enforcement is enabled.
+  bool require_totp_kek() const noexcept { return require_totp_kek_; }
 
   /**
    * @brief Authenticates a registered user and enrolls or updates their device keys.
@@ -204,6 +213,115 @@ class AuthenticationService {
   /// @brief Immediately purges all RAM-only resume tokens bound to @p user_id.
   void revoke_resume_tokens_for_user(std::string_view user_id);
 
+  /**
+   * @brief Result of step 1 (`begin_totp_setup`) held in RAM until confirmed or expired.
+   */
+  struct BeginTotpSetupResult {
+    std::string secret_base32;  ///< Unpadded RFC 4648 Base32 shared secret.
+    std::string otpauth_uri;    ///< Standard `otpauth://totp/...` provisioning URI.
+    int64_t expires_at_ms = 0;  ///< Expiration deadline (UTC epoch ms; 5-minute TTL).
+  };
+
+  /**
+   * @brief Result of step 2 (`confirm_totp_setup`) after atomic DB activation.
+   */
+  struct ConfirmTotpSetupResult {
+    bool was_rotation = false;                 ///< True if replacing an existing TOTP secret.
+    std::vector<std::string> recovery_codes;   ///< Fresh single-use recovery codes shown once.
+  };
+
+  /**
+   * @brief Step 1 of two-step TOTP enrollment or secret rotation (RAM-only pending secret, 5-min TTL).
+   *
+   * Verifies @p current_password (and @p current_totp_code when TOTP is already enabled) without
+   * mutating the database. The user's existing TOTP state remains untouched until `confirm_totp_setup()`.
+   */
+  storage::StorageResult<BeginTotpSetupResult> begin_totp_setup(
+      std::string_view user_id,
+      std::string_view current_password,
+      std::string_view current_totp_code,
+      std::string_view issuer,
+      int64_t now_ms,
+      int64_t ttl_ms = 300'000LL);
+
+  /**
+   * @brief Step 2 of two-step TOTP enrollment/rotation: verifies 6-digit code against pending secret,
+   *        atomically commits encrypted secret + fresh recovery codes, and invalidates all resume tokens.
+   */
+  storage::StorageResult<ConfirmTotpSetupResult> confirm_totp_setup(
+      std::string_view user_id,
+      std::string_view new_totp_code,
+      int64_t now_ms,
+      size_t recovery_code_count = 8);
+
+  /**
+   * @brief Disables TOTP 2FA after verifying password and current TOTP/recovery code, atomically
+   *        zeroing `totp_enabled`, `totp_secret_enc`, `totp_last_step`, `recovery_codes_hash_json`,
+   *        and revoking all session resume tokens for @p user_id.
+   */
+  storage::StorageStatus disable_totp(std::string_view user_id,
+                                      std::string_view current_password,
+                                      std::string_view totp_or_recovery_code,
+                                      int64_t now_ms);
+
+  /**
+   * @brief Regenerates single-use recovery codes for an account with `totp_enabled == true`.
+   */
+  storage::StorageResult<std::vector<std::string>> regenerate_recovery_codes(
+      std::string_view user_id,
+      std::string_view current_password,
+      std::string_view totp_code,
+      int64_t now_ms,
+      size_t count = 8);
+
+  /**
+   * @brief Step 1 result of GPG Proof-of-Possession binding/rotation challenge.
+   */
+  struct BeginGpgBindResult {
+    std::string nonce;           ///< Random 128-bit hex challenge nonce.
+    std::string challenge_text;  ///< Canonical UTF-8 challenge to detach-sign with GPG private key.
+    int64_t expires_at_ms = 0;   ///< Challenge deadline (UTC epoch ms; 5-minute TTL).
+  };
+
+  /**
+   * @brief Step 1 of GPG public key bind/rotation: verifies password + TOTP and issues a one-time
+   *        RAM-only Proof-of-Possession challenge bound to `user_id` and `nonce`.
+   */
+  storage::StorageResult<BeginGpgBindResult> begin_gpg_key_bind(
+      std::string_view user_id,
+      std::string_view current_password,
+      std::string_view totp_code,
+      int64_t now_ms,
+      int64_t ttl_ms = 300'000LL);
+
+  /**
+   * @brief Step 2 of GPG public key bind/rotation: inspects armored public key (single valid primary
+   *        key matching declared fingerprint), verifies detached PoP signature over the challenge,
+   *        retires any previous active key in `user_gpg_keys`, and activates the new key.
+   */
+  storage::StorageResult<storage::UserGpgKeyRecord> commit_gpg_key_bind(
+      std::string_view user_id,
+      std::string_view declared_fingerprint,
+      std::string_view public_key_armored,
+      std::string_view pop_armored_signature,
+      int64_t now_ms);
+
+  /**
+   * @brief Explicitly revokes a user's active or retired hosted GPG public key after verifying
+   *        password + TOTP. Clears `users.gpg_*` if the revoked key was active.
+   */
+  storage::StorageStatus revoke_gpg_key(std::string_view user_id,
+                                        std::string_view fingerprint,
+                                        std::string_view current_password,
+                                        std::string_view totp_code,
+                                        int64_t now_ms);
+
+  /**
+   * @brief Lists all hosted GPG keys (`active`, `retired`, `revoked`) for @p user_id or @p username.
+   */
+  storage::StorageResult<std::pair<std::string, std::vector<storage::UserGpgKeyRecord>>>
+  list_user_gpg_keys(std::string_view user_id, std::string_view username = {});
+
  private:
   struct ResumeTokenEntry {
     std::string user_id;
@@ -211,10 +329,33 @@ class AuthenticationService {
     int64_t expires_at_ms = 0;
   };
 
+  struct PendingTotpSetupEntry {
+    std::vector<uint8_t> raw_secret;
+    int64_t expires_at_ms = 0;
+    bool was_rotation = false;
+  };
+
+  struct PendingGpgBindEntry {
+    std::string nonce;
+    std::string challenge_text;
+    int64_t expires_at_ms = 0;
+  };
+
+  /// @brief Shared atomic verifier for 6-digit TOTP or single-use recovery codes (replay-safe).
+  storage::StorageStatus verify_totp_or_recovery_atomic(const storage::UserRecord& user,
+                                                        std::string_view totp_code,
+                                                        int64_t now_ms,
+                                                        bool allow_recovery_code = true);
+
   storage::ITrackAStore& store_;                     ///< Track A repository for user, device, recovery code, and lease persistence.
-  std::optional<std::array<uint8_t, 32>> totp_kek_;  ///< Optional 256-bit KEK for decrypting at-rest TOTP secrets.
+  std::optional<std::array<uint8_t, 32>> totp_kek_;  ///< Optional 256-bit KEK for encrypting/decrypting at-rest TOTP secrets.
+  bool require_totp_kek_ = false;                    ///< When true, refuses silent plaintext TOTP secret writes.
   std::mutex resume_tokens_mutex_;                   ///< Protects RAM-only single-use reconnect tokens.
   std::unordered_map<std::string, ResumeTokenEntry> resume_tokens_;
+  std::mutex pending_totp_mutex_;                    ///< Protects RAM-only pending 2-step TOTP enrollments.
+  std::unordered_map<std::string, PendingTotpSetupEntry> pending_totp_setups_;
+  std::mutex pending_gpg_mutex_;                     ///< Protects RAM-only one-time GPG PoP challenges.
+  std::unordered_map<std::string, PendingGpgBindEntry> pending_gpg_challenges_;
 };
 
 }  // namespace teleneko::server::auth

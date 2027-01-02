@@ -95,7 +95,8 @@ CREATE TABLE IF NOT EXISTS chats (
   allow_member_invite TINYINT(1) NOT NULL DEFAULT 0,
   extra_policy_json TEXT NOT NULL,
   status ENUM('active', 'archived') NOT NULL DEFAULT 'active',
-  archived_at_ms BIGINT NULL
+  archived_at_ms BIGINT NULL,
+  needs_epoch_rotation TINYINT(1) NOT NULL DEFAULT 0
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS chat_members (
@@ -290,4 +291,26 @@ CREATE TABLE IF NOT EXISTS user_blocks (
   CHECK (blocker_user_id <> blocked_user_id),
   CONSTRAINT fk_blocks_blocker FOREIGN KEY (blocker_user_id) REFERENCES users(user_id) ON DELETE CASCADE,
   CONSTRAINT fk_blocks_blocked FOREIGN KEY (blocked_user_id) REFERENCES users(user_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS user_gpg_keys (
+  user_id VARCHAR(40) NOT NULL,
+  fingerprint VARCHAR(64) NOT NULL,
+  public_key_armored MEDIUMTEXT NOT NULL,
+  status ENUM('active', 'retired', 'revoked') NOT NULL DEFAULT 'active',
+  created_at_ms BIGINT NOT NULL,
+  retired_at_ms BIGINT NULL,
+  revoked_at_ms BIGINT NULL,
+  PRIMARY KEY (user_id, fingerprint),
+  INDEX idx_user_gpg_keys_user_status (user_id, status),
+  CONSTRAINT fk_user_gpg_keys_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS checkpoint_key_rotations (
+  key_version INT UNSIGNED PRIMARY KEY CHECK (key_version >= 2),
+  old_ed25519_pub VARBINARY(32) NOT NULL,
+  new_ed25519_pub VARBINARY(32) NOT NULL,
+  valid_from_ms BIGINT NOT NULL,
+  signed_by_old_key VARBINARY(64) NOT NULL,
+  created_at_ms BIGINT NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

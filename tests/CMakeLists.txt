@@ -196,6 +196,22 @@ if(TELENEKO_BUILD_SERVER AND TARGET teleneko_server_core)
           teleneko_project_options
       )
       gtest_discover_tests(teleneko_batch2_storage_cas_tests)
+
+      add_executable(teleneko_batch3_totp_gpg_session_crypto_tests
+        server/batch3_totp_gpg_session_crypto_tests.cpp
+      )
+      target_compile_definitions(teleneko_batch3_totp_gpg_session_crypto_tests PRIVATE
+        TELENEKO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+      )
+      target_link_libraries(teleneko_batch3_totp_gpg_session_crypto_tests
+        PRIVATE
+          teleneko_server_core
+          teleneko_client_core
+          teleneko_server_cli_lib
+          GTest::gtest_main
+          teleneko_project_options
+      )
+      gtest_discover_tests(teleneko_batch3_totp_gpg_session_crypto_tests)
     endif()
   endif()
 endif()
