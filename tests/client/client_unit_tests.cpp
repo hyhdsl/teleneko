@@ -8,6 +8,7 @@
 #include "inline_media_fallback_renderer.hpp"
 #include "markdown_terminal_renderer.hpp"
 #include "teleneko/client/config/client_runtime_config.hpp"
+#include "teleneko/client/network/proxy_tunnel_dialer.hpp"
 #include "teleneko/client/crypto/track_a_epoch_state.hpp"
 #include "teleneko/client/crypto/track_b_double_ratchet.hpp"
 #include "teleneko/client/media/in_memory_media_decoder.hpp"
@@ -369,6 +370,92 @@ TEST(LocalMessageSearchIndexAndVaultExtTest, IndexesSearchesDraftsAndPersistsHis
 
 TEST(TerminalUtf8InitTest, InitializesWithoutError) {
   EXPECT_TRUE(initialize_terminal_utf8_and_ansi());
+}
+
+TEST(ProxyUrlParserTest, AcceptsValidSchemesAndRejectsInvalidOrInjectedUrls) {
+  using teleneko::client::network::ProxyScheme;
+  using teleneko::client::network::parse_proxy_url;
+
+  std::string err;
+  {
+    const auto direct = parse_proxy_url("", &err);
+    ASSERT_TRUE(direct.has_value()) << err;
+    EXPECT_EQ(direct->scheme, ProxyScheme::Direct);
+    EXPECT_EQ(direct->redacted_summary(), "direct");
+  }
+  {
+    const auto socks = parse_proxy_url("socks5h://alice:p%40ss%3A1@127.0.0.1:10808", &err);
+    ASSERT_TRUE(socks.has_value()) << err;
+    EXPECT_EQ(socks->scheme, ProxyScheme::Socks5RemoteDns);
+    EXPECT_EQ(socks->host, "127.0.0.1");
+    EXPECT_EQ(socks->port, 10808U);
+    EXPECT_TRUE(socks->has_credentials);
+    EXPECT_EQ(socks->username, "alice");
+    EXPECT_EQ(socks->password, "p@ss:1");
+    const std::string redacted = socks->redacted_summary();
+    EXPECT_EQ(redacted, "socks5h://127.0.0.1:10808");
+    EXPECT_EQ(redacted.find("p@ss:1"), std::string::npos);
+  }
+  {
+    const auto socks_plain = parse_proxy_url("SOCKS5://[::1]:9050/", &err);
+    ASSERT_TRUE(socks_plain.has_value()) << err;
+    EXPECT_EQ(socks_plain->scheme, ProxyScheme::Socks5RemoteDns);
+    EXPECT_EQ(socks_plain->host, "::1");
+    EXPECT_EQ(socks_plain->port, 9050U);
+    EXPECT_FALSE(socks_plain->has_credentials);
+    EXPECT_EQ(socks_plain->redacted_summary(), "socks5h://[::1]:9050");
+  }
+  {
+    const auto http = parse_proxy_url("http://proxyuser:secret@proxy.example.org:3128", &err);
+    ASSERT_TRUE(http.has_value()) << err;
+    EXPECT_EQ(http->scheme, ProxyScheme::HttpConnect);
+    EXPECT_EQ(http->host, "proxy.example.org");
+    EXPECT_EQ(http->port, 3128U);
+    EXPECT_TRUE(http->has_credentials);
+    EXPECT_EQ(http->username, "proxyuser");
+    EXPECT_EQ(http->password, "secret");
+    EXPECT_EQ(http->redacted_summary(), "http://proxy.example.org:3128");
+  }
+
+  // Strictly reject unsupported schemes, invalid ports, header injection, and oversized RFC1929 creds.
+  EXPECT_FALSE(parse_proxy_url("https://127.0.0.1:8080", &err).has_value());
+  EXPECT_FALSE(parse_proxy_url("socks4://127.0.0.1:1080", &err).has_value());
+  EXPECT_FALSE(parse_proxy_url("127.0.0.1:1080", &err).has_value());
+  EXPECT_FALSE(parse_proxy_url("socks5h://127.0.0.1", &err).has_value());
+  EXPECT_FALSE(parse_proxy_url("socks5h://127.0.0.1:0", &err).has_value());
+  EXPECT_FALSE(parse_proxy_url("socks5h://127.0.0.1:70000", &err).has_value());
+  EXPECT_FALSE(parse_proxy_url("socks5h://::1:1080", &err).has_value());
+  EXPECT_FALSE(parse_proxy_url("http://127.0.0.1:8080/path", &err).has_value());
+  EXPECT_FALSE(parse_proxy_url("http://u:bad%0d%0aHeader@127.0.0.1:8080", &err).has_value());
+  EXPECT_FALSE(parse_proxy_url("http://u:p@127.0.0.1:8080\r\n", &err).has_value());
+  EXPECT_FALSE(parse_proxy_url("http://u:%ZZ@127.0.0.1:8080", &err).has_value());
+  const std::string long_user(256U, 'a');
+  EXPECT_FALSE(parse_proxy_url("socks5h://" + long_user + ":pw@127.0.0.1:1080", &err).has_value());
+}
+
+TEST(ClientRuntimeConfigTest, ProxyUrlRoundTripAndValidation) {
+  using teleneko::client::config::ClientRuntimeConfig;
+  using teleneko::client::config::ClientRuntimeConfigLoader;
+
+  ClientRuntimeConfig cfg;
+  cfg.server_host = "chat.example.net";
+  cfg.server_port = 7443;
+  cfg.proxy_url = "socks5h://localuser:localpass@127.0.0.1:10808";
+
+  std::string err;
+  ASSERT_TRUE(ClientRuntimeConfigLoader::validate(cfg, &err)) << err;
+  const std::string toml = ClientRuntimeConfigLoader::serialize_to_toml(cfg);
+
+  ClientRuntimeConfig loaded;
+  ASSERT_TRUE(ClientRuntimeConfigLoader::load_from_string(toml, loaded, &err)) << err;
+  EXPECT_EQ(loaded.proxy_url, cfg.proxy_url);
+  EXPECT_EQ(loaded.to_session_config().tls.proxy_url, cfg.proxy_url);
+
+  // Invalid proxy_url must be rejected during validation and loading.
+  cfg.proxy_url = "ftp://127.0.0.1:21";
+  EXPECT_FALSE(ClientRuntimeConfigLoader::validate(cfg, &err));
+  const std::string bad_toml = "[server]\nhost = \"127.0.0.1\"\nport = 7443\nproxy_url = \"bad://127.0.0.1:1080\"\n";
+  EXPECT_FALSE(ClientRuntimeConfigLoader::load_from_string(bad_toml, loaded, &err));
 }
 
 }  // namespace

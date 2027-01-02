@@ -263,6 +263,21 @@ if(TELENEKO_BUILD_SERVER AND TARGET teleneko_server_core)
       )
       add_dependencies(teleneko_batch6_l3_forensics_and_golden_tests teleneko-server)
       gtest_discover_tests(teleneko_batch6_l3_forensics_and_golden_tests)
+
+      add_executable(teleneko_proxy_tunnel_e2e_tests
+        server/proxy_tunnel_e2e_tests.cpp
+      )
+      target_compile_definitions(teleneko_proxy_tunnel_e2e_tests PRIVATE
+        TELENEKO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+      )
+      target_link_libraries(teleneko_proxy_tunnel_e2e_tests
+        PRIVATE
+          teleneko_server_core
+          teleneko_client_core
+          GTest::gtest_main
+          teleneko_project_options
+      )
+      gtest_discover_tests(teleneko_proxy_tunnel_e2e_tests)
     endif()
   endif()
 endif()
