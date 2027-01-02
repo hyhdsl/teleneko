@@ -9,7 +9,16 @@
  * @security Structural Track B Isolation Invariant: Track B (`s_<uuidv7>`) session
  *           keys, Double Ratchet states, and messages MUST NEVER be persisted to disk.
  *           `EncryptedLocalVault::validate()` strictly rejects any non-`c_<uuidv7>`
- *           chat identifier.
+ *           chat identifier across active chats, drafts, historical epoch keys, and
+ *           pinned Merkle checkpoints.
+ *
+ * Thread safety & zeroization boundary:
+ * - `EncryptedLocalVault` static methods are thread-safe (per-call unique temp filenames
+ *   via an atomic sequence counter avoid staging collisions across concurrent saves).
+ * - `LocalVaultData` is a value type; its destructor and `wipe()` zeroize the Ed25519
+ *   signing seed, X25519 static secret, and all Track A current/historical epoch keys.
+ *   Note that copies of `LocalVaultData` each own independent secret buffers that wipe on
+ *   destruction, so callers should prefer moving `LocalVaultData` where possible.
  */
 
 #pragma once
@@ -177,10 +186,15 @@ struct LocalVaultData {
  */
 class EncryptedLocalVault {
  public:
+  /// 4-byte ASCII magic identifying a Teleneko Key Vault v1 envelope (`"TKV1"`).
   static constexpr std::array<uint8_t, 4> kMagic = {'T', 'K', 'V', '1'};
+  /// Envelope format version byte (`0x01`); payload evolution uses `EXT1`/`EXT2`/`EXT3` trailers.
   static constexpr uint8_t kFormatVersion = 0x01;
+  /// Random Argon2id salt length in bytes (`crypto_pwhash_SALTBYTES`).
   static constexpr size_t kSaltBytes = 16;
+  /// Random XChaCha20-Poly1305 AEAD nonce length in bytes (192 bits).
   static constexpr size_t kNonceBytes = 24;
+  /// Fixed unencrypted envelope prefix size before ciphertext (`4 + 1 + 16 + 24 = 45` bytes).
   static constexpr size_t kHeaderBytes = 4 + 1 + kSaltBytes + kNonceBytes;
 
   /**

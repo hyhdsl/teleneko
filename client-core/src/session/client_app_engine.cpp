@@ -1,6 +1,20 @@
 /**
  * @file client_app_engine.cpp
  * @brief Implementation of the high-level thread-safe client application engine.
+ *
+ * Covers:
+ * - Strict mutex locking discipline (`state_mutex_` never held across blocking
+ *   RPC waits; `cb_mutex_` released before invoking `state_cb_`).
+ * - Client-side zero-plaintext Track A epoch sealing (`seal_epoch_key_for_users`)
+ *   and per-device X25519+XChaCha20 unsealing (`install_wrapped_epoch_key_locked`).
+ * - Ed25519 `sig_sender` verification strictly BEFORE `DualKeyEnvelope` decryption,
+ *   including revoked-device key prefetching for historical message verification.
+ * - Optional OpenPGP/GPG auto-signing on outbound Track A messages.
+ * - Encrypted `"TKV1"` vault load/save (EXT1/EXT2/EXT3 pins: `DB-1`, `DB-2`,
+ *   `GPG-4`, `KEY-2`, `KEY-6`) with structural exclusion of Track B (`s_*`).
+ * - Leave/kick local key & cache purge vs. soft-archive read-only retention (`BD-9`).
+ * - Same-account `"TKS1"` historical epoch key push ingestion (`KEY-3`).
+ * - Rotating resume-token reconnect recovery and thread-safe UI snapshots.
  */
 
 #include "teleneko/client/session/client_app_engine.hpp"
@@ -48,6 +62,10 @@ using detail::parse_proto;
 using detail::serialize_proto;
 using detail::wipe_string;
 
+/**
+ * @brief Order-independent structural equality check between two `AuditPolicyConfig`
+ *        snapshots + versions (`DB-1` TOFU pin comparison).
+ */
 bool audit_policies_equal(uint32_t ver_a,
                           const AuditPolicyConfig& a,
                           uint32_t ver_b,
@@ -72,6 +90,7 @@ bool audit_policies_equal(uint32_t ver_a,
   return true;
 }
 
+/** @brief Converts `AuditPolicyMode` enum into canonical EXT3 vault string form. */
 std::string audit_mode_to_string(AuditPolicyMode mode) {
   switch (mode) {
     case AuditPolicyMode::Single: return "single";
@@ -81,6 +100,10 @@ std::string audit_mode_to_string(AuditPolicyMode mode) {
   return "single";
 }
 
+/**
+ * @brief Extracts structurally valid `KEY-4` server checkpoint Ed25519 rotation
+ *        certificates from a login/register auth response protobuf.
+ */
 template <typename AuthRespProto>
 std::vector<shared::crypto::CheckpointKeyRotationCert> parse_checkpoint_rotations(
     const AuthRespProto& resp) {
@@ -111,6 +134,11 @@ ClientAppEngine::ClientAppEngine(config::ClientRuntimeConfig cfg)
 }
 
 ClientAppEngine::~ClientAppEngine() {
+  // Teardown ordering:
+  // 1. Latch shutting_down_ so no new reconnect recovery worker can spawn.
+  // 2. Disconnect session (wipes Track B sessions, stops Asio thread, fails pending RPCs).
+  // 3. Join any in-flight reconnect recovery thread before touching member state.
+  // 4. Zeroize all static device private keys, Track A epoch keys, and resume token.
   shutting_down_.store(true, std::memory_order_release);
   disconnect();
   {
@@ -137,6 +165,8 @@ void ClientAppEngine::set_state_change_callback(StateChangeCallback cb) {
 }
 
 void ClientAppEngine::notify_ui() {
+  // Copy callback under cb_mutex_ and invoke it unlocked so UI callbacks may
+  // freely call snapshot() or submit commands without risking lock inversion.
   StateChangeCallback cb_copy;
   {
     std::lock_guard<std::mutex> lock(cb_mutex_);
@@ -151,6 +181,7 @@ void ClientAppEngine::ensure_device_keys_locked() {
   if (device_keys_initialized_) return;
   if (sodium_init() < 0) return;
 
+  // Generate fresh Ed25519 signing seed and static X25519 DH keypair for first-time login.
   randombytes_buf(device_sign_seed_.data(), device_sign_seed_.size());
   (void)derive_ed25519_sk_from_seed(device_sign_seed_, device_sign_pub_);
 
@@ -161,6 +192,8 @@ void ClientAppEngine::ensure_device_keys_locked() {
 }
 
 void ClientAppEngine::purge_chat_local_state_locked(const std::string& chat_id) {
+  // BD-9: On voluntary leave or kick, immediately zeroize every Track A epoch key
+  // (current + historical) for this chat and drop local sync/checkpoint metadata.
   if (auto it = chat_epoch_keys_.find(chat_id); it != chat_epoch_keys_.end()) {
     for (auto& [ep, key] : it->second) {
       sodium_memzero(key.data(), key.size());
@@ -176,12 +209,15 @@ void ClientAppEngine::purge_chat_local_state_locked(const std::string& chat_id) 
 bool ClientAppEngine::apply_checkpoint_key_rotations_locked(
     const std::array<uint8_t, 32>& srv_ckpt,
     const std::vector<shared::crypto::CheckpointKeyRotationCert>& certs) {
+  // First connection (all-zero pin) adopts server_checkpoint_pub_ via TOFU.
   const bool had_pin = std::any_of(server_checkpoint_pub_.begin(), server_checkpoint_pub_.end(),
                                    [](uint8_t b) { return b != 0; });
   if (!had_pin || server_checkpoint_pub_ == srv_ckpt) {
     server_checkpoint_pub_ = srv_ckpt;
     return true;
   }
+  // Subsequent key changes MUST form a valid signed KEY-4 chain from the previously
+  // pinned key to the newly advertised key; unordered certs are chained iteratively.
   state::MerkleCheckpointVerifier verifier(server_checkpoint_pub_);
   bool advanced = true;
   while (advanced && verifier.pinned_public_key() != srv_ckpt) {
@@ -443,6 +479,8 @@ EngineResult<EmptyOk> ClientAppEngine::save_vault(const std::filesystem::path& p
       }
     }
 
+    // Split per-chat keys into the highest active epoch (base TKV1 section) and
+    // older epochs (EXT1 historical section); Track B sessions are never serialized.
     for (const auto& [cid, epoch_map] : chat_epoch_keys_) {
       if (epoch_map.empty()) continue;
       uint64_t max_epoch = 0;
@@ -500,6 +538,8 @@ EngineResult<EvtResponseFrame> ClientAppEngine::send_command_rpc(
 
   uint16_t req_id = 0;
   {
+    // Hold rpc_mutex_ across submit() + map insertion so an immediate loopback reply
+    // on the Asio thread cannot arrive before pending_rpcs_[req_id] is registered.
     std::lock_guard<std::mutex> lock(rpc_mutex_);
     req_id = session_->submit(std::move(cmd));
     if (req_id == 0) {
@@ -509,6 +549,7 @@ EngineResult<EvtResponseFrame> ClientAppEngine::send_command_rpc(
     pending_rpcs_[req_id] = pending;
   }
 
+  // Block without holding any engine mutex; clean up orphaned entry on timeout.
   if (future.wait_for(timeout) != std::future_status::ready) {
     std::lock_guard<std::mutex> lock(rpc_mutex_);
     pending_rpcs_.erase(req_id);
@@ -535,6 +576,7 @@ EngineResult<EvtResponseFrame> ClientAppEngine::send_rpc_frame(
 bool ClientAppEngine::install_wrapped_epoch_key_locked(const std::string& chat_id,
                                                        uint64_t epoch,
                                                        std::span<const uint8_t> wrapped_bundle) {
+  // Registered users unseal by device_id (`d_*`); ephemeral guests unseal by principal ID (`g_*`).
   const std::string slot_id = is_guest_ ? user_id_ : device_id_;
   if (wrapped_bundle.empty() || slot_id.empty() || !device_keys_initialized_) {
     return false;
@@ -571,6 +613,9 @@ std::optional<std::array<uint8_t, 32>> ClientAppEngine::lookup_epoch_key_locked(
 void ClientAppEngine::prefetch_sender_device_keys(
     const std::vector<std::pair<std::string, std::string>>& pairs,
     std::chrono::milliseconds timeout) {
+  // Identify unique sender user_ids missing from the local TOFU device key cache under
+  // state_mutex_, then issue network lookups *outside* state_mutex_ with include_revoked=true
+  // so historical messages sent by now-revoked devices can still pass sig_sender verification.
   std::vector<std::string> users_to_fetch;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -626,8 +671,9 @@ storage::CachedTrackAMessage ClientAppEngine::decode_sync_item_locked(
 
   if (!item.is_recalled() && item.has_envelope()) {
     const auto& env_pb = item.envelope();
-    // End-to-end client-side verification of Ed25519 sig_sender when the sender's
-    // device signing public key is pinned in the local TOFU cache.
+    // Security invariant: authenticate Ed25519 sig_sender strictly BEFORE attempting
+    // AEAD decryption whenever the sender's device signing public key is cached,
+    // failing closed on forged or tampered ciphertexts/metadata.
     if (!item.sender_device_id().empty()) {
       const auto kit = known_device_sign_pubs_.find(item.sender_id() + ":" + item.sender_device_id());
       if (kit != known_device_sign_pubs_.end()) {
@@ -1374,6 +1420,8 @@ EngineResult<SendMessageResult> ClientAppEngine::send_track_a_message(
   if (content.client_sent_at_ms == 0) {
     content.client_sent_at_ms = now_utc_ms();
   }
+  // Optional GPG auto-signing: attach an armored detached OpenPGP signature over
+  // the canonical message content BEFORE sealing into the Track A DualKeyEnvelope.
   if (cfg_.gpg_auto_sign_messages && !cfg_.gpg_key_fingerprint.empty() &&
       !content.gpg_signature.has_value()) {
     const auto gpg_res = crypto::GpgDetachedSigner::sign_message_content(
@@ -1487,6 +1535,7 @@ EngineResult<SendMessageResult> ClientAppEngine::send_track_a_message(
   std::string sender_device_id;
 
   auto built = build_request(req, epoch, sender_id, sender_device_id);
+  // If local epoch key is missing (e.g., freshly joined chat), refresh chats once and retry build.
   if (!built.ok && built.code == ProtocolErrorCode::NotFound) {
     (void)refresh_chats(timeout);
     built = build_request(req, epoch, sender_id, sender_device_id);
@@ -1497,6 +1546,8 @@ EngineResult<SendMessageResult> ClientAppEngine::send_track_a_message(
 
   auto rpc = send_rpc_frame(FrameTrack::TrackA, FrameMsgType::TrackASendMessage,
                             serialize_proto(req), timeout);
+  // Transparently recover from a concurrent epoch rotation race: refresh chat keys and
+  // re-seal + re-sign the message once under the new epoch.
   if (!rpc.ok && rpc.code == ProtocolErrorCode::Forbidden &&
       rpc.error.find("epoch") != std::string::npos) {
     (void)refresh_chats(timeout);
@@ -1970,6 +2021,8 @@ ClientUiSnapshot ClientAppEngine::snapshot() const {
   snap.reconnect_recovery_count = reconnect_recovery_count_;
   snap.last_status_message = last_status_message_;
 
+  // Sort chats by most recent activity (`latest_chat_seq` desc, tie-break by `chat_id`)
+  // and prune expired typing indicators before returning the immutable UI snapshot.
   snap.chats.reserve(chats_.size());
   for (const auto& [cid, view] : chats_) {
     snap.chats.push_back(view);
@@ -2372,6 +2425,9 @@ void ClientAppEngine::handle_server_push(const EvtServerPushFrame& push) {
 }
 
 void ClientAppEngine::trigger_reconnect_recovery() {
+  // Offload blocking resume-token re-authentication and incremental sync onto a
+  // dedicated background worker thread so the Asio event callback thread never blocks
+  // waiting on its own RPC futures.
   if (shutting_down_.load(std::memory_order_acquire)) return;
   if (recovery_in_progress_.exchange(true)) return;
 

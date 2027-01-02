@@ -6,6 +6,12 @@
  * management and asynchronous wire framing. Frontends submit `ClientCommand` values
  * (receiving a `uint16_t request_id` for correlation) and consume `ClientEvent` values
  * via either a callback or a thread-safe polling queue.
+ *
+ * Thread safety & zeroization:
+ * - All command and event structs are self-contained value types safely moved
+ *   between frontend threads and the background `AsyncClientSession` I/O thread.
+ * - `CmdAuthenticateLogin` and `CmdRegisterWithInvite` carry transient password
+ *   proofs/tokens; callers should avoid logging or retaining them past `submit()`.
  */
 
 #pragma once
@@ -45,36 +51,36 @@ struct ClientSessionConfig {
  * @brief Authenticate a registered user device over the active TLS 1.3 session.
  */
 struct CmdAuthenticateLogin {
-  std::string username;
-  std::string password;
-  std::string totp_code;
-  std::string device_id;
-  std::string device_name;
-  std::array<uint8_t, 32> device_sign_pub{};
-  std::array<uint8_t, 32> device_dh_pub{};
-  std::string session_resume_token;
+  std::string username;                     ///< Account username (empty when resuming by token only).
+  std::string password;                     ///< Password proof string (empty when resuming by token).
+  std::string totp_code;                    ///< Optional 6-digit TOTP code when MFA is enabled.
+  std::string device_id;                    ///< Canonical device ID (`d_<uuidv7>`).
+  std::string device_name;                  ///< Human-readable device label.
+  std::array<uint8_t, 32> device_sign_pub{};///< 32-byte Ed25519 device signing public key.
+  std::array<uint8_t, 32> device_dh_pub{};  ///< 32-byte X25519 device key-agreement public key.
+  std::string session_resume_token;         ///< Optional short-lived resume token for passwordless reconnect.
 };
 
 /**
  * @brief Self-register a new user account with an admin-issued invite token and enroll initial device.
  */
 struct CmdRegisterWithInvite {
-  std::string invite_token;
-  std::string username;
-  std::string password;
-  std::string device_name;
-  std::array<uint8_t, 32> device_sign_pub{};
-  std::array<uint8_t, 32> device_dh_pub{};
+  std::string invite_token;                 ///< One-time administrator-issued registration invite token.
+  std::string username;                     ///< Desired account username.
+  std::string password;                     ///< Account password proof.
+  std::string device_name;                  ///< Human-readable label for the initial device.
+  std::array<uint8_t, 32> device_sign_pub{};///< 32-byte Ed25519 initial device signing public key.
+  std::array<uint8_t, 32> device_dh_pub{};  ///< 32-byte X25519 initial device DH public key.
 };
 
 /**
  * @brief Send any framed Control, Track A, or Track B wire payload with automatic `request_id`.
  */
 struct CmdSendWireFrame {
-  shared::protocol::FrameTrack track = shared::protocol::FrameTrack::Control;
-  shared::protocol::FrameMsgType msg_type = shared::protocol::FrameMsgType::ControlHeartbeat;
-  std::vector<uint8_t> payload;
-  uint16_t flags = 0;
+  shared::protocol::FrameTrack track = shared::protocol::FrameTrack::Control; ///< Target logical track.
+  shared::protocol::FrameMsgType msg_type = shared::protocol::FrameMsgType::ControlHeartbeat; ///< Frame opcode.
+  std::vector<uint8_t> payload;             ///< Serialized protobuf/binary frame payload.
+  uint16_t flags = 0;                       ///< Optional 16-bit frame header flags.
 };
 
 /**
@@ -98,27 +104,27 @@ using ClientCommand = std::variant<CmdAuthenticateLogin,
  * @brief Emitted when the TLS 1.3 handshake to the server completes.
  */
 struct EvtConnected {
-  std::string host;
-  uint16_t port = 0;
+  std::string host;   ///< Connected server hostname or IP literal.
+  uint16_t port = 0;  ///< Connected server TCP port.
 };
 
 /**
  * @brief Emitted when the TLS 1.3 session disconnects or fails to connect.
  */
 struct EvtDisconnected {
-  std::string reason;
-  bool will_reconnect = false;
+  std::string reason;          ///< Human-readable diagnostic reason for the drop/failure.
+  bool will_reconnect = false; ///< True if exponential-backoff auto-reconnect has been scheduled.
 };
 
 /**
  * @brief Correlated response frame matching a previously submitted `request_id != 0`.
  */
 struct EvtResponseFrame {
-  uint16_t request_id = 0;
-  shared::protocol::FrameTrack track = shared::protocol::FrameTrack::Control;
-  shared::protocol::FrameMsgType msg_type = shared::protocol::FrameMsgType::ControlHeartbeat;
-  uint16_t flags = 0;
-  std::vector<uint8_t> payload;
+  uint16_t request_id = 0;    ///< Non-zero correlation ID matching the caller's `submit()` return value.
+  shared::protocol::FrameTrack track = shared::protocol::FrameTrack::Control; ///< Wire track.
+  shared::protocol::FrameMsgType msg_type = shared::protocol::FrameMsgType::ControlHeartbeat; ///< Response opcode.
+  uint16_t flags = 0;         ///< Header bit flags from the server frame.
+  std::vector<uint8_t> payload; ///< Raw response protobuf/binary payload.
 };
 
 /**
@@ -127,20 +133,20 @@ struct EvtResponseFrame {
  *        `TrackBRatchetMessage`, or `TrackBShutdownWipe`.
  */
 struct EvtServerPushFrame {
-  shared::protocol::FrameTrack track = shared::protocol::FrameTrack::TrackA;
-  shared::protocol::FrameMsgType msg_type = shared::protocol::FrameMsgType::TrackAMessagePush;
-  uint16_t flags = 0;
-  std::vector<uint8_t> payload;
+  shared::protocol::FrameTrack track = shared::protocol::FrameTrack::TrackA; ///< Wire track.
+  shared::protocol::FrameMsgType msg_type = shared::protocol::FrameMsgType::TrackAMessagePush; ///< Push opcode.
+  uint16_t flags = 0;         ///< Header bit flags from the server frame.
+  std::vector<uint8_t> payload; ///< Raw push protobuf/binary payload.
 };
 
 /**
  * @brief Parsed `ControlError` frame returned by the server.
  */
 struct EvtProtocolError {
-  uint16_t request_id = 0;
-  shared::protocol::ProtocolErrorCode code = shared::protocol::ProtocolErrorCode::InternalError;
-  std::string message;
-  std::string correlation_id;
+  uint16_t request_id = 0;    ///< Correlated client `request_id`, or `0` for session-level errors.
+  shared::protocol::ProtocolErrorCode code = shared::protocol::ProtocolErrorCode::InternalError; ///< Wire error code.
+  std::string message;        ///< Server-supplied diagnostic message.
+  std::string correlation_id; ///< Server log correlation ID for support/debugging.
 };
 
 /**

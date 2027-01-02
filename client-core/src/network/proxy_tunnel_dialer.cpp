@@ -1,6 +1,8 @@
 /**
  * @file proxy_tunnel_dialer.cpp
- * @brief Pure-Asio RFC 1928/1929 SOCKS5 and HTTP/1.1 CONNECT tunnel dialer implementation.
+ * @brief Pure-Asio RFC 1928/1929 SOCKS5 (`socks5h://` remote DNS ATYP `0x03`, `socks5://`)
+ *        and HTTP/1.1 `CONNECT` tunnel dialer implementation with CRLF/NUL injection
+ *        defenses, credential RAM zeroization, and redacted error reporting.
  */
 
 #include "teleneko/client/network/proxy_tunnel_dialer.hpp"
@@ -20,8 +22,10 @@ namespace teleneko::client::network {
 
 namespace {
 
+/// Cap on HTTP/1.1 CONNECT proxy response headers to prevent unbounded memory growth.
 constexpr size_t kMaxHttpConnectHeaderBytes = 8192U;
 
+/// Defense-in-depth RAM wipe for credential strings (libsodium + OpenSSL cleanse).
 void wipe_string_memory(std::string& s) noexcept {
   if (!s.empty()) {
     sodium_memzero(s.data(), s.size());
@@ -30,6 +34,7 @@ void wipe_string_memory(std::string& s) noexcept {
   }
 }
 
+/// Defense-in-depth RAM wipe for transient handshake wire buffers holding auth payloads.
 void wipe_vector_memory(std::vector<uint8_t>& v) noexcept {
   if (!v.empty()) {
     sodium_memzero(v.data(), v.size());
@@ -38,6 +43,8 @@ void wipe_vector_memory(std::vector<uint8_t>& v) noexcept {
   }
 }
 
+/// Rejects ASCII control characters (`<= 0x20`, `0x7F`) and whitespace in URLs/hostnames
+/// to prevent HTTP request smuggling, header injection, and ambiguous authority parsing.
 bool has_forbidden_ctrl_or_space(std::string_view sv) noexcept {
   for (const char c : sv) {
     const auto u = static_cast<unsigned char>(c);
@@ -48,6 +55,8 @@ bool has_forbidden_ctrl_or_space(std::string_view sv) noexcept {
   return false;
 }
 
+/// Rejects CR, LF, or NUL bytes inside percent-decoded proxy credentials so crafted
+/// percent-encodings (e.g., `%0d%0a`) cannot inject extra HTTP CONNECT headers.
 bool has_forbidden_crlf_or_nul(std::string_view sv) noexcept {
   for (const char c : sv) {
     if (c == '\r' || c == '\n' || c == '\0') {
@@ -57,6 +66,7 @@ bool has_forbidden_crlf_or_nul(std::string_view sv) noexcept {
   return false;
 }
 
+/// Converts a single ASCII hex digit into `[0..15]`, or `-1` on invalid input.
 int hex_nibble(char c) noexcept {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
@@ -64,6 +74,7 @@ int hex_nibble(char c) noexcept {
   return -1;
 }
 
+/// RFC 3986 percent-decoder for proxy userinfo; fails closed on truncated/malformed `%XX`.
 std::optional<std::string> percent_decode(std::string_view input) {
   std::string out;
   out.reserve(input.size());
@@ -118,6 +129,7 @@ std::string socks5_reply_name(uint8_t rep) {
   }
 }
 
+/// Formats `host:port` for HTTP/1.1 CONNECT authority, enclosing bare IPv6 literals in `[...]`.
 std::string format_http_authority(std::string_view host, uint16_t port) {
   if (host.find(':') != std::string_view::npos &&
       (host.empty() || host.front() != '[')) {
@@ -126,6 +138,12 @@ std::string format_http_authority(std::string_view host, uint16_t port) {
   return std::string(host) + ":" + std::to_string(port);
 }
 
+/**
+ * @brief Self-retaining async state machine driving a single direct or proxied TCP dial.
+ *
+ * Guarantees `on_done` is invoked at most once (`finished` guard) and scrubs all
+ * credential and auth-payload buffers before invoking the callback or destroying state.
+ */
 struct ProxyDialState : std::enable_shared_from_this<ProxyDialState> {
   asio::ip::tcp::socket& socket;
   asio::ip::tcp::resolver& resolver;
@@ -256,6 +274,7 @@ struct ProxyDialState : std::enable_shared_from_this<ProxyDialState> {
 
   // ---- RFC 1928 / RFC 1929 SOCKS5 handshake ----
 
+  /// Step 1 (RFC 1928): offer NO AUTH (`0x00`), plus USERNAME/PASSWORD (`0x02`) if configured.
   void start_socks5_greeting() {
     write_buf.clear();
     if (proxy.has_credentials) {
@@ -309,6 +328,8 @@ struct ProxyDialState : std::enable_shared_from_this<ProxyDialState> {
         });
   }
 
+  /// Step 2 (RFC 1929): send `[0x01, ulen, uname, plen, passwd]`, scrub `write_buf`
+  /// immediately upon write completion, and expect `[0x01, 0x00]` status.
   void send_socks5_userpass_auth() {
     write_buf.clear();
     write_buf.reserve(3U + proxy.username.size() + proxy.password.size());
@@ -344,6 +365,9 @@ struct ProxyDialState : std::enable_shared_from_this<ProxyDialState> {
         });
   }
 
+  /// Step 3 (RFC 1928): issue `CMD=CONNECT (0x01)`. Uses `ATYP=0x01` (IPv4) or
+  /// `ATYP=0x04` (IPv6) for IP literals, and `ATYP=0x03` (DOMAINNAME) for hostnames
+  /// so DNS resolution occurs remotely at the proxy (preventing local DNS leaks).
   void send_socks5_connect() {
     write_buf.clear();
     write_buf.push_back(0x05U);  // VER
@@ -398,6 +422,9 @@ struct ProxyDialState : std::enable_shared_from_this<ProxyDialState> {
                                      "SOCKS5 CONNECT rejected: " + socks5_reply_name(rep));
                   return;
                 }
+                // Drain the remaining BND.ADDR + BND.PORT bytes so the TCP stream is
+                // cleanly positioned at byte 0 of the upcoming TLS 1.3 handshake:
+                // IPv4 (4+2=6B), IPv6 (16+2=18B), or Domain (1B len + len + 2B port).
                 if (atyp == 0x01U) {
                   self->drain_socks5_tail(6U);
                 } else if (atyp == 0x04U) {
@@ -438,6 +465,8 @@ struct ProxyDialState : std::enable_shared_from_this<ProxyDialState> {
 
   // ---- HTTP/1.1 CONNECT handshake ----
 
+  /// Sends `CONNECT host:port HTTP/1.1` with optional `Proxy-Authorization: Basic`
+  /// header, wiping all transient plaintext/Base64 credential buffers immediately.
   void start_http_connect() {
     const std::string authority = format_http_authority(target_host, target_port);
     std::string req;
@@ -466,6 +495,7 @@ struct ProxyDialState : std::enable_shared_from_this<ProxyDialState> {
     asio::async_write(
         socket, asio::buffer(write_buf),
         [self](const asio::error_code& ec, std::size_t) {
+          // Scrub the wire request buffer (containing Basic auth) as soon as it leaves RAM.
           wipe_vector_memory(self->write_buf);
           if (ec) {
             self->complete_err(ec, "HTTP CONNECT request write failed: " + ec.message());
@@ -477,6 +507,9 @@ struct ProxyDialState : std::enable_shared_from_this<ProxyDialState> {
         });
   }
 
+  /// Reads the proxy's HTTP response strictly 1 byte at a time until `\r\n\r\n`
+  /// (bounded by `kMaxHttpConnectHeaderBytes`) so we NEVER over-read into the
+  /// subsequent TLS 1.3 record stream on the underlying TCP socket.
   void read_next_http_byte() {
     auto self = shared_from_this();
     asio::async_read(
@@ -696,6 +729,8 @@ void async_connect_tcp_or_proxy(asio::ip::tcp::socket& socket,
                                 uint16_t target_port,
                                 std::string proxy_url,
                                 ProxyConnectCallback on_done) {
+  // Parse proxy URL and immediately scrub the caller-copied URL string so any
+  // embedded credentials only live inside the zeroizing ProxyEndpointConfig.
   std::string parse_err;
   auto parsed = parse_proxy_url(proxy_url, &parse_err);
   wipe_string_memory(proxy_url);

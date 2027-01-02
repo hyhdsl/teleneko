@@ -1,7 +1,9 @@
 /**
  * @file tls_binary_client.cpp
- * @brief Implementation of TLS 1.3 client context creation, binary frame
- *        serialization/deserialization, and control-plane login handshake.
+ * @brief Implementation of TLS 1.3-only client context creation, SAN/IP hostname
+ *        verification, constant-time `KEY-6` multi-SPKI SHA-256 leaf pinning,
+ *        proxy-tunneled connect with bounded deadline, binary frame I/O, and
+ *        control-plane login handshake.
  */
 
 #include "teleneko/client/network/tls_binary_client.hpp"
@@ -136,6 +138,8 @@ bool verify_peer_spki_sha256_any(SSL* ssl,
     ~X509Guard() { X509_free(p); }
   } cert_guard{cert};
 
+  // Extract DER-encoded SubjectPublicKeyInfo (SPKI) from the peer leaf certificate,
+  // hash with SHA-256, and compare against every configured pin in constant time.
   const X509_PUBKEY* pubkey = X509_get_X509_PUBKEY(cert);
   if (pubkey == nullptr) {
     if (error_out != nullptr) *error_out = "failed to extract SPKI from peer certificate";
@@ -154,6 +158,7 @@ bool verify_peer_spki_sha256_any(SSL* ssl,
   }
   const std::string actual_hex = shared::crypto::sha256_hex(der);
   for (const auto& expected_lower : normalized_pins) {
+    // Constant-time comparison prevents timing side-channels on pin verification.
     if (sodium_memcmp(actual_hex.data(), expected_lower.data(), 64U) == 0) {
       return true;
     }

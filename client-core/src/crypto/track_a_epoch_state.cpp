@@ -1,7 +1,7 @@
 /**
  * @file track_a_epoch_state.cpp
  * @brief Implementation of TrackAEpochState HKDF-SHA256 sender-chain ratcheting
- *        and DualKeyEnvelope message sealing.
+ *        and single-/multi-auditor DualKeyEnvelope message sealing.
  */
 
 #include "teleneko/client/crypto/track_a_epoch_state.hpp"
@@ -83,10 +83,14 @@ std::optional<shared::crypto::DualKeyEnvelope> TrackAEpochState::seal_message(
     uint32_t audit_key_version,
     std::span<const uint8_t> plaintext,
     const shared::crypto::AuditPolicyConfig& audit_policy) {
+  // Advance the sender chain once for this message; the returned wrap_key wipes
+  // itself automatically when it leaves scope after sealing.
   auto wrap_key = next_message_wrap_key();
   if (!wrap_key.has_value()) {
     return std::nullopt;
   }
+  // Bind chat, message, epoch, and audit policy version into the envelope AAD
+  // so neither the server nor a rogue peer can replay ciphertext across chats/epochs.
   shared::crypto::DualKeyEnvelopeContext ctx;
   ctx.chat_id = chat_id_;
   ctx.message_id = message_id;

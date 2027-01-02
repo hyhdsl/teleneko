@@ -1,7 +1,11 @@
 /**
  * @file in_memory_media_decoder.cpp
- * @brief Implementation of InMemoryMediaDecoder for zero-disk RGBA8888 and
- *        binary PPM (`P6`) decoding into SecureByteBuffer frames.
+ * @brief Implementation of InMemoryMediaDecoder for zero-temp-file RGBA8888 and
+ *        binary PPM (`P6`) decoding directly into SecureByteBuffer frames.
+ *
+ * All parsing operates purely on the caller's read-only byte span without disk
+ * I/O, bounding image dimensions to `kMaxDimension` (`4096x4096`, max 64 MiB
+ * RGBA) to prevent decompression-bomb memory exhaustion.
  */
 
 #include "teleneko/client/media/in_memory_media_decoder.hpp"
@@ -95,6 +99,7 @@ std::optional<InMemoryRgbaFrame> InMemoryMediaDecoder::decode_ppm_p6(
   ++pos;
 
   // Verify the remaining buffer contains all RGB triplets before allocating.
+  // Subtracting pos from bytes.size() avoids integer overflow on truncated inputs.
   const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
   if (bytes.size() - pos < pixel_count * 3U) {
     return std::nullopt;

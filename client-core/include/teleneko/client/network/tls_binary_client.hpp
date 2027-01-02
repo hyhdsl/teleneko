@@ -3,8 +3,16 @@
  * @brief Cross-platform TLS 1.3-only binary frame transport client.
  *
  * Wraps standalone Asio + OpenSSL 3.x to enforce TLS 1.3 minimum protocol
- * version, SNI hostname propagation, and framed binary protocol I/O for
+ * version, SNI hostname propagation, strict certificate SAN/IP verification,
+ * optional `KEY-6` multi-SPKI SHA-256 leaf pinning (Primary + Backup), optional
+ * SOCKS5 / HTTP CONNECT pre-TLS tunneling, and framed binary protocol I/O for
  * Control, Track A, Track B, and Media frames.
+ *
+ * Thread safety:
+ * - `create_tls13_client_context()`, `serialize_wire_frame()`, and
+ *   `verify_peer_spki_sha256*()` are stateless and safe to call concurrently.
+ * - `TlsBinaryClient::send_frame()` serializes writes via `write_mutex_`, while
+ *   `connect()`, `read_frame()`, and `close()` should be coordinated externally.
  */
 
 #pragma once

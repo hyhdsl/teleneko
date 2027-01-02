@@ -9,10 +9,34 @@
  *
  * Key responsibilities:
  * - Typed request/response RPC wrappers with `request_id` correlation and timeouts.
- * - Automatic extraction of `AuditPolicyConfig` (`Single`, `AnyOfN`, `AllOfN`) from login/register.
- * - Automatic unsealing of per-device `wrapped_epoch_key_for_devices` blobs on chat list/create.
- * - Automatic re-authentication and incremental message catch-up after a network drop/reconnect.
+ * - Automatic extraction & TOFU pinning of `AuditPolicyConfig` (`Single`, `AnyOfN`, `AllOfN`, `DB-1`).
+ * - Client-side zero-plaintext epoch sealing (`seal_epoch_key_for_users`) and automatic
+ *   unsealing of per-device `wrapped_epoch_key_for_devices` blobs on chat list/create.
+ * - Multi-device `"TKS1"` historical epoch key migration (`KEY-3`) and cross-device
+ *   Ed25519 endorsement (`KEY-2`).
+ * - Automatic re-authentication (via rotating resume token, never plaintext password)
+ *   and incremental message catch-up after a network drop/reconnect.
+ * - Full Track B v2 signed transcript handshake, 60-digit Safety Number derivation,
+ *   and ephemeral RAM-only burn-after-read text & chunked media streams.
  * - Thread-safe `ClientUiSnapshot` + change callback for reactive FTXUI rendering.
+ *
+ * Thread safety & locking discipline:
+ * - Five independent mutexes partition locking cleanly and MUST NOT be nested in
+ *   conflicting orders:
+ *   1. `state_mutex_` — guards identity/device keys, Track A epoch keys, chats,
+ *      TOFU pins (`DB-1`/`DB-2`/`GPG-4`/`KEY-2`), and RAM-only Track B sessions.
+ *      NEVER held across blocking network RPC waits (`send_rpc_frame` / `send_command_rpc`).
+ *   2. `rpc_mutex_` — short critical section around `pending_rpcs_` map registration/fulfillment.
+ *   3. `connect_mutex_` — guards `connect_failed_` / `connect_error_` & `connect_cv_`.
+ *   4. `cb_mutex_` — guards `state_cb_` (copied under lock, invoked *outside* lock in `notify_ui()`).
+ *   5. `recovery_mutex_` — serializes `recovery_thread_` spawning and join during teardown.
+ * - `message_index_` manages its own internal mutex; do not acquire `state_mutex_` inside it.
+ *
+ * Zeroization boundary:
+ * - Destructor wipes `device_sign_seed_`, `device_dh_secret_`, all `chat_epoch_keys_`,
+ *   `stored_creds_.resume_token`, and destroys/wipes all Track B sessions and pending offers.
+ * - Track B (`s_<uuidv7>`) material is structurally excluded from `save_vault()` and
+ *   `LocalMessageSearchIndex`.
  */
 
 #pragma once
@@ -54,11 +78,12 @@ namespace teleneko::client::session {
  */
 template <typename T>
 struct EngineResult {
-  bool ok = false;
-  shared::protocol::ProtocolErrorCode code = shared::protocol::ProtocolErrorCode::Ok;
-  std::string error;
-  std::optional<T> value;
+  bool ok = false;                                                    ///< True when the operation succeeded.
+  shared::protocol::ProtocolErrorCode code = shared::protocol::ProtocolErrorCode::Ok; ///< Wire/local status code.
+  std::string error;                                                  ///< Human-readable diagnostic on failure.
+  std::optional<T> value;                                             ///< Populated payload when `ok == true`.
 
+  /** @brief Constructs a successful `EngineResult` carrying @p val. */
   static EngineResult<T> success(T val) {
     EngineResult<T> r;
     r.ok = true;
@@ -67,6 +92,7 @@ struct EngineResult {
     return r;
   }
 
+  /** @brief Constructs a failed `EngineResult` with error code @p c and message @p msg. */
   static EngineResult<T> failure(shared::protocol::ProtocolErrorCode c, std::string msg) {
     EngineResult<T> r;
     r.ok = false;
@@ -1018,83 +1044,104 @@ class ClientAppEngine {
   const config::ClientRuntimeConfig& config() const noexcept { return cfg_; }
 
  private:
+  /** @brief In-flight RPC promise keyed by `uint16_t request_id` inside `pending_rpcs_`. */
   struct PendingRpc {
-    std::promise<EngineResult<EvtResponseFrame>> promise;
+    std::promise<EngineResult<EvtResponseFrame>> promise; ///< Fulfilled on matching response, error, or disconnect.
   };
 
+  /** @brief Rotating reconnect credentials retained in RAM for automatic drop recovery. */
   struct StoredCredentials {
-    std::string username;
+    std::string username;      ///< Authenticated account username.
     std::string resume_token;  ///< Single-use rotating reconnect token (never retains plaintext password/TOTP).
-    std::string device_name;
-    bool valid = false;
+    std::string device_name;   ///< Device label sent during resume handshake.
+    bool valid = false;        ///< True when reconnect recovery has valid credentials to replay.
   };
 
+  /** @brief Outgoing Track B session handshake state awaiting peer `TrackBSessionAccept`. */
   struct PendingTrackBOffer {
-    std::string session_id;
-    std::string peer_user_id;
-    std::string peer_device_id;
-    std::array<uint8_t, 32> peer_sign_ed25519_pub{};
-    shared::crypto::X25519KeyPair own_ephemeral;
+    std::string session_id;                          ///< Proposed Track B session ID (`s_<uuidv7>`).
+    std::string peer_user_id;                        ///< Target peer user ID (`u_<uuidv7>`).
+    std::string peer_device_id;                      ///< Target peer device ID (`d_<uuidv7>`).
+    std::array<uint8_t, 32> peer_sign_ed25519_pub{}; ///< Pinned peer Ed25519 signing public key.
+    shared::crypto::X25519KeyPair own_ephemeral;     ///< Initiator ephemeral X25519 handshake keypair.
   };
 
+  /** @brief Incoming Track B session offer awaiting explicit user `accept_track_b_session()`. */
   struct IncomingTrackBOffer {
-    std::string session_id;
-    std::string initiator_user_id;
-    std::string initiator_device_id;
-    std::string peer_user_id;
-    std::string peer_device_id;
-    std::array<uint8_t, 32> initiator_ephemeral_pub{};
-    std::array<uint8_t, 64> bind_sig{};
-    int64_t created_at_ms = 0;
+    std::string session_id;                              ///< Offered Track B session ID (`s_<uuidv7>`).
+    std::string initiator_user_id;                       ///< Initiator user ID (`u_<uuidv7>`).
+    std::string initiator_device_id;                     ///< Initiator device ID (`d_<uuidv7>`).
+    std::string peer_user_id;                            ///< Intended responder user ID (must match self).
+    std::string peer_device_id;                          ///< Intended responder device ID (must match self).
+    std::array<uint8_t, 32> initiator_ephemeral_pub{};   ///< Initiator 32-byte X25519 ephemeral public key.
+    std::array<uint8_t, 64> bind_sig{};                  ///< Initiator Ed25519 v2 transcript binding signature.
+    int64_t created_at_ms = 0;                           ///< Offer timestamp bound into transcript AAD/signature.
   };
 
+  /** @brief In-progress chunked Track B ephemeral media assembly buffer (strictly RAM-only). */
   struct PendingTrackBMediaStream {
-    uint32_t next_chunk_index = 0;
-    uint32_t burn_after_read_sec = 30;
-    shared::crypto::SecureByteBuffer stream_key;
-    std::vector<uint8_t> assembled;
-    int64_t started_at_ms = 0;
+    uint32_t next_chunk_index = 0;                 ///< Next expected contiguous chunk index (0-based).
+    uint32_t burn_after_read_sec = 30;             ///< Authenticated burn-after-read TTL for completed media.
+    shared::crypto::SecureByteBuffer stream_key;   ///< Per-stream 32-byte XChaCha20-Poly1305 media key.
+    std::vector<uint8_t> assembled;                ///< Plaintext chunks reassembled in RAM before completion.
+    int64_t started_at_ms = 0;                     ///< Stream start UTC ms for idle/expiry tracking.
   };
 
+  /** @brief Completed RAM-only Track B ephemeral media awaiting single-read burn. */
   struct CompletedTrackBMedia {
-    shared::crypto::SecureByteBuffer plaintext;
-    uint32_t burn_after_read_sec = 30;
-    int64_t received_at_ms = 0;
+    shared::crypto::SecureByteBuffer plaintext;    ///< Zeroized-on-destruction decrypted media bytes.
+    uint32_t burn_after_read_sec = 30;             ///< Burn TTL in seconds.
+    int64_t received_at_ms = 0;                    ///< Completion UTC ms timestamp.
   };
 
+  /** @brief Active RAM-only Track B Double Ratchet session + volatile message/media queues. */
   struct ActiveTrackBSessionEntry {
-    std::string session_id;
-    std::string peer_user_id;
-    std::string peer_device_id;
-    std::array<uint8_t, 32> peer_sign_ed25519_pub{};
-    bool is_initiator = false;
-    crypto::TrackBDoubleRatchetSession ratchet;
-    std::vector<TrackBVolatileNotice> unread_notices;
-    std::vector<TrackBBurnAckNotice> burn_acks;
-    std::unordered_map<std::string, PendingTrackBMediaStream> pending_media_streams;
-    std::unordered_map<std::string, CompletedTrackBMedia> completed_media;
+    std::string session_id;                              ///< Canonical `s_<uuidv7>` session ID.
+    std::string peer_user_id;                            ///< Bound remote user ID.
+    std::string peer_device_id;                          ///< Bound remote device ID.
+    std::array<uint8_t, 32> peer_sign_ed25519_pub{};     ///< Verified peer Ed25519 key (used for Safety Number).
+    bool is_initiator = false;                           ///< True on the side that sent `TrackBSessionOffer`.
+    crypto::TrackBDoubleRatchetSession ratchet;          ///< Stateful Signal Double Ratchet engine.
+    std::vector<TrackBVolatileNotice> unread_notices;    ///< Unread volatile text metadata handles.
+    std::vector<TrackBBurnAckNotice> burn_acks;          ///< Peer burn-after-read receipts.
+    std::unordered_map<std::string, PendingTrackBMediaStream> pending_media_streams; ///< Active chunk streams.
+    std::unordered_map<std::string, CompletedTrackBMedia> completed_media;           ///< Ready-to-burn media.
   };
 
+  /// Dispatches `AsyncClientSession` events (connect, disconnect, RPC replies, server pushes).
   void on_session_event(const ClientEvent& ev);
+  /// Handles unsolicited Track A and Control server push frames.
   void handle_server_push(const EvtServerPushFrame& push);
+  /// Handles unsolicited Track B offer/accept/ratchet/media/burn/wipe push frames.
   void handle_track_b_push(const EvtServerPushFrame& push);
+  /// Spawns background resume-token re-auth + chat/message catch-up after reconnect.
   void trigger_reconnect_recovery();
+  /// Invokes registered `state_cb_` outside `cb_mutex_` to wake frontend UI loops.
   void notify_ui();
+  /// Lazily generates Ed25519 + X25519 device keypairs if not loaded from vault (caller holds `state_mutex_`).
   void ensure_device_keys_locked();
+  /// Purges all local keys, cache, drafts, and checkpoints for a left/kicked chat (`BD-9`, holds `state_mutex_`).
   void purge_chat_local_state_locked(const std::string& chat_id);
+  /// Verifies and applies `KEY-4` server checkpoint Ed25519 rotation certificates (holds `state_mutex_`).
   bool apply_checkpoint_key_rotations_locked(
       const std::array<uint8_t, 32>& srv_ckpt,
       const std::vector<shared::crypto::CheckpointKeyRotationCert>& certs);
+  /// Compares server-advertised `AuditPolicyConfig` against Vault TOFU pin (`DB-1`, holds `state_mutex_`).
   void evaluate_audit_policy_pin_locked(const shared::crypto::AuditPolicyConfig& policy,
                                         uint32_t key_ver);
+  /// Unseals a per-device X25519+XChaCha20 wrapped epoch key bundle into `chat_epoch_keys_` (holds `state_mutex_`).
   bool install_wrapped_epoch_key_locked(const std::string& chat_id,
                                         uint64_t epoch,
                                         std::span<const uint8_t> wrapped_bundle);
+  /// Looks up a local 32-byte Track A epoch key for `(chat_id, epoch)` (holds `state_mutex_`).
   std::optional<std::array<uint8_t, 32>> lookup_epoch_key_locked(const std::string& chat_id,
                                                                  uint64_t epoch) const;
+  /// Verifies `sig_sender` (before decryption) and opens a `DualKeyEnvelope` sync item (holds `state_mutex_`).
   storage::CachedTrackAMessage decode_sync_item_locked(const void* proto_sync_item) const;
+  /// Prefetches missing sender device Ed25519 keys (including revoked devices for historical verification).
   void prefetch_sender_device_keys(const std::vector<std::pair<std::string, std::string>>& pairs,
                                    std::chrono::milliseconds timeout);
+  /// Client-side zero-plaintext epoch sealing: wraps `epoch_key` to every trusted active member device.
   std::optional<std::unordered_map<std::string, std::vector<uint8_t>>> seal_epoch_key_for_users(
       const std::string& chat_id,
       uint64_t epoch,
@@ -1102,26 +1149,30 @@ class ClientAppEngine {
       const std::vector<std::string>& user_ids,
       std::chrono::milliseconds timeout,
       bool allow_unverified_own_devices = false);
+  /// Sends a framed RPC payload and blocks up to @p timeout for the correlated response frame.
   EngineResult<EvtResponseFrame> send_rpc_frame(
       shared::protocol::FrameTrack track,
       shared::protocol::FrameMsgType msg_type,
       std::vector<uint8_t> payload,
       std::chrono::milliseconds timeout,
       uint16_t flags = 0);
+  /// Submits a `ClientCommand` and awaits the correlated response promise up to @p timeout.
   EngineResult<EvtResponseFrame> send_command_rpc(ClientCommand cmd,
                                                   std::chrono::milliseconds timeout);
+  /// Fails every in-flight RPC promise immediately on disconnect or shutdown.
   void fail_all_pending_rpcs(shared::protocol::ProtocolErrorCode code, const std::string& reason);
+  /// Internal passwordless re-authentication path using a single-use rotating `resume_token`.
   EngineResult<AuthSessionInfo> login_with_resume_token(
       const std::string& username,
       const std::string& resume_token,
       const std::string& device_name,
       std::chrono::milliseconds timeout = kDefaultRpcTimeout);
 
-  config::ClientRuntimeConfig cfg_;
-  std::unique_ptr<AsyncClientSession> session_;
-  storage::LocalMessageSearchIndex message_index_;
+  config::ClientRuntimeConfig cfg_;               ///< Active runtime configuration.
+  std::unique_ptr<AsyncClientSession> session_;   ///< Full-duplex async TLS 1.3 transport.
+  storage::LocalMessageSearchIndex message_index_;///< Thread-safe Track A decrypted message & draft cache.
 
-  mutable std::mutex state_mutex_;
+  mutable std::mutex state_mutex_;                ///< Guards identity, keys, chats, TOFU pins, and Track B state.
   bool connected_ = false;
   bool authenticated_ = false;
   bool is_guest_ = false;
@@ -1191,21 +1242,21 @@ class ClientAppEngine {
 
   StoredCredentials stored_creds_;
 
-  std::mutex connect_mutex_;
-  std::condition_variable connect_cv_;
-  bool connect_failed_ = false;
-  std::string connect_error_;
+  std::mutex connect_mutex_;                  ///< Guards `connect_failed_`, `connect_error_`, and `connect_cv_`.
+  std::condition_variable connect_cv_;        ///< Signals synchronous `connect()` waiter on connect/failure.
+  bool connect_failed_ = false;               ///< Latched if initial connect fails before `EvtConnected`.
+  std::string connect_error_;                 ///< Diagnostic text accompanying `connect_failed_`.
 
-  std::mutex rpc_mutex_;
-  std::unordered_map<uint16_t, std::shared_ptr<PendingRpc>> pending_rpcs_;
+  std::mutex rpc_mutex_;                      ///< Guards `pending_rpcs_` request_id -> promise table.
+  std::unordered_map<uint16_t, std::shared_ptr<PendingRpc>> pending_rpcs_; ///< Active in-flight RPC waiters.
 
-  std::mutex cb_mutex_;
-  StateChangeCallback state_cb_;
+  std::mutex cb_mutex_;                       ///< Guards `state_cb_` registration/copy.
+  StateChangeCallback state_cb_;              ///< Optional frontend state-change notification hook.
 
-  std::mutex recovery_mutex_;
-  std::atomic<bool> shutting_down_{false};
-  std::atomic<bool> recovery_in_progress_{false};
-  std::thread recovery_thread_;
+  std::mutex recovery_mutex_;                 ///< Serializes `recovery_thread_` launch and join.
+  std::atomic<bool> shutting_down_{false};    ///< Suppresses new reconnect recoveries during teardown.
+  std::atomic<bool> recovery_in_progress_{false}; ///< Prevents overlapping reconnect recovery workers.
+  std::thread recovery_thread_;               ///< Background worker executing post-reconnect catch-up.
 };
 
 }  // namespace teleneko::client::session

@@ -5,6 +5,12 @@
  * Security invariant: decrypted media bytes are decoded directly in RAM into a
  * SecureByteBuffer-backed RGBA frame so Track B ephemeral media never touches
  * temporary files, swap-friendly caches, or external OS media players.
+ *
+ * Thread safety:
+ * - All methods on `InMemoryMediaDecoder` are stateless, pure functions safe
+ *   to invoke concurrently from any thread.
+ * - Individual `InMemoryRgbaFrame` instances are not internally synchronized;
+ *   external synchronization is required if shared across UI and burn-timer threads.
  */
 
 #pragma once

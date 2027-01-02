@@ -7,6 +7,16 @@
  * `host:port` BEFORE OpenSSL TLS 1.3 handshake runs, preserving end-to-end
  * TLS 1.3 SNI, certificate SAN/IP verification, and SPKI SHA-256 pinning
  * through external proxies or pluggable transports (e.g., Xray REALITY, Tor).
+ *
+ * Thread safety & zeroization boundary:
+ * - `parse_proxy_url()` is stateless and thread-safe.
+ * - `async_connect_tcp_or_proxy()` must be driven on the caller's Asio executor
+ *   that owns `socket` and `resolver`; internal `ProxyDialState` keeps async
+ *   buffers alive via `std::enable_shared_from_this`.
+ * - Proxy credentials are wiped with `sodium_memzero` + `OPENSSL_cleanse` on
+ *   `ProxyEndpointConfig` destruction, immediately after sending auth frames,
+ *   and on completion/failure; error diagnostics use `redacted_summary()` so
+ *   credentials never appear in logs.
  */
 
 #pragma once
@@ -35,12 +45,12 @@ enum class ProxyScheme : uint8_t {
  * Wipes sensitive credentials from RAM on destruction.
  */
 struct ProxyEndpointConfig {
-  ProxyScheme scheme = ProxyScheme::Direct;
-  std::string host;
-  uint16_t port = 0;
-  std::string username;
-  std::string password;
-  bool has_credentials = false;
+  ProxyScheme scheme = ProxyScheme::Direct;  ///< Resolved dial mode (direct, SOCKS5, HTTP CONNECT).
+  std::string host;                          ///< Proxy hostname or IP literal (without IPv6 brackets).
+  uint16_t port = 0;                         ///< Proxy TCP port (`1..65535` when proxied).
+  std::string username;                      ///< Percent-decoded proxy username (wiped on destruction).
+  std::string password;                      ///< Percent-decoded proxy password (wiped on destruction).
+  bool has_credentials = false;              ///< True when userinfo (`user[:pass]@`) was present in URL.
 
   ProxyEndpointConfig() = default;
   ProxyEndpointConfig(const ProxyEndpointConfig&) = default;

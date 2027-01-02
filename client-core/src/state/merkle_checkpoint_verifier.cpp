@@ -1,7 +1,8 @@
 /**
  * @file merkle_checkpoint_verifier.cpp
  * @brief Implementation of MerkleCheckpointVerifier hash-chain linkage,
- *        canonical Ed25519 signature verification, and leaf inclusion checks.
+ *        canonical Ed25519 signature verification, leaf inclusion proofs, and
+ *        `KEY-4` signed server checkpoint key rotation.
  */
 
 #include "teleneko/client/state/merkle_checkpoint_verifier.hpp"
@@ -58,6 +59,7 @@ bool MerkleCheckpointVerifier::verify_checkpoint(
 
     return shared::crypto::ed25519_verify(ser.span(), current.server_sig, server_pub_);
   } catch (...) {
+    // Fail closed across the noexcept boundary if canonical serialization allocates and throws.
     return false;
   }
 }
@@ -66,12 +68,15 @@ bool MerkleCheckpointVerifier::verify_leaf_inclusion(
     const std::array<uint8_t, 32>& leaf_hash,
     const std::vector<shared::crypto::MerkleProofStep>& proof,
     const ClientCheckpointView& checkpoint) noexcept {
+  // Delegate audit-path hashing to shared MerkleHashTree against the verified root.
   return shared::crypto::MerkleHashTree::verify_inclusion_proof(
       leaf_hash, proof, checkpoint.merkle_root);
 }
 
 bool MerkleCheckpointVerifier::apply_key_rotation_cert(
     const shared::crypto::CheckpointKeyRotationCert& cert) noexcept {
+  // Verify the rotation certificate is signed by the *currently pinned* key before
+  // transitioning (fail-closed: server_pub_ stays unchanged on any verification error).
   if (!shared::crypto::verify_checkpoint_key_rotation(cert, server_pub_)) {
     return false;
   }

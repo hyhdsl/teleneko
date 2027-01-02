@@ -7,6 +7,14 @@
  * perform plaintext full-text search. This component maintains decrypted Track A messages
  * in RAM for fast UI rendering and case-insensitive search while structurally rejecting
  * Track B (`s_<uuidv7>`) identifiers so secret burn-after-read messages are never indexed.
+ *
+ * Thread safety & zeroization boundary:
+ * - Every public method acquires `mutex_` internally, making concurrent reads from UI
+ *   rendering threads and writes from network/sync threads safe.
+ * - Messages live strictly in RAM (never persisted to disk by this class); only Track A
+ *   drafts may be exported into `EncryptedLocalVault` via `export_drafts()`.
+ * - Recall (`mark_recalled()`) immediately clears decrypted content, attachments, reactions,
+ *   search blobs, and dependent reply quotes.
  */
 
 #pragma once
@@ -28,8 +36,8 @@ namespace teleneko::client::storage {
  * @brief Aggregated reaction entry for a cached Track A message.
  */
 struct CachedMessageReaction {
-  std::string emoji;
-  std::vector<std::string> principal_ids;
+  std::string emoji;                       ///< UTF-8 emoji sequence (e.g., `"👍"`).
+  std::vector<std::string> principal_ids;  ///< Distinct reacting principal IDs (`u_*` / `g_*`).
 };
 
 /**
@@ -152,22 +160,24 @@ class LocalMessageSearchIndex {
   void clear_all();
 
  private:
+  /** @brief Cached Track A message paired with its precomputed lowercase search index blob. */
   struct IndexedMessageEntry {
-    CachedTrackAMessage msg;
-    std::string lower_search_blob;  ///< Pre-lowercased body/filename/forward blob for zero-alloc search.
+    CachedTrackAMessage msg;        ///< Full decrypted message or recall tombstone.
+    std::string lower_search_blob;  ///< Pre-lowercased NUL-separated body/filename/forward blob for zero-alloc search.
   };
 
+  /** @brief Per-chat ordered timeline plus secondary O(1) lookup and recall-cascade indices. */
   struct ChatIndexBucket {
-    std::map<uint64_t, IndexedMessageEntry> by_seq;
-    std::unordered_map<std::string, uint64_t> id_to_seq;
-    std::unordered_map<std::string, std::vector<uint64_t>> reply_dependents;
+    std::map<uint64_t, IndexedMessageEntry> by_seq;                   ///< Ordered `chat_seq -> entry`.
+    std::unordered_map<std::string, uint64_t> id_to_seq;              ///< O(1) `message_id -> chat_seq`.
+    std::unordered_map<std::string, std::vector<uint64_t>> reply_dependents; ///< `parent_msg_id -> replying child seqs`.
   };
 
-  size_t max_messages_per_chat_ = kDefaultMaxMessagesPerChat;
-  mutable std::mutex mutex_;
-  // chat_id -> per-chat ordered sequence map + O(1) message_id & reply-dependent indices
+  size_t max_messages_per_chat_ = kDefaultMaxMessagesPerChat; ///< Per-chat FIFO RAM eviction cap.
+  mutable std::mutex mutex_;                                  ///< Guards `chats_` and `drafts_`.
+  /// `chat_id ->` per-chat ordered sequence map + O(1) `message_id` & reply-dependent indices.
   std::unordered_map<std::string, ChatIndexBucket> chats_;
-  // chat_id -> unsent draft text
+  /// `chat_id ->` unsent Track A draft text (strictly rejects `s_*` identifiers).
   std::unordered_map<std::string, std::string> drafts_;
 };
 

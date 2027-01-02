@@ -1,6 +1,7 @@
 /**
  * @file client_runtime_config.cpp
- * @brief Implementation of `ClientRuntimeConfig` TOML loading, validation, and atomic saving.
+ * @brief Implementation of `ClientRuntimeConfig` TOML loading, strict field validation,
+ *        canonical serialization, atomic `0600` saving, and OS-standard default paths.
  */
 
 #include "teleneko/client/config/client_runtime_config.hpp"
@@ -24,16 +25,19 @@ namespace {
 using shared::config::TomlConfigParser;
 using shared::protocol::MessageContentCodec;
 
+/** @brief Helper writing a diagnostic message to @p out (if non-null) and returning `false`. */
 bool set_err(std::string* out, std::string msg) {
   if (out != nullptr) *out = std::move(msg);
   return false;
 }
 
+/** @brief Checks whether @p mode matches one of the supported TUI inline media renderers. */
 bool is_valid_media_render_mode(std::string_view mode) noexcept {
   return mode == "auto" || mode == "kitty" || mode == "iterm2" || mode == "sixel" ||
          mode == "halfblock" || mode == "ascii" || mode == "off";
 }
 
+/** @brief Escapes control characters and quotes into a valid basic TOML double-quoted string. */
 std::string escape_toml_string(std::string_view value) {
   std::string out;
   out.reserve(value.size() + 2U);
@@ -52,12 +56,14 @@ std::string escape_toml_string(std::string_view value) {
   return out;
 }
 
+/** @brief Reads an environment variable, returning an empty string if unset or empty. */
 std::string get_env_non_empty(const char* name) {
   const char* val = std::getenv(name);
   if (val == nullptr || val[0] == '\0') return {};
   return std::string(val);
 }
 
+/** @brief Validates that @p pin is an exact 64-character hexadecimal SHA-256 SPKI digest. */
 bool is_valid_spki_hex(std::string_view pin) noexcept {
   if (pin.size() != 64U) return false;
   for (char c : pin) {
@@ -67,6 +73,10 @@ bool is_valid_spki_hex(std::string_view pin) noexcept {
   return true;
 }
 
+/**
+ * @brief Splits a comma-separated list of SPKI SHA-256 pins (`KEY-6`), trimming
+ *        surrounding ASCII spaces/tabs and dropping empty tokens.
+ */
 std::vector<std::string> parse_csv_pins(std::string_view csv) {
   std::vector<std::string> out;
   size_t pos = 0;
@@ -86,6 +96,7 @@ std::vector<std::string> parse_csv_pins(std::string_view csv) {
   return out;
 }
 
+/** @brief Serializes a multi-SPKI pin list into a comma-separated TOML string value. */
 std::string join_csv_pins(const std::vector<std::string>& pins) {
   std::string out;
   for (size_t i = 0; i < pins.size(); ++i) {
@@ -143,6 +154,7 @@ bool ClientRuntimeConfigLoader::validate(const ClientRuntimeConfig& cfg,
     }
     return false;
   }
+  // Validate both legacy single-SPKI pin and KEY-6 multi-SPKI rotation pin set.
   if (!cfg.pinned_server_spki_sha256.empty() && !is_valid_spki_hex(cfg.pinned_server_spki_sha256)) {
     if (error_out != nullptr) {
       *error_out = "server.pinned_server_spki_sha256 must be a 64-char hex SHA-256 digest";
@@ -157,6 +169,8 @@ bool ClientRuntimeConfigLoader::validate(const ClientRuntimeConfig& cfg,
       return false;
     }
   }
+  // Parse proxy_url eagerly at config load/save time so malformed schemes or
+  // embedded CRLF/NUL characters fail fast before any dial attempt.
   if (!cfg.proxy_url.empty()) {
     std::string proxy_err;
     if (!network::parse_proxy_url(cfg.proxy_url, &proxy_err).has_value()) {
@@ -166,6 +180,7 @@ bool ClientRuntimeConfigLoader::validate(const ClientRuntimeConfig& cfg,
       return false;
     }
   }
+  // Enforce canonical 40-hex (OpenPGP v4) or 64-hex (v5/v6) fingerprint format.
   if (!cfg.gpg_key_fingerprint.empty() &&
       !MessageContentCodec::is_valid_gpg_fingerprint(cfg.gpg_key_fingerprint)) {
     if (error_out != nullptr) {
@@ -280,6 +295,9 @@ bool ClientRuntimeConfigLoader::save_to_file(const std::filesystem::path& path,
     return false;
   }
 
+  // Stage the serialized TOML into a sibling `.tmp` file, tighten permissions
+  // to owner-only (0600 on POSIX, protecting proxy credentials or paths), and
+  // atomically rename over the target so crashes never leave a truncated config.
   std::error_code ec;
   if (path.has_parent_path()) {
     std::filesystem::create_directories(path.parent_path(), ec);
@@ -301,11 +319,13 @@ bool ClientRuntimeConfigLoader::save_to_file(const std::filesystem::path& path,
   }
 
 #if !defined(_WIN32)
+  // Restrict config file permissions before publishing via rename.
   (void)::chmod(tmp_path.c_str(), 0600);
 #endif
 
   std::filesystem::rename(tmp_path, path, ec);
   if (ec) {
+    // Clean up orphaned staging file on failed replace.
     std::filesystem::remove(tmp_path, ec);
     return set_err(error_out, "failed to atomically replace client config file");
   }

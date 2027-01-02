@@ -2,9 +2,16 @@
  * @file client_runtime_config.hpp
  * @brief Persistent TOML configuration loader and serializer for Teleneko clients (`client.toml`).
  *
- * Centralizes client connection settings, sync window defaults (e.g., auto-syncing the most
- * recent 7 days while fetching older history on demand), TUI rendering preferences, and
- * security/GPG options so TUI, GUI, and CLI frontends share one configuration schema.
+ * Architectural role:
+ * - Centralizes client connection settings (TLS 1.3 verification, `KEY-6` multi-SPKI pins,
+ *   outbound proxy URL, heartbeat/reconnect backoff), sync window defaults (e.g., auto-syncing
+ *   the most recent 7 days while fetching older history on demand), TUI rendering preferences,
+ *   and security/GPG options so TUI, GUI, and CLI frontends share one configuration schema.
+ *
+ * Thread safety & persistence:
+ * - `ClientRuntimeConfig` is a plain value type with no internal locking.
+ * - `ClientRuntimeConfigLoader` methods are stateless; `save_to_file()` writes atomically via
+ *   a sibling `.tmp` file (`0600` on POSIX) followed by `std::filesystem::rename()`.
  */
 
 #pragma once

@@ -36,6 +36,13 @@ namespace teleneko::client::crypto {
  *   providing forward secrecy within the epoch.
  * - On epoch rotation (`new_epoch > epoch`), the previous chain key is wiped
  *   via SecureByteBuffer::wipe() before installing the new epoch secret.
+ *
+ * Thread safety & zeroization boundary:
+ * - Not internally synchronized; callers must serialize mutating calls
+ *   (`next_message_wrap_key`, `rotate_epoch`, `seal_message`) under an external lock.
+ * - `chain_key_` is held in a `SecureByteBuffer` and automatically zeroized on
+ *   destruction or overwrite; callers are likewise returned a `SecureByteBuffer`
+ *   wrap key that wipes itself when it leaves scope.
  */
 class TrackAEpochState {
  public:

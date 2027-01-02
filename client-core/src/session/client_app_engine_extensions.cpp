@@ -1,7 +1,17 @@
 /**
  * @file client_app_engine_extensions.cpp
- * @brief Control-plane extras, Track A governance/media/Merkle/GPG, and Track B Double Ratchet
- *        session lifecycle methods for `ClientAppEngine`.
+ * @brief Extended `ClientAppEngine` implementation covering:
+ *        - Control-plane extras (guest lease, `KEY-2` peer device directory TOFU +
+ *          fixed-point cross-signature endorsement, device revocation, password change).
+ *        - Track A governance, `ST-6` encrypted announcements, sanitized forwarding,
+ *          zero-knowledge CAS encrypted media upload/download, `DB-2` Merkle checkpoint
+ *          rollback/equivocation pinning, `GPG-4` hosted GPG TOFU & handover proofs,
+ *          `KEY-3` `"TKS1"` multi-device historical epoch key migration, and `BD-9`
+ *          soft-archive read-only mode.
+ *        - Track B v2 signed transcript handshake (`+/-5 min` replay window + Ed25519
+ *          `bind_sig`), 60-digit Safety Number derivation, Double Ratchet text messaging,
+ *          ephemeral per-stream chunked media keys (`<= 8 MiB` RAM-only), burn receipts
+ *          (`TrackBBurnAck`), expiry sweeping, and `TrackBShutdownWipe`.
  */
 
 #include <sodium.h>
@@ -40,12 +50,18 @@ using shared::protocol::MediaAttachment;
 using shared::protocol::MessageContentCodec;
 using shared::protocol::ProtocolErrorCode;
 
+/// Max encrypted Track A CAS blob size fitting in a single upload frame (7 MiB).
 constexpr size_t kMaxSingleUploadMediaBytes = 7U * 1024U * 1024U;
+/// Streaming chunk size for Track A CAS downloads (256 KiB).
 constexpr uint32_t kMediaDownloadChunkBytes = 256U * 1024U;
+/// Hard RAM cap on any Track B ephemeral media payload (8 MiB, never touches disk).
 constexpr size_t kTrackBMaxEphemeralMediaBytes = 8U * 1024U * 1024U;
+/// Plaintext slice size per Track B ephemeral media chunk frame (256 KiB).
 constexpr size_t kTrackBMediaChunkPlainBytes = 256U * 1024U;
+/// Static domain-separation AAD bound to Track A CAS XChaCha20-Poly1305 file encryption.
 constexpr std::string_view kMediaFileAad = "teleneko.v1.media.file";
 
+/// Builds the canonical `"user_id:device_id"` lookup key for `known_device_sign_pubs_`.
 std::string device_pub_cache_key(std::string_view user_id, std::string_view device_id) {
   std::string k;
   k.reserve(user_id.size() + 1U + device_id.size());
@@ -55,6 +71,9 @@ std::string device_pub_cache_key(std::string_view user_id, std::string_view devi
   return k;
 }
 
+/// Builds canonical AEAD AAD for a Track B ephemeral media chunk, cryptographically
+/// binding `session_id`, `stream_id`, `chunk_index`, `is_final_chunk`, and `burn_after_read_sec`
+/// so a relay cannot reorder, truncate, splice streams, or extend burn TTLs.
 std::vector<uint8_t> build_track_b_media_chunk_aad(std::string_view session_id,
                                                    std::string_view stream_id,
                                                    uint32_t chunk_index,
@@ -257,7 +276,9 @@ EngineResult<UserDeviceDirectoryView> ClientAppEngine::lookup_user_devices(
             dv.trusted = false;
           }
         }
-        // Second pass (fixed-point): validate cross-signatures from trusted peer devices.
+        // Second pass (fixed-point): iteratively promote newly discovered peer devices
+        // that carry a valid Ed25519 cross-signature from an already-trusted device of the
+        // same peer (`KEY-2`), supporting multi-hop endorsement chains (D1 -> D2 -> D3).
         bool promoted = true;
         while (promoted) {
           promoted = false;
@@ -524,6 +545,8 @@ EngineResult<EmptyOk> ClientAppEngine::set_encrypted_announcement(
     std::copy(device_sign_pub_.begin(), device_sign_pub_.end(), sign_sk.data() + 32U);
   }
 
+  // ST-6: Seal plaintext under the active Track A epoch key in a "TKA1" envelope
+  // signed with this device's Ed25519 key, then scrub the local epoch key copy immediately.
   const std::string ann_id = PrefixedUuidV7::generate(EntityPrefix::Message).str();
   const int64_t now = now_utc_ms();
   const auto sealed = shared::crypto::EncryptedAnnouncementCodec::seal(
@@ -573,6 +596,9 @@ EngineResult<shared::crypto::OpenedAnnouncement> ClientAppEngine::decrypt_chat_a
     sig = cit->second.latest_announcement_sig;
   }
 
+  // ST-6: Peek unencrypted TKA1 header to locate (epoch, sender_id, sender_device_id),
+  // fetch sender's Ed25519 key (including revoked devices for historical announcements),
+  // and verify the Ed25519 signature BEFORE trusting decrypted plaintext.
   const auto meta = shared::crypto::EncryptedAnnouncementCodec::peek_metadata(blob);
   if (!meta.has_value()) {
     return EngineResult<shared::crypto::OpenedAnnouncement>::failure(
@@ -682,6 +708,9 @@ EngineResult<MediaAttachment> ClientAppEngine::upload_track_a_media(
     }
   }
 
+  // Zero-knowledge Track A CAS upload: generate a random per-file 256-bit XChaCha20-Poly1305
+  // key + 192-bit nonce client-side, upload only ciphertext addressed by its SHA-256 digest,
+  // and return the secret file_key/nonce inside MediaAttachment (embedded in E2EE message body).
   std::array<uint8_t, 32> file_key{};
   randombytes_buf(file_key.data(), file_key.size());
   const auto file_nonce = XChaCha20Poly1305Cipher::generate_nonce();
@@ -779,6 +808,8 @@ EngineResult<SecureByteBuffer> ClientAppEngine::download_track_a_media(
     done = resp.is_final_chunk() || chunk.empty();
   }
 
+  // Authenticate downloaded CAS ciphertext integrity against the E2EE-delivered SHA-256
+  // digest BEFORE passing untrusted bytes to AEAD decryption in RAM.
   if (shared::crypto::sha256_hex(ciphertext) != attachment.sha256_hex) {
     return EngineResult<SecureByteBuffer>::failure(ProtocolErrorCode::InvalidSignature,
                                                    "downloaded CAS blob SHA-256 mismatch");
@@ -834,6 +865,10 @@ EngineResult<state::ClientCheckpointView> ClientAppEngine::verify_checkpoint_aga
   std::lock_guard<std::mutex> lock(state_mutex_);
   const state::MerkleCheckpointVerifier verifier(server_checkpoint_pub_);
   std::optional<state::ClientCheckpointView> prev;
+  // DB-2: Compare against the persisted per-chat checkpoint pin to detect:
+  // 1. Sequence rollback (candidate.checkpoint_seq < pinned.checkpoint_seq)
+  // 2. Root fork / equivocation at the same sequence number
+  // 3. Broken prev_checkpoint_hash linkage when advancing by +1
   if (const auto it = verified_checkpoints_.find(candidate.chat_id);
       it != verified_checkpoints_.end()) {
     if (candidate.checkpoint_seq < it->second.checkpoint_seq) {
@@ -1144,6 +1179,9 @@ EngineResult<std::vector<uint8_t>> ClientAppEngine::export_historical_epoch_keys
     }
   }
 
+  // KEY-3: Seal every locally held Track A (c_*) epoch key into an Ed25519-signed,
+  // X25519-encrypted "TKS1" migration bundle addressed to target_device_id, then scrub
+  // temporary plaintext epoch key copies immediately.
   auto sealed = shared::crypto::EpochKeyDistributor::seal_historical_keys_for_device(
       self_uid, self_did, ed_sk, target_device_id, target_dh_x25519_pub, entries, now_utc_ms());
   for (auto& e : entries) {
@@ -1332,6 +1370,8 @@ void ClientAppEngine::register_trusted_device_sign_key(
 
 EngineResult<std::string> ClientAppEngine::get_track_b_safety_number(
     const std::string& session_id) const {
+  // Derives a symmetric 60-digit Safety Number from both endpoints' canonical IDs and
+  // Ed25519 signing public keys so initiator and responder see identical digits out-of-band.
   std::lock_guard<std::mutex> lock(state_mutex_);
   const auto it = track_b_sessions_.find(session_id);
   if (it == track_b_sessions_.end()) {
@@ -1498,6 +1538,9 @@ EngineResult<EmptyOk> ClientAppEngine::accept_track_b_session(
     }
   }
 
+  // Verify the initiator's Ed25519 v2 transcript binding signature over the full offer
+  // (session_id, both endpoints, initiator ephemeral X25519 pub, created_at_ms) BEFORE
+  // computing any DH secret or instantiating a responder Double Ratchet.
   const auto offer_pre = shared::crypto::canonical_track_b_bind_offer_payload(
       inc.session_id, inc.initiator_user_id, inc.initiator_device_id,
       inc.peer_user_id, inc.peer_device_id, inc.initiator_ephemeral_pub, inc.created_at_ms);
@@ -1704,6 +1747,9 @@ EngineResult<std::string> ClientAppEngine::send_track_b_ephemeral_media(
   size_t offset = 0;
   uint32_t chunk_index = 0;
 
+  // Chunk plaintext into <=256 KiB slices encrypted under the ephemeral per-stream key.
+  // Chunk 0 carries the Double Ratchet key_envelope so the receiver unwraps stream_key
+  // on first arrival; every chunk authenticates (session_id, stream_id, index, final, ttl).
   while (offset < plaintext_bytes.size()) {
     const size_t chunk_len =
         std::min<size_t>(kTrackBMediaChunkPlainBytes, plaintext_bytes.size() - offset);
@@ -1995,6 +2041,9 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
         return;
       }
 
+      // Chunk 0 carries the Double Ratchet-wrapped per-stream 32-byte key_envelope.
+      // Unwrap and immediately burn the transient key slot from the ratchet's volatile buffer,
+      // verifying that key_envelope's authenticated TTL matches the outer chunk frame TTL.
       if (frame.chunk_index() == 0U) {
         if (!frame.has_key_envelope() || frame.key_envelope().ratchet_dh_pub().size() != 32U ||
             frame.key_envelope().nonce().size() != 24U ||
@@ -2044,6 +2093,8 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
         return;
       }
 
+      // Enforce strict contiguous 0..N chunk ordering and the 8 MiB RAM cap; on any
+      // decryption, ordering, or size violation, wipe stream_key + assembled bytes and abort.
       if (frame.chunk_index() != stream.next_chunk_index ||
           stream.assembled.size() + plain->size() > kTrackBMaxEphemeralMediaBytes) {
         stream.stream_key.wipe();
@@ -2057,6 +2108,8 @@ void ClientAppEngine::handle_track_b_push(const EvtServerPushFrame& push) {
       ++stream.next_chunk_index;
 
       if (frame.is_final_chunk()) {
+        // Transfer reassembled plaintext into a zeroizing SecureByteBuffer and wipe
+        // both the per-stream key and transient staging vector immediately.
         SecureByteBuffer final_buf(stream.assembled);
         const uint32_t ttl_sec = stream.burn_after_read_sec;
         stream.stream_key.wipe();

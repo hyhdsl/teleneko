@@ -1,7 +1,8 @@
 /**
  * @file terminal_capability_probe.cpp
- * @brief Implementation of terminal environment snapshotting and capability
- *        tier selection.
+ * @brief Implementation of terminal environment snapshotting, deterministic
+ *        graphics tier selection (Kitty / iTerm2 / Sixel -> 24-bit half-block
+ *        ANSI -> ASCII fallback), and cross-platform UTF-8/ANSI setup.
  */
 
 #include "terminal_capability_probe.hpp"
@@ -82,8 +83,12 @@ std::string_view capability_name(TerminalGraphicsCapability cap) noexcept {
 
 bool initialize_terminal_utf8_and_ansi() noexcept {
 #if defined(_WIN32)
+  // Force UTF-8 code pages on both console output and input so box-drawing
+  // glyphs, half-blocks, and international chat text render without mojibake.
   (void)SetConsoleOutputCP(CP_UTF8);
   (void)SetConsoleCP(CP_UTF8);
+  // Enable VT100/ANSI escape processing on modern Windows consoles; ignore
+  // non-console handles (e.g., redirected pipes or CI test runners).
   HANDLE stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
   if (stdout_handle != INVALID_HANDLE_VALUE && stdout_handle != nullptr) {
     DWORD mode = 0;
@@ -94,6 +99,8 @@ bool initialize_terminal_utf8_and_ansi() noexcept {
   }
   return true;
 #else
+  // Adopt the user's POSIX locale (typically *.UTF-8) so wcwidth/wide-char
+  // handling aligns with the terminal emulator's glyph width calculations.
   (void)std::setlocale(LC_ALL, "");
   return true;
 #endif

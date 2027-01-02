@@ -6,6 +6,18 @@
  * Enables clients to independently detect silent database tampering, message
  * omission, or checkpoint chain rollback on Track A chats without trusting
  * server storage.
+ *
+ * Architectural role:
+ * - Pins the server's checkpoint Ed25519 public key (initialized from TOFU /
+ *   local vault) and verifies both contiguous checkpoint hash chains and
+ *   per-message Merkle inclusion proofs.
+ * - Supports authenticated `KEY-4` key rotation via `apply_key_rotation_cert()`
+ *   so server checkpoint signing keys can roll over without breaking verification.
+ *
+ * Thread safety:
+ * - `verify_checkpoint()` and `pinned_public_key()` are read-only once initialized,
+ *   while `apply_key_rotation_cert()` mutates `server_pub_`; callers sharing an
+ *   instance across threads must synchronize rotation against concurrent verification.
  */
 
 #pragma once

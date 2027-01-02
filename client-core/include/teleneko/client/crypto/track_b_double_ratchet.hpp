@@ -7,6 +7,23 @@
  * strictly bound to a single pair of `(user_id, device_id)` endpoints. No
  * keys, ciphertexts, or plaintexts are ever written to disk, indexed, or
  * exported.
+ *
+ * Architectural role:
+ * - Implements a transactional verify-before-commit Signal-style Double Ratchet
+ *   (X25519 DH ratchet + HKDF-SHA256 root/chain KDF + XChaCha20-Poly1305 AEAD).
+ * - Binds `burn_after_read_sec` and complete ratchet headers into v2 canonical
+ *   AEAD AAD so relays cannot alter expiration TTLs or splice packets.
+ * - Maintains a DoS-bounded `MKSKIPPED` cache (max 64 skipped steps per packet,
+ *   128 cached keys globally with FIFO zeroizing eviction) for out-of-order UDP/
+ *   reordered delivery without unbounded RAM growth.
+ *
+ * Thread safety & zeroization boundary:
+ * - Not internally locked; callers (e.g., `ClientAppEngine`) must hold their
+ *   session mutex around every method call.
+ * - All secret material (`root_key_`, `send_chain_key_`, `recv_chain_key_`,
+ *   `own_dh_.secret_key`, `skipped_keys_`, `volatile_messages_`) is stored in
+ *   `SecureByteBuffer` and aggressively wiped by `emergency_shutdown_wipe()`
+ *   and the destructor.
  */
 
 #pragma once
@@ -183,12 +200,18 @@ class TrackBDoubleRatchetSession {
   size_t skipped_key_count() const noexcept { return skipped_keys_.size(); }
 
  private:
+  /// Upper bound on skipped chain steps allowed within a single inbound packet (DoS guard).
   static constexpr uint32_t kMaxSkipPerPacket = 64;
+  /// Global RAM cap on cached out-of-order message keys (`MKSKIPPED`), evicted FIFO with wipe.
   static constexpr size_t kMaxSkippedMessageKeys = 128;
 
+  /**
+   * @brief Composite lookup key `(peer_dh_pub, msg_num)` indexing the `MKSKIPPED` cache.
+   */
   struct SkippedKeyId {
-    std::array<uint8_t, 32> dh_pub{};
-    uint32_t msg_num = 0;
+    std::array<uint8_t, 32> dh_pub{};  ///< Peer ephemeral X25519 public key for that chain.
+    uint32_t msg_num = 0;              ///< Message sequence number within that DH chain.
+    /** @brief Strict weak ordering for deterministic `std::map` lookup. */
     bool operator<(const SkippedKeyId& o) const noexcept {
       if (dh_pub != o.dh_pub) return dh_pub < o.dh_pub;
       return msg_num < o.msg_num;
