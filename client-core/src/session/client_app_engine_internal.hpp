@@ -2,9 +2,17 @@
  * @file client_app_engine_internal.hpp
  * @brief Internal shared helpers for `ClientAppEngine` translation units.
  *
- * Eliminates duplicate protobuf serialization, clock, Ed25519 seed derivation,
- * and multi-auditor policy extraction helpers across `client_app_engine.cpp`
- * and `client_app_engine_extensions.cpp`.
+ * Architectural role:
+ * - Eliminates duplicate protobuf serialization, wall-clock timestamping,
+ *   Ed25519 seed-to-keypair derivation, multi-auditor policy extraction, and
+ *   secure string zeroization helpers across `client_app_engine.cpp` and
+ *   `client_app_engine_extensions.cpp`.
+ *
+ * Thread safety & zeroization boundary:
+ * - All helper functions are stateless and safe to call concurrently.
+ * - `derive_ed25519_sk_from_seed()` returns a `SecureByteBuffer` that wipes
+ *   itself on scope exit; `wipe_string()` zeroes heap string bytes via
+ *   `sodium_memzero()` before clearing.
  */
 
 #pragma once
@@ -58,6 +66,8 @@ bool parse_audit_policy_from_auth_resp(const AuthRespProto& resp,
   const auto parsed_mode = shared::crypto::parse_audit_policy_mode(resp.audit_policy_mode());
   policy.mode = parsed_mode.value_or(shared::crypto::AuditPolicyMode::Single);
 
+  // Prefer the v2 multi-auditor roster (`active_audit_auditors`); fall back to the
+  // legacy single-auditor `active_tak_x25519_pub` field for backward compatibility.
   if (resp.active_audit_auditors_size() > 0) {
     policy.auditors.reserve(static_cast<size_t>(resp.active_audit_auditors_size()));
     for (const auto& info : resp.active_audit_auditors()) {

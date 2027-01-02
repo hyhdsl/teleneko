@@ -1,6 +1,28 @@
 /**
  * @file maintenance_runner.cpp
- * @brief Implementation of periodic Track A retention pruning, CAS GC, and auto Merkle checkpointing.
+ * @brief Periodic Track A maintenance loop: retention pruning, Merkle checkpointing,
+ *        CAS garbage collection, expired guest lease eviction, and audit anchoring.
+ *
+ * Architectural role:
+ *   Drives scheduled housekeeping sweeps across all Track A chats in bounded keyset
+ *   pages so background maintenance scales cleanly without OFFSET scan degradation
+ *   or long-running database locks.
+ *
+ * Concurrency and locking:
+ *   `run_once()` is designed to run on a dedicated periodic timer/worker without
+ *   holding gateway locks; concurrent live client operations are serialized inside
+ *   `ITrackAStore` and `TrackAChatService::audit_chain_mutex_`.
+ *
+ * Security and compliance invariants:
+ *   - Soft-archived chats (`status == "archived"`) are strictly skipped so legal/
+ *     historical archives are neither pruned nor mutated.
+ *   - Retention pruning never deletes `messages_retained` rows or `RECALLED_RETAINED`
+ *     CAS media references.
+ *   - Recalled messages contribute their `tombstone_leaf_hash` (not the original
+ *     content leaf) when sealing Merkle checkpoints.
+ *   - External audit tip anchors are appended with `O_APPEND`, mode `0600`, and
+ *     `fsync()` to provide tamper evidence against a privileged DBA rewriting the
+ *     entire `audit_logs` table in-place.
  */
 #include "teleneko/server/track_a/maintenance_runner.hpp"
 
@@ -18,6 +40,7 @@ namespace teleneko::server::track_a {
 
 namespace {
 
+// Encodes a 32-byte digest into lowercase 64-character hexadecimal text.
 std::string encode_hex_32(const std::array<uint8_t, 32>& bytes) {
   static constexpr char kHex[] = "0123456789abcdef";
   std::string out;
@@ -29,6 +52,9 @@ std::string encode_hex_32(const std::array<uint8_t, 32>& bytes) {
   return out;
 }
 
+// Appends a single JSONL audit anchor record durably to an external append-only log.
+// Enforces owner-only (0600) file permissions and calls fsync() before closing so
+// the anchor cannot be silently dropped on crash.
 bool append_audit_anchor_jsonl(const std::filesystem::path& path, const AuditAnchorRecord& rec) {
   std::error_code ec;
   if (path.has_parent_path()) {
@@ -56,6 +82,11 @@ TrackAMaintenanceRunner::TrackAMaintenanceRunner(storage::ITrackAStore& store,
                                                  CasMediaStorage& cas_media)
     : store_(store), track_a_(track_a), cas_media_(cas_media) {}
 
+// Executes one full maintenance pass at logical timestamp `now_ms`:
+//   Phase 1-2: Keyset-paginated chat sweep (retention pruning + Merkle checkpointing)
+//   Phase 3:   CAS unreferenced blob garbage collection + orphan staging sweep
+//   Phase 4:   Expired/revoked guest lease eviction
+//   Phase 5:   External append-only audit chain tip anchoring
 MaintenanceRunReport TrackAMaintenanceRunner::run_once(int64_t now_ms) {
   MaintenanceRunReport report;
   const auto pol = store_.get_policy();
@@ -66,6 +97,7 @@ MaintenanceRunReport TrackAMaintenanceRunner::run_once(int64_t now_ms) {
       pol.value->default_retention_days, pol.value->max_retention_days};
 
   // Keyset-paginate across ALL Track A chats (ST-5) and strictly skip soft-archived chats (ST-8).
+  // Keyset pagination by `cursor_chat_id` avoids duplicate/skipped rows if chats are created mid-sweep.
   std::string cursor_chat_id;
   while (true) {
     const auto chats_res = store_.list_all_chats_page(cursor_chat_id, chat_page_size_);
@@ -89,7 +121,9 @@ MaintenanceRunReport TrackAMaintenanceRunner::run_once(int64_t now_ms) {
         report.pruned_messages += *pruned.value;
       }
 
-      // 2. Seal a signed Merkle checkpoint for any new uncheckpointed messages in this chat.
+      // 2. Seal a signed Merkle checkpoint for up to 500 new uncheckpointed messages in this chat.
+      //    Recalled messages contribute their tombstone leaf hash so verification remains consistent
+      //    after recall archival.
       uint64_t last_ckpt_end = 0;
       const auto latest_ckpt = store_.latest_checkpoint(chat.chat_id);
       if (latest_ckpt.ok() && latest_ckpt.value->has_value()) {
@@ -116,6 +150,7 @@ MaintenanceRunReport TrackAMaintenanceRunner::run_once(int64_t now_ms) {
       }
     }
 
+    // Fewer rows than requested indicates we have reached the final keyset page.
     if (chats_res.value->size() < chat_page_size_) {
       break;
     }

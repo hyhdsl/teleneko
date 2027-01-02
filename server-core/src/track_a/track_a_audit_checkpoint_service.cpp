@@ -1,7 +1,33 @@
 /**
  * @file track_a_audit_checkpoint_service.cpp
- * @brief Track A signed Merkle checkpoints, device Ed25519 verification, and
- *        hash-chained udit_logs recording methods of TrackAChatService.
+ * @brief Track A signed Merkle checkpoints, device Ed25519 verification, checkpoint
+ *        signing-key rotation, and hash-chained `audit_logs` persistence.
+ *
+ * Architectural role:
+ *   Implements the cryptographic tamper-evidence and accountability methods of
+ *   `TrackAChatService`:
+ *     - Authorized retrieval and signed generation of per-chat Merkle checkpoints
+ *       chained via `prev_checkpoint_hash`.
+ *     - Forward-chained Ed25519 checkpoint signing-key rotation certificates.
+ *     - Active-device Ed25519 signature verification for client-signed operations.
+ *     - Process-wide SHA-256 hash-chained `audit_logs` recording.
+ *
+ * Concurrency and locking:
+ *   - `record_audit_event()` holds `audit_chain_mutex_` across lazy tip hydration,
+ *     canonical SHA-256 link hashing, DB insertion, and in-memory tip advancement
+ *     so concurrent worker threads cannot fork the hash chain.
+ *   - `rotate_checkpoint_signing_key()` writes the signed rotation certificate to
+ *     storage before swapping `server_checkpoint_key_` and then calls
+ *     `record_audit_event()` (acquiring `audit_chain_mutex_` after persistence).
+ *
+ * Security invariants:
+ *   - Strict Track A prefix enforcement (`c_<uuidv7>`) on checkpoint queries.
+ *   - Every signed payload and hash-chain link uses a domain-separated
+ *     `CanonicalSerializer` tag (`teleneko.v1.merkle.ckpt`, `teleneko.v1.audit.log`)
+ *     to prevent cross-domain signature/hash replay.
+ *   - Revoked devices are immediately rejected with `DeviceRevoked`.
+ *   - `last_audit_hash_` advances only after `store_.append_audit_log()` succeeds,
+ *     preventing a failed DB write from poisoning subsequent chain links.
  */
 
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
@@ -27,6 +53,8 @@ using shared::identity::PrefixedUuidV7;
 using shared::protocol::CanonicalSerializer;
 using shared::protocol::ProtocolErrorCode;
 
+// Returns the latest signed Merkle checkpoint for a Track A chat (`c_<uuidv7>`).
+// Requires the requester to be an active member of the target chat.
 storage::StorageResult<storage::MerkleCheckpointRecord> TrackAChatService::fetch_latest_checkpoint(
     std::string_view chat_id,
     std::string_view requester_principal_id) {
@@ -52,6 +80,8 @@ storage::StorageResult<storage::MerkleCheckpointRecord> TrackAChatService::fetch
   return storage::StorageResult<storage::MerkleCheckpointRecord>::success(**res.value);
 }
 
+// Verifies an Ed25519 signature against the user's currently active (non-revoked)
+// device registry. Distinguishes bad signatures from missing/revoked devices.
 storage::StorageStatus TrackAChatService::verify_device_signature(
     std::string_view user_id,
     std::string_view device_id,
@@ -74,6 +104,9 @@ storage::StorageStatus TrackAChatService::verify_device_signature(
       ProtocolErrorCode::DeviceRevoked, "device is revoked or not registered");
 }
 
+// Computes a Merkle root over `leaf_hashes`, links it to the chat's previous
+// checkpoint hash, signs the canonical checkpoint payload with `server_checkpoint_key_`,
+// and persists the resulting checkpoint record.
 storage::StorageResult<storage::MerkleCheckpointRecord> TrackAChatService::create_signed_checkpoint(
     std::string_view chat_id,
     uint64_t range_start_seq,
@@ -111,6 +144,7 @@ storage::StorageResult<storage::MerkleCheckpointRecord> TrackAChatService::creat
 
   ckpt.merkle_root = shared::crypto::MerkleHashTree::compute_root(leaf_hashes);
 
+  // Domain-separated canonical payload signed by the server's active Ed25519 checkpoint key.
   CanonicalSerializer ser("teleneko.v1.merkle.ckpt");
   ser.write_string(ckpt.chat_id);
   ser.write_u64(ckpt.checkpoint_seq);
@@ -134,6 +168,9 @@ storage::StorageResult<storage::MerkleCheckpointRecord> TrackAChatService::creat
   return storage::StorageResult<storage::MerkleCheckpointRecord>::success(std::move(ckpt));
 }
 
+// Rotates the server's Ed25519 checkpoint signing key by certifying the new public key
+// under the outgoing key, persisting the rotation certificate first, and only then
+// activating the new keypair in memory and recording an audit trail entry.
 storage::StorageResult<shared::crypto::CheckpointKeyRotationCert>
 TrackAChatService::rotate_checkpoint_signing_key(shared::crypto::Ed25519KeyPair new_keypair,
                                                  uint32_t new_key_version,
@@ -145,6 +182,7 @@ TrackAChatService::rotate_checkpoint_signing_key(shared::crypto::Ed25519KeyPair 
         ProtocolErrorCode::InvalidIdentifier,
         "invalid checkpoint key rotation parameters (key_version >= 2 and distinct key required)");
   }
+  // Persist before swapping in-memory key so storage failures cannot leave an unanchored key active.
   if (auto st = store_.append_checkpoint_key_rotation(*cert, now_ms); !st.ok()) {
     return storage::StorageResult<shared::crypto::CheckpointKeyRotationCert>::failure(
         st.code, st.message);
@@ -156,6 +194,8 @@ TrackAChatService::rotate_checkpoint_signing_key(shared::crypto::Ed25519KeyPair 
   return storage::StorageResult<shared::crypto::CheckpointKeyRotationCert>::success(*cert);
 }
 
+// Appends a tamper-evident entry to `audit_logs`, linking `prev_log_hash` to the
+// immediately preceding persisted entry hash under `audit_chain_mutex_`.
 storage::StorageStatus TrackAChatService::record_audit_event(
     std::string_view actor_id,
     std::string_view actor_kind,
@@ -199,6 +239,7 @@ storage::StorageStatus TrackAChatService::record_audit_event(
   rec.entry_hash = shared::crypto::sha256_digest(ser.span());
 
   auto st = store_.append_audit_log(rec);
+  // Advance the cached chain tip only if persistence succeeded to avoid forking on DB errors.
   if (st.ok()) {
     last_audit_hash_ = rec.entry_hash;
   }

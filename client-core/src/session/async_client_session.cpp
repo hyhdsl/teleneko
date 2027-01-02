@@ -1,6 +1,8 @@
 /**
  * @file async_client_session.cpp
- * @brief Implementation of the full-duplex async TLS 1.3 client engine.
+ * @brief Implementation of the full-duplex asynchronous TLS 1.3 client I/O bus,
+ *        including proxy-aware connect, `KEY-6` multi-SPKI pinning, heartbeat
+ *        liveness watchdog, bounded write queuing, and exponential-backoff reconnect.
  */
 
 #include "teleneko/client/session/async_client_session.hpp"
@@ -81,6 +83,7 @@ void AsyncClientSession::stop() {
 }
 
 uint16_t AsyncClientSession::allocate_request_id() noexcept {
+  // Reserve 0 exclusively for unsolicited server push frames; wrap directly past 0.
   uint16_t id = next_request_id_.fetch_add(1U, std::memory_order_relaxed);
   if (id == 0) {
     id = next_request_id_.fetch_add(1U, std::memory_order_relaxed);
@@ -162,12 +165,14 @@ void AsyncClientSession::emit_event(ClientEvent ev) {
   {
     std::lock_guard<std::mutex> lock(event_mutex_);
     cb_copy = event_cb_;
+    // Queue events for poll_events()/wait_for_event() only when no push callback is installed.
     if (!cb_copy) {
       event_queue_.push_back(std::move(ev));
       event_cv_.notify_one();
       return;
     }
   }
+  // Invoke callback outside event_mutex_ so handlers can safely call submit() or set_event_callback().
   cb_copy(ev);
 }
 
@@ -242,6 +247,9 @@ void AsyncClientSession::begin_connect() {
     });
   }
 
+  // Step 1: Establish TCP tunnel (direct or via SOCKS5 / HTTP CONNECT), then run TLS 1.3 handshake.
+  // Capturing `s` by shared_ptr and checking `stream_.get() != s.get()` ensures stale callbacks
+  // from a superseded or closed connection never interfere with a newer reconnect attempt.
   network::async_connect_tcp_or_proxy(
       s->next_layer(), resolver_, cfg_.host, cfg_.port, cfg_.tls.proxy_url,
       [this, s](const asio::error_code& conn_ec, const std::string& err_detail) {
@@ -265,6 +273,7 @@ void AsyncClientSession::begin_connect() {
                 handle_transport_error("TLS 1.3 handshake failed: " + hs_ec.message());
                 return;
               }
+              // Enforce optional KEY-6 multi-SPKI SHA-256 leaf pin set before exposing the link.
               const auto effective_pins = cfg_.tls.effective_pinned_spki_sha256s();
               if (!effective_pins.empty()) {
                 std::string pin_err;
@@ -274,6 +283,7 @@ void AsyncClientSession::begin_connect() {
                   return;
                 }
               }
+              // Transition to full-duplex active state: reset backoff, arm heartbeat, start read loop.
               reconnect_attempt_ = 0;
               connected_.store(true, std::memory_order_release);
               emit_event(EvtConnected{cfg_.host, cfg_.port});
@@ -297,6 +307,7 @@ void AsyncClientSession::handle_transport_error(const std::string& reason) {
 }
 
 void AsyncClientSession::schedule_reconnect() {
+  // Exponential backoff capped at 2^6 * base_delay_ms and clamped to reconnect_max_delay_ms.
   const uint32_t shift = std::min<uint32_t>(reconnect_attempt_, 6U);
   const uint32_t delay_ms = std::min<uint32_t>(
       cfg_.reconnect_base_delay_ms << shift, cfg_.reconnect_max_delay_ms);
@@ -324,6 +335,7 @@ void AsyncClientSession::arm_heartbeat_timer() {
           FrameTrack::Control, FrameMsgType::ControlHeartbeat, 0,
           std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()),
           0));
+      // Arm the liveness watchdog; cancelled on the next valid inbound frame in start_read_payload().
       if (cfg_.heartbeat_timeout_sec > 0 && stream_) {
         auto s = stream_;
         heartbeat_timeout_timer_.expires_after(std::chrono::seconds(cfg_.heartbeat_timeout_sec));
@@ -342,6 +354,7 @@ void AsyncClientSession::enqueue_wire_frame(std::vector<uint8_t> wire_frame) {
   if (!connected_.load(std::memory_order_acquire) || !stream_) {
     return;
   }
+  // Enforce hard frame-count and byte-volume caps to prevent OOM if peer stops reading.
   if (write_queue_.size() >= kMaxWriteQueueFrames ||
       queued_write_bytes_ + wire_frame.size() > kMaxWriteQueueBytes) {
     handle_transport_error("client outbound write queue overflow");
@@ -412,6 +425,10 @@ void AsyncClientSession::start_read_payload(BinaryFrameHeader hdr) {
   auto finish_frame = [this, hdr]() {
     // Any valid frame received from the server confirms transport liveness.
     heartbeat_timeout_timer_.cancel();
+    // Route inbound frames into three mutually exclusive event categories:
+    // 1. ControlError -> EvtProtocolError (with request_id correlation if non-zero)
+    // 2. Non-zero request_id -> EvtResponseFrame (correlated RPC reply)
+    // 3. Zero request_id -> EvtServerPushFrame (unsolicited server broadcast/push)
     if (hdr.track == FrameTrack::Control && hdr.msg_type == FrameMsgType::ControlError) {
       teleneko::proto::control::ErrorResponse err;
       if (err.ParseFromArray(read_payload_buf_.data(),

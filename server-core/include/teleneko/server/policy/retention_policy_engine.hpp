@@ -2,9 +2,16 @@
  * @file retention_policy_engine.hpp
  * @brief Track A message and media retention window calculation and expiry enforcement.
  *
- * Computes per-chat effective retention windows clamped against tenant-wide
- * maximum bounds, producing UTC cutoff timestamps used by sync pagination,
- * media download authorization (HTTP 410 Gone), and background pruning.
+ * Architectural role:
+ *   Computes per-chat effective retention windows clamped against tenant-wide
+ *   (L1 global) maximum bounds when resolving chat-level (L2 override) policies,
+ *   producing UTC cutoff timestamps used by sync pagination, media download
+ *   authorization (HTTP 410 Gone), and background retention pruning. Track B
+ *   is never subject to this engine because Track B has zero persistence.
+ *
+ * Thread-safety:
+ *   Pure stateless static methods; safe to call concurrently from any thread
+ *   with zero internal synchronization overhead.
  */
 #pragma once
 

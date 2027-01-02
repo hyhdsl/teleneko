@@ -1,6 +1,24 @@
 /**
  * @file cli_user_device_commands.cpp
- * @brief Administrative CLI handlers for user and device command trees.
+ * @brief Administrative CLI handlers for `user` and `device` command trees.
+ *
+ * Security & lifecycle invariants:
+ * - **No hard user deletion**: Registered accounts transition across lifecycle
+ *   states (`active | disabled | locked`) via `user set-status` so message
+ *   attribution, foreign-key references, and tamper-evident `audit_logs` remain
+ *   intact permanently.
+ * - **TOTP secret protection at rest**: When `--totp-kek-file` is supplied,
+ *   TOTP secrets are sealed with `TKT1` AEAD bound to `user_id`; when
+ *   `--require-totp-kek` is set, plaintext secret writes are refused.
+ *   `user totp-rotate-kek` performs an all-or-nothing two-phase re-encryption
+ *   across all TOTP-enabled users before committing any DB writes.
+ * - **Hosted OpenPGP key lifecycle**: `user gpg list` / `user gpg revoke`
+ *   inspect and revoke 40-hex v4 fingerprints, clearing the active profile key
+ *   on `users` if the revoked fingerprint was currently active.
+ * - **Revocation + online session invalidation (`BD-1` & `BD-3`)**: Disabling/
+ *   locking a user or revoking one/all devices rotates active Track A chat
+ *   epochs (on device revocation) and invokes `notify_control_plane_invalidate_session()`
+ *   when `--control-url` is configured to evict live daemon sessions immediately.
  */
 
 #include "cli_admin_commands.hpp"
@@ -25,6 +43,10 @@ using shared::crypto::TotpAuthenticator;
 using shared::identity::EntityPrefix;
 using shared::identity::PrefixedUuidV7;
 
+/**
+ * @brief Resolves a canonical `u_<uuidv7>` from either explicit `user_id` or a
+ *        `username` lookup in Track A storage.
+ */
 std::string resolve_user_id_unlocked(server::storage::ITrackAStore& store,
                                      std::string_view user_id,
                                      std::string_view username,
@@ -80,6 +102,8 @@ CliExitCode run_cmd_user_create(const UserCreateOptions& opts,
   u.status = "active";
   u.created_at_ms = now;
 
+  // Provision optional TOTP 2FA secret, encrypting at rest under `totp_kek_file` (`TKT1`)
+  // when configured and refusing plaintext writes if `--require-totp-kek` is active.
   std::string totp_secret_hex;
   std::string totp_secret_base32;
   std::string totp_otpauth_uri;
@@ -277,6 +301,8 @@ CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts,
                                     const OutputStyle& style,
                                     std::ostream& out,
                                     std::ostream& err) {
+  // Account lifecycle transitions only (`active | disabled | locked`); hard user deletion
+  // is intentionally unsupported to preserve audit attribution and referential integrity.
   if (opts.user_id.empty() ||
       (opts.status != "active" && opts.status != "disabled" && opts.status != "locked")) {
     err << style.err_tag() << "--user-id and --status (active|disabled|locked) are required\n";
@@ -301,6 +327,8 @@ CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts,
       opts.operator_id, "cli", "CLI_USER_STATUS_UPDATED", std::nullopt, opts.user_id,
       nlohmann::json{{"status", opts.status}}.dump(), now);
 
+  // BD-1 online invalidation: when suspending/locking an account, evict all active
+  // live sessions immediately if `--control-url` points to a running daemon.
   size_t invalidated_sessions = 0;
   if (opts.status != "active" && !opts.conn.control_url.empty()) {
     std::string ctrl_err;
@@ -479,6 +507,7 @@ CliExitCode run_cmd_user_totp_disable(const UserTotpDisableOptions& opts,
     err << style.err_tag() << "user not found: " << opts.user_id << "\n";
     return CliExitCode::RuntimeError;
   }
+  // Atomically zeroize TOTP secret blob, disable 2FA, reset replay step, and clear recovery codes.
   if (auto st = store->update_user_totp_config(opts.user_id, {}, false, 0, "[]"); !st.ok()) {
     err << style.err_tag() << "totp-disable failed: " << st.message << "\n";
     return CliExitCode::RuntimeError;
@@ -537,6 +566,8 @@ CliExitCode run_cmd_user_totp_rotate_kek(const UserTotpRotateKekOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Phase 1 (validate & re-wrap all secrets in memory): abort with zero DB writes if any
+  // user's TOTP secret cannot be decrypted under `old_kek` or is unencrypted without opt-in.
   struct RewrappedSecret {
     server::storage::UserRecord user;
     std::vector<uint8_t> new_enc;
@@ -574,6 +605,8 @@ CliExitCode run_cmd_user_totp_rotate_kek(const UserTotpRotateKekOptions& opts,
     plan.push_back(RewrappedSecret{u, *reenc});
   }
 
+  // Phase 2 (commit): persist every re-encrypted `TKT1` secret while preserving
+  // existing `totp_last_step` replay watermarks and recovery code hashes.
   uint64_t rotated_count = 0;
   for (const auto& item : plan) {
     const auto st = store->update_user_totp_config(
@@ -658,6 +691,7 @@ CliExitCode run_cmd_user_gpg_revoke(const UserGpgRevokeOptions& opts,
     err << style.err_tag() << "--user-id (u_<uuidv7>) and --fingerprint are required\n";
     return CliExitCode::InvalidArguments;
   }
+  // Normalize OpenPGP v4 fingerprint by stripping visual separators and uppercasing hex.
   std::string norm_fpr;
   norm_fpr.reserve(opts.fingerprint.size());
   for (char c : opts.fingerprint) {
@@ -803,6 +837,7 @@ CliExitCode run_cmd_device_revoke(const DeviceRevokeOptions& opts,
       opts.operator_id, "cli", "CLI_DEVICE_REVOKED", std::nullopt, opts.device_id,
       nlohmann::json{{"user_id", opts.user_id}, {"rotated_chats", rotated_chats}}.dump(), now);
 
+  // BD-1 online invalidation: evict live sessions bound to this revoked device immediately.
   size_t invalidated_sessions = 0;
   if (!opts.conn.control_url.empty()) {
     std::string ctrl_err;
@@ -871,6 +906,8 @@ CliExitCode run_cmd_device_revoke_all(const DeviceRevokeAllOptions& opts,
     }
     revoked_ids.push_back(d.device_id);
   }
+  // Rotate active Track A chat epochs once after revoking all active devices (`BD-3`)
+  // so revoked devices lose forward key access without redundant per-device epoch bumps.
   if (!revoked_ids.empty()) {
     const auto rot =
         track_a.rotate_epochs_after_device_revocation(opts.user_id, revoked_ids.back(), now);
@@ -884,6 +921,7 @@ CliExitCode run_cmd_device_revoke_all(const DeviceRevokeAllOptions& opts,
           .dump(),
       now);
 
+  // BD-1 online invalidation: pass empty `device_id` to evict every live session for `user_id`.
   size_t invalidated_sessions = 0;
   if (!opts.conn.control_url.empty()) {
     std::string ctrl_err;

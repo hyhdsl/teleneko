@@ -1,10 +1,25 @@
 /**
  * @file cli_admin_commands.hpp
  * @brief Administrative subcommand option structs and handlers for `user`,
- *        `device`, `chat` (Track A only), `policy`, and `audit` command trees.
+ *        `device`, `chat` (Track A only), `policy`, `audit`, `invite`,
+ *        `guest`, `restore`, `doctor`, and `keys` command trees.
  *
- * All Track A chat handlers enforce strict Track B isolation, rejecting any
- * `s_<uuidv7>` session ID with `CliExitCode::PolicyOrTrackViolation`.
+ * Architectural notes:
+ * - **Track A vs Track B isolation**: All `chat` and `audit` handlers reject
+ *   Track B session IDs (`s_<uuidv7>`) with `CliExitCode::PolicyOrTrackViolation`.
+ * - **Offline DB access vs online invalidation (`BD-1`)**: Handlers mutate
+ *   Track A storage directly offline; security-critical revocations (`user
+ *   set-status`, `user reset-password`, `device revoke`, `device revoke-all`,
+ *   `guest revoke`) additionally call `notify_control_plane_invalidate_session()`
+ *   when `--control-url` is configured to evict active daemon sessions immediately.
+ * - **Audit attribution (`--operator-id`)**: Mutating option structs carry
+ *   `operator_id` (populated from global `--operator-id` / `TELENEKO_OPERATOR_ID`)
+ *   and append hash-chained entries to `audit_logs`.
+ * - **Exit-code contract**: Every handler returns a `CliExitCode` (`0` = Ok,
+ *   `1` = RuntimeError, `2` = InvalidArguments, `3` = PolicyOrTrackViolation).
+ * - **Physical key/data separation**: `backup`/`restore` exclude key files
+ *   entirely, whereas `keys export-encrypted`/`import-encrypted` manage keys in
+ *   authenticated `TKB1` Argon2id + XChaCha20-Poly1305 containers.
  */
 
 #pragma once
@@ -449,7 +464,9 @@ CliExitCode run_cmd_user_set_status(const UserSetStatusOptions& opts, const Outp
 CliExitCode run_cmd_user_set_dm_policy(const UserSetDmPolicyOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Replaces a user's single-use TOTP recovery codes with freshly generated ones. */
 CliExitCode run_cmd_user_reset_recovery_codes(const UserResetRecoveryCodesOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Atomically disables TOTP 2FA, zeroes all stored TOTP secret/replay state, and clears recovery codes. */
 CliExitCode run_cmd_user_totp_disable(const UserTotpDisableOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
+/** @brief Re-encrypts all at-rest `TKT1` TOTP secrets from `old_kek_file` to `new_kek_file` (with optional plaintext migration). */
 CliExitCode run_cmd_user_totp_rotate_kek(const UserTotpRotateKekOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 /** @brief Resets a registered user's Argon2id password hash and records `CLI_USER_PASSWORD_RESET`. */
 CliExitCode run_cmd_user_reset_password(const UserResetPasswordOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);

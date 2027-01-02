@@ -1,6 +1,11 @@
 /**
  * @file message_content_codec.cpp
  * @brief Implementation of MessageContentCodec validation and Protobuf serialization.
+ *
+ * Enforces strict structural, size, filename-sanitization, identifier-prefix, and
+ * OpenPGP armor/fingerprint invariants on both encode and decode paths so untrusted
+ * decrypted payloads cannot inject path-traversal filenames, malformed entity IDs,
+ * or oversized structures into client UIs.
  */
 
 #include "teleneko/shared/protocol/message_content_codec.hpp"
@@ -17,6 +22,7 @@ namespace teleneko::shared::protocol {
 
 namespace {
 
+/// Helper writing an optional diagnostic string and returning `false` for concise validation guards.
 bool set_error(std::string* error_out, const char* msg) noexcept {
   if (error_out != nullptr) {
     *error_out = msg;
@@ -24,6 +30,7 @@ bool set_error(std::string* error_out, const char* msg) noexcept {
   return false;
 }
 
+/// Validates a display filename against directory traversal (`.`, `..`, `/`, `\`) and ASCII control chars.
 bool is_safe_filename(const std::string& name) noexcept {
   if (name.empty() || name.size() > MessageContentCodec::kMaxFilenameBytes) {
     return false;
@@ -109,6 +116,8 @@ std::string MessageContentCodec::canonical_gpg_signable_text(
 std::string MessageContentCodec::canonical_gpg_signable_text_v2(
     const StructuredMessageContent& content,
     const GpgSignContext& ctx) {
+  // Context-bound v2 signing document: binds scope, chat_id, sender_id, and created_at_ms
+  // alongside content fields to prevent cross-chat or cross-scope GPG signature replay.
   std::string out = "teleneko.v2.gpg.content\n";
   out += "scope=" + (ctx.content_scope.empty() ? std::string("message") : ctx.content_scope) + "\n";
   out += "chat_id=" + ctx.chat_id + "\n";
@@ -116,6 +125,7 @@ std::string MessageContentCodec::canonical_gpg_signable_text_v2(
   out += "created_at_ms=" + std::to_string(ctx.created_at_ms) + "\n";
   out += "version=" + std::to_string(content.content_version) + "\n";
   out += "kind=" + std::to_string(static_cast<uint32_t>(content.kind)) + "\n";
+  // Sort attachment digests lexicographically so signature verification is order-independent.
   std::vector<std::string> shas;
   shas.reserve(content.attachments.size());
   for (const auto& att : content.attachments) {
@@ -286,6 +296,7 @@ std::optional<StructuredMessageContent> MessageContentCodec::decode(
     std::span<const uint8_t> bytes,
     std::string* error_out) {
   teleneko::proto::content::MessageContentPayload pb;
+  // Pre-parse size guard prevents pathological Protobuf allocations on malformed/fuzzed buffers.
   if (bytes.size() > static_cast<size_t>(1024U * 1024U)) {
     set_error(error_out, "encoded MessageContentPayload exceeds 1 MiB safety cap");
     return std::nullopt;
@@ -326,6 +337,7 @@ std::optional<StructuredMessageContent> MessageContentCodec::decode(
 
   out.attachments.reserve(static_cast<size_t>(pb.attachments_size()));
   for (const auto& att : pb.attachments()) {
+    // Enforce exact XChaCha20-Poly1305 key (32B) and nonce (24B) widths before memcpy.
     if (att.file_key().size() != 32U || att.file_nonce().size() != 24U) {
       set_error(error_out, "attachment file_key must be 32 bytes and file_nonce must be 24 bytes");
       return std::nullopt;

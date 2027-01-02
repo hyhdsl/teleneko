@@ -44,7 +44,8 @@ HttpApiResponse ReviewHttpApi::handle_get_retained_message(std::string_view revi
                                                            std::string_view message_id,
                                                            int64_t now_ms,
                                                            std::string_view request_id) {
-  // Router-level hard isolation: any s_<uuidv7> query returns 403 Forbidden immediately.
+  // Router-level hard isolation: any s_<uuidv7> query returns 403 Forbidden immediately
+  // without touching storage or writing an audit record referencing the Track B session.
   if (chat_id.rfind("s_", 0) == 0 ||
       PrefixedUuidV7::parse_expecting(chat_id, EntityPrefix::SecretB).has_value()) {
     return make_http_error(403, "TRACK_B_FORBIDDEN",
@@ -59,7 +60,8 @@ HttpApiResponse ReviewHttpApi::handle_get_retained_message(std::string_view revi
                            request_id);
   }
 
-  // Require active chat membership with explicit TriggerAuditReview RBAC permission.
+  // Require active chat membership with explicit TriggerAuditReview RBAC permission;
+  // pending/removed members or non-auditor roles are rejected with 403 Forbidden.
   const auto member = store_.find_chat_member(chat_id, reviewer_user_id);
   if (!member.ok() || member.value->join_state != "active" ||
       !has_permission(member.value->permission_mask, PermissionBit::TriggerAuditReview)) {
@@ -84,7 +86,8 @@ HttpApiResponse ReviewHttpApi::handle_get_retained_message(std::string_view revi
                  audit_st.message.c_str());
   }
 
-  // Returns encrypted envelope only; decryption requires offline TAK_priv.
+  // Returns encrypted envelope only (ciphertext, XChaCha20 nonce, and audit-wrapped DEK);
+  // runtime servers never hold `TAK_priv`, so decryption happens strictly offline.
   return HttpApiResponse{
       200,
       {
@@ -124,6 +127,7 @@ HttpApiResponse ReviewHttpApi::handle_get_latest_checkpoint(std::string_view rev
                            request_id);
   }
 
+  // Fetch the most recent signed Merkle checkpoint for this Track A chat.
   const auto ckpt = store_.latest_checkpoint(chat_id);
   if (!ckpt.ok() || !ckpt.value->has_value()) {
     return make_http_error(404, "NOT_FOUND", "no checkpoint found", request_id);

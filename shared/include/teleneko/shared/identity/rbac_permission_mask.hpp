@@ -5,6 +5,11 @@
  * Defines the five-tier Track A role lattice (`Owner > Admin > Moderator > Member > Guest`),
  * fine-grained 64-bit permission flags, and compile-time/runtime security invariants that
  * prevent guest principals (`g_*`) from ever holding administrative roles or privileges.
+ *
+ * @note Security invariant: Moderation and role-management actions require both the
+ *       corresponding PermissionBit and strict rank dominance (`role_rank(actor) > role_rank(target)`).
+ * @note Thread-safety: Header-only pure `constexpr` functions with no mutable global state;
+ *       inherently thread-safe.
  */
 
 #pragma once

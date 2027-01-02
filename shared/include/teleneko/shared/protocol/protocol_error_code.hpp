@@ -3,11 +3,13 @@
  * @brief Canonical wire and API error codes shared across server-core, server-cli, and client-core.
  *
  * Numeric ranges group errors by subsystem:
- * - `0`          : Success (`Ok`)
- * - `403/404/410/500`: HTTP-aligned authorization, resource, retention, and internal status codes
- * - `1001..1006` : Framing, version, cross-track, identifier, and signature validation errors
- * - `2001..2006` : Authentication, TOTP 2FA, device revocation, and guest lease errors
- * - `5001..5003` : Track B online-only routing, backpressure, and guest-isolation errors
+ * - `0`              : Success (`Ok`)
+ * - `403/404/410/429/500`: HTTP-aligned authorization, resource, retention, rate-limit, and internal codes
+ * - `1001..1006`     : Framing, version, cross-track, identifier, and signature validation errors
+ * - `2001..2006`     : Authentication, TOTP 2FA, device revocation, and guest lease errors
+ * - `5001..5003`     : Track B online-only routing, backpressure, and guest-isolation errors
+ *
+ * @note Thread-safety: Header-only `constexpr` enum and lookup helper; inherently thread-safe.
  */
 
 #pragma once

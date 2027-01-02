@@ -4,6 +4,9 @@
  *
  * Security invariant: Every signed payload MUST be serialized with CanonicalSerializer using
  * a unique domain-separation tag rather than signing raw Protobuf wire bytes.
+ *
+ * @note Thread-safety: All signing, verification, and canonical preimage functions are stateless
+ *       and thread-safe once libsodium is initialized.
  */
 
 #pragma once
@@ -91,7 +94,7 @@ bool ed25519_verify(std::span<const uint8_t> message,
  * @param content_nonce 24-byte content AEAD nonce.
  * @param wrapped_dek_group Group-wrapped DEK ciphertext + tag.
  * @param group_wrap_nonce 24-byte group DEK wrap nonce.
- * @param wrapped_dek_audit 92-byte offline audit-wrapped DEK blob.
+ * @param wrapped_dek_audit Offline audit-wrapped DEK blob (92-byte v1 or `"TNMA"` v2 multi-auditor container).
  * @param audit_key_version Tenant Audit Key (`TAK`) version.
  * @param media_sha256_refs Attached CAS media SHA-256 digests (sorted canonically before encoding).
  * @return Deterministic canonical byte vector ready for ed25519_sign() / ed25519_verify().
@@ -171,6 +174,14 @@ std::vector<uint8_t> canonical_track_b_bind_accept_payload(
  * Canonically orders both `(user_id, device_id, sign_ed25519_pub)` tuples so both endpoints
  * independently derive the exact same Safety Number. Comparing this value out-of-band detects
  * any server-side device directory key substitution (MitM).
+ *
+ * @param user_a     First user identifier (`u_<uuidv7>`).
+ * @param device_a   First device identifier (`d_<uuidv7>`).
+ * @param sign_pub_a First device's 32-byte Ed25519 public key.
+ * @param user_b     Second user identifier (`u_<uuidv7>`).
+ * @param device_b   Second device identifier (`d_<uuidv7>`).
+ * @param sign_pub_b Second device's 32-byte Ed25519 public key.
+ * @return Space-separated 60-digit Safety Number string, or empty string if a public key size is invalid.
  */
 std::string compute_track_b_safety_number(
     std::string_view user_a,
@@ -187,6 +198,14 @@ std::string compute_track_b_safety_number(
  * Allows an already-trusted active device (`endorser_device_id`) to cryptographically vouch
  * for a newly enrolled own device (`target_device_id`) and its Ed25519 + X25519 public keys,
  * enabling peers to distinguish legitimate new devices from server-injected ghost devices.
+ *
+ * @param user_id                 Shared owner account identifier (`u_<uuidv7>`).
+ * @param endorser_device_id      Existing trusted device identifier (`d_<uuidv7>`) signing the endorsement.
+ * @param target_device_id        Newly enrolled own device identifier (`d_<uuidv7>`) being endorsed.
+ * @param target_sign_ed25519_pub Target device's 32-byte Ed25519 signing public key.
+ * @param target_dh_x25519_pub    Target device's 32-byte X25519 key-agreement public key.
+ * @param endorsed_at_ms          UTC epoch millisecond timestamp of endorsement creation.
+ * @return Deterministic canonical byte vector ready for ed25519_sign() / ed25519_verify().
  */
 std::vector<uint8_t> canonical_device_endorsement_payload(
     std::string_view user_id,

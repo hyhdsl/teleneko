@@ -2,9 +2,11 @@
  * @file interactive_shell_repl.hpp
  * @brief Interactive `teleneko> ` administrative REPL shell for `server-cli`.
  *
- * Maintains per-session context (`use-db`, `use-media`, `json on|off`) and
+ * Maintains per-session context (`use-config`, `use-db`, `use-media`,
+ * `use-totp-kek`, `use-operator`, `use-control-url`, `json on|off`) and
  * delegates command lines to `run_cli_argv()` so interactive and scripted
- * invocations share identical parsing and Track A/B enforcement.
+ * invocations share identical CLI11 parsing, `--operator-id` audit attribution,
+ * optional online control-plane invalidation (`BD-1`), and Track A/B isolation.
  */
 
 #pragma once
@@ -21,9 +23,11 @@ namespace teleneko::cli {
  *        `quit`, or EOF on `in`.
  *
  * Automatically suppresses ANSI escape codes when `style.enable_ansi` is false
- * (e.g., piped stdout or `NO_COLOR` set). Session-scoped defaults (`use-db`,
- * `use-media`) are automatically injected into delegated CLI invocations unless
- * explicitly overridden on the command line.
+ * (e.g., piped stdout or `NO_COLOR` set). Session-scoped defaults (`use-config`,
+ * `use-db`, `use-media`, `use-totp-kek`, `use-operator`, `use-control-url`) are
+ * automatically injected into delegated `run_cli_argv()` calls unless explicitly
+ * overridden on the entered command line. Individual subcommand failures report
+ * diagnostics to `err` without terminating the REPL loop.
  *
  * @param in Input stream supplying interactive commands (typically `std::cin`).
  * @param out Output stream for prompts and command results.

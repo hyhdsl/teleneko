@@ -1,6 +1,19 @@
 /**
  * @file encrypted_announcement.cpp
  * @brief Implementation of E2EE + Ed25519-signed Track A group announcements (`ST-6`).
+ *
+ * Wire layout (`"TKA1"` outer blob):
+ *   `"TKA1"(4) || epoch(8 BE) || created_at_ms(8 BE) || u16(sender_id) || sender_id ||
+ *    u16(sender_device_id) || sender_device_id || nonce(24) || xchacha20poly1305_ct(body_payload)`
+ *
+ * Encrypted inner plaintext layout:
+ *   `u32(body) || body || has_gpg(1) || [u16(fpr) || fpr || u32(sig) || sig]`
+ *
+ * Security invariants:
+ * - Encrypt-then-Sign: Ed25519 signature covers `Canonical("teleneko.v1.track_a.announcement.sig",
+ *   chat_id, announcement_id, blob)` and is verified BEFORE parsing or decrypting ciphertext.
+ * - AEAD AAD binds `(chat_id, announcement_id, epoch, sender_id, sender_device_id, created_at_ms)`
+ *   so unencrypted header routing fields cannot be tampered with without breaking Poly1305.
  */
 
 #include "teleneko/shared/crypto/encrypted_announcement.hpp"
@@ -15,14 +28,17 @@ namespace teleneko::shared::crypto {
 
 namespace {
 
+/// 4-byte wire magic identifying a Track A v1 encrypted announcement blob.
 constexpr std::array<uint8_t, 4> kMagic = {'T', 'K', 'A', '1'};
 
+/// Appends a big-endian 64-bit unsigned integer to `out`.
 void write_u64_be(std::vector<uint8_t>& out, uint64_t v) {
   for (int i = 7; i >= 0; --i) {
     out.push_back(static_cast<uint8_t>((v >> static_cast<uint32_t>(i * 8)) & 0xFFU));
   }
 }
 
+/// Bounds-checked big-endian `uint64_t` reader advancing `off` on success.
 bool read_u64_be(std::span<const uint8_t> in, size_t& off, uint64_t& out) {
   if (off + 8U > in.size()) return false;
   uint64_t v = 0;
@@ -34,6 +50,7 @@ bool read_u64_be(std::span<const uint8_t> in, size_t& off, uint64_t& out) {
   return true;
 }
 
+/// Appends a `uint16_be`-prefixed string; fails if `s.size() > UINT16_MAX`.
 bool write_str16(std::vector<uint8_t>& out, std::string_view s) {
   if (s.size() > std::numeric_limits<uint16_t>::max()) return false;
   const uint16_t len = static_cast<uint16_t>(s.size());
@@ -43,6 +60,7 @@ bool write_str16(std::vector<uint8_t>& out, std::string_view s) {
   return true;
 }
 
+/// Bounds-checked `uint16_be`-prefixed string reader advancing `off` on success.
 bool read_str16(std::span<const uint8_t> in, size_t& off, std::string& out) {
   if (off + 2U > in.size()) return false;
   const size_t len = (static_cast<size_t>(in[off]) << 8U) | static_cast<size_t>(in[off + 1U]);
@@ -53,6 +71,7 @@ bool read_str16(std::span<const uint8_t> in, size_t& off, std::string& out) {
   return true;
 }
 
+/// Appends a `uint32_be`-prefixed string; fails if `s.size() > UINT32_MAX`.
 bool write_str32(std::vector<uint8_t>& out, std::string_view s) {
   if (s.size() > std::numeric_limits<uint32_t>::max()) return false;
   const uint32_t len = static_cast<uint32_t>(s.size());
@@ -64,6 +83,7 @@ bool write_str32(std::vector<uint8_t>& out, std::string_view s) {
   return true;
 }
 
+/// Bounds-checked `uint32_be`-prefixed string reader advancing `off` on success.
 bool read_str32(std::span<const uint8_t> in, size_t& off, std::string& out) {
   if (off + 4U > in.size()) return false;
   const size_t len = (static_cast<size_t>(in[off]) << 24U) |
@@ -77,6 +97,7 @@ bool read_str32(std::span<const uint8_t> in, size_t& off, std::string& out) {
   return true;
 }
 
+/// Builds domain-separated AEAD AAD binding all announcement routing metadata to the ciphertext.
 std::vector<uint8_t> build_announcement_aad(std::string_view chat_id,
                                             std::string_view announcement_id,
                                             uint64_t epoch,
@@ -93,6 +114,7 @@ std::vector<uint8_t> build_announcement_aad(std::string_view chat_id,
   return std::vector<uint8_t>(ser.span().begin(), ser.span().end());
 }
 
+/// Builds the Encrypt-then-Sign Ed25519 preimage covering `(chat_id, announcement_id, blob)`.
 std::vector<uint8_t> build_announcement_sig_preimage(std::string_view chat_id,
                                                      std::string_view announcement_id,
                                                      std::span<const uint8_t> blob) {
@@ -258,6 +280,7 @@ std::optional<OpenedAnnouncement> EncryptedAnnouncementCodec::open_and_verify(
   } else if (has_gpg != 0U) {
     return std::nullopt;
   }
+  // Reject trailing unconsumed bytes inside the decrypted payload to enforce strict framing.
   if (pt_off != pt->size()) {
     return std::nullopt;
   }

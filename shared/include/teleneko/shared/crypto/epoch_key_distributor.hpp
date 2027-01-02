@@ -40,6 +40,7 @@ struct OpenedHistoricalKeyBundle {
   int64_t created_at_ms = 0;                     ///< Bundle creation timestamp (UTC ms).
   std::vector<HistoricalEpochKeyEntry> entries;  ///< Decrypted Track A historical epoch keys.
 
+  /// @brief Destructor; wipes every decrypted 32-byte epoch key in @ref entries before release.
   ~OpenedHistoricalKeyBundle() {
     for (auto& e : entries) {
       wipe_memory(e.epoch_key.data(), e.epoch_key.size());
@@ -62,7 +63,8 @@ struct DeviceWrappedEpochKey {
 };
 
 /**
- * @brief Stateless helper for per-device Track A epoch key sealing, unsealing, and bundle encoding.
+ * @brief Stateless, thread-safe helper for per-device Track A epoch key sealing, unsealing,
+ *        and bundle encoding.
  *
  * Cryptographic construction per device:
  * 1. Generate an ephemeral X25519 key pair `(eph_sk, eph_pk)`.
@@ -142,6 +144,15 @@ class EpochKeyDistributor {
    *  u16(sender_device_id) || sender_device_id || u16(target_device_id) || target_device_id || ct`.
    *
    * Rejects any non-`c_<uuidv7>` `chat_id` to preserve strict Track B isolation.
+   *
+   * @param user_id                 Shared owner account ID (`u_<uuidv7>`) bound into AAD and signature.
+   * @param sender_device_id        Originating own device ID (`d_<uuidv7>`).
+   * @param sender_sign_ed25519_sk  Sender device's 64-byte Ed25519 signing secret key.
+   * @param target_device_id        Destination own device ID (`d_<uuidv7>`).
+   * @param target_dh_x25519_pub    Target device's 32-byte X25519 public key.
+   * @param entries                 Non-empty list of Track A (`c_*`) historical epoch keys to transfer.
+   * @param created_at_ms           UTC epoch millisecond timestamp bound into AAD and signature.
+   * @return Opaque `"TKS1"` encrypted bundle on success, or `std::nullopt` on invalid inputs or crypto failure.
    */
   static std::optional<std::vector<uint8_t>> seal_historical_keys_for_device(
       std::string_view user_id,
@@ -155,6 +166,13 @@ class EpochKeyDistributor {
   /**
    * @brief Authenticates (`Ed25519`) and decrypts (`X25519 + HKDF-SHA256 + XChaCha20-Poly1305`)
    *        a `"TKS1"` historical epoch key migration bundle on the target own device (`KEY-3`).
+   *
+   * @param expected_user_id                 Local account ID (`u_<uuidv7>`) expected in AAD/signature.
+   * @param expected_target_device_id        Local device ID (`d_<uuidv7>`) expected as recipient.
+   * @param target_dh_x25519_secret          Local device's 32-byte X25519 secret key.
+   * @param expected_sender_sign_ed25519_pub Trusted sender own device's 32-byte Ed25519 public key.
+   * @param sealed_bundle                    Opaque `"TKS1"` bundle bytes relayed by the server.
+   * @return Authenticated OpenedHistoricalKeyBundle (self-wiping on destruction), or `std::nullopt` on failure.
    */
   static std::optional<OpenedHistoricalKeyBundle> open_historical_keys_for_device(
       std::string_view expected_user_id,

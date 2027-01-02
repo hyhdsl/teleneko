@@ -1,3 +1,21 @@
+// =============================================================================
+// message_content.proto — Canonical E2EE Plaintext Message Schema
+// =============================================================================
+// Defines the versioned plaintext structure serialized inside encrypted
+// payloads on BOTH Track A (DualKeyEnvelopePayload.ciphertext) and Track B
+// (RatchetMessageFrame.ciphertext).
+//
+// Security & privacy invariants:
+// - The server NEVER parses or sees MessageContentPayload in plaintext; it is
+//   strictly encrypted end-to-end (and additionally audit-wrapped for offline
+//   auditors on Track A).
+// - Attachment decryption keys/nonces, quoted snippets, forward attribution,
+//   and optional personal OpenPGP/GPG signatures reside strictly inside this
+//   encrypted schema.
+// - Field limits (body <= 64 KiB, attachments <= 16, mentions <= 64, GPG
+//   armored signature <= 16 KiB) are enforced by MessageContentCodec.
+// =============================================================================
+
 syntax = "proto3";
 
 package teleneko.proto.content;
@@ -5,11 +23,11 @@ package teleneko.proto.content;
 // Canonical encrypted message plaintext kind carried inside Track A
 // DualKeyEnvelope.ciphertext and Track B RatchetMessageFrame.ciphertext.
 enum MessageContentKind {
-  MESSAGE_CONTENT_KIND_UNSPECIFIED = 0;
-  MESSAGE_CONTENT_KIND_TEXT = 1;
-  MESSAGE_CONTENT_KIND_MARKDOWN = 2;
-  MESSAGE_CONTENT_KIND_MEDIA = 3;
-  MESSAGE_CONTENT_KIND_SYSTEM_NOTICE = 4;
+  MESSAGE_CONTENT_KIND_UNSPECIFIED = 0; // Invalid/unset sentinel rejected by MessageContentCodec
+  MESSAGE_CONTENT_KIND_TEXT = 1;        // Plain UTF-8 text message
+  MESSAGE_CONTENT_KIND_MARKDOWN = 2;    // Markdown-formatted UTF-8 message body
+  MESSAGE_CONTENT_KIND_MEDIA = 3;       // Attachment-centric message (optional caption in body)
+  MESSAGE_CONTENT_KIND_SYSTEM_NOTICE = 4; // Client-rendered E2EE system notice
 }
 
 // End-to-end encrypted attachment descriptor. The server only sees the

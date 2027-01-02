@@ -2,9 +2,17 @@
  * @file review_http_api.hpp
  * @brief Controlled Track A audit review HTTP API handlers.
  *
- * Provides read-only access to Track A retained ciphertext records and latest
- * audit checkpoints while enforcing hard Track B (`s_<uuidv7>`) rejection and
- * mandatory audit-trail logging.
+ * Architectural role:
+ *   Provides read-only HTTP handlers for Track A retained ciphertext envelopes and
+ *   latest signed Merkle checkpoints, invoked by `ControlPlaneHttpServer` under the
+ *   `/v1/review/...` route scope. Compiled inside `teleneko_server_api` (link-time
+ *   isolated from Track B) and enforces an explicit Track B (`s_<uuidv7>`) HTTP 403
+ *   rejection barrier plus RBAC verification and mandatory `audit_logs` recording.
+ *
+ * Thread-safety:
+ *   Stateless facade holding non-owning references to `ITrackAStore` and
+ *   `TrackAChatService`; safe for concurrent HTTP worker invocations when the
+ *   backing store and service are thread-safe.
  */
 #pragma once
 

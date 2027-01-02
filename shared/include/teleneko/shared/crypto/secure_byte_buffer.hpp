@@ -31,10 +31,16 @@ class SecureByteBuffer {
   /// @brief Constructs an empty zero-length SecureByteBuffer.
   SecureByteBuffer() = default;
 
-  /// @brief Constructs a zero-initialized SecureByteBuffer of @p size bytes.
+  /**
+   * @brief Constructs a zero-initialized SecureByteBuffer of @p size bytes.
+   * @param size Number of bytes to allocate.
+   */
   explicit SecureByteBuffer(size_t size);
 
-  /// @brief Copies @p source bytes into a newly owned SecureByteBuffer.
+  /**
+   * @brief Copies @p source bytes into a newly owned SecureByteBuffer.
+   * @param source Source byte slice to copy into self-wiping storage.
+   */
   explicit SecureByteBuffer(std::span<const uint8_t> source);
 
   /// @brief Destructor; unconditionally wipes underlying memory via wipe().
@@ -45,10 +51,17 @@ class SecureByteBuffer {
   /// Copy assignment is deleted to prevent untracked heap copies of secret material.
   SecureByteBuffer& operator=(const SecureByteBuffer&) = delete;
 
-  /// @brief Transfers ownership of the secret buffer without copying secret bytes.
+  /**
+   * @brief Transfers ownership of the secret buffer without copying secret bytes.
+   * @param other Source buffer left empty after move.
+   */
   SecureByteBuffer(SecureByteBuffer&& other) noexcept;
 
-  /// @brief Wipes existing contents before taking ownership of @p other's buffer.
+  /**
+   * @brief Wipes existing contents before taking ownership of @p other's buffer.
+   * @param other Source buffer left empty after move.
+   * @return Reference to `*this`.
+   */
   SecureByteBuffer& operator=(SecureByteBuffer&& other) noexcept;
 
   /**
@@ -86,7 +99,7 @@ class SecureByteBuffer {
   std::span<const uint8_t> span() const noexcept { return data_; }
 
  private:
-  std::vector<uint8_t> data_;
+  std::vector<uint8_t> data_;  ///< Owned secret bytes unconditionally wiped in wipe() / destructor.
 };
 
 /**

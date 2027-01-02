@@ -1,6 +1,8 @@
 /**
  * @file markdown_terminal_renderer.cpp
- * @brief Implementation of MarkdownTerminalRenderer inline and block formatting.
+ * @brief Implementation of MarkdownTerminalRenderer inline (`**bold**`,
+ *        `` `code` ``) and block-level (code fences, headings, blockquotes,
+ *        bullet lists) terminal formatting.
  */
 
 #include "markdown_terminal_renderer.hpp"
@@ -58,7 +60,8 @@ std::string MarkdownTerminalRenderer::render(std::string_view markdown, bool ena
   bool in_fence = false;
 
   while (std::getline(iss, line)) {
-    // Toggle fenced code block state on ``` delimiters.
+    // Toggle fenced code block state on triple-backtick delimiters.
+    // Inline Markdown parsing is suspended while inside a fence.
     if (line.rfind("```", 0) == 0) {
       in_fence = !in_fence;
       if (enable_ansi) {
@@ -69,7 +72,7 @@ std::string MarkdownTerminalRenderer::render(std::string_view markdown, bool ena
       continue;
     }
 
-    // Inside a code fence, emit lines verbatim with indentation and cyan tint.
+    // Inside a code fence, emit lines verbatim with two-space indentation and cyan tint.
     if (in_fence) {
       if (enable_ansi) {
         oss << "  \x1b[36m" << line << "\x1b[0m\n";
@@ -79,7 +82,11 @@ std::string MarkdownTerminalRenderer::render(std::string_view markdown, bool ena
       continue;
     }
 
-    // Block-level dispatch: headings (# / ##), blockquotes (>), bullet lists (- / *), or paragraph.
+    // Block-level dispatch:
+    // - Headings (# / ##): rendered bold magenta without the Markdown prefix.
+    // - Blockquotes (> ): prefixed with a dim vertical bar + inline formatting.
+    // - Bullet items (- / * ): normalized to an indented bullet + inline formatting.
+    // - Paragraphs: passed directly to inline span processing.
     if (line.rfind("# ", 0) == 0 || line.rfind("## ", 0) == 0) {
       const size_t pos = line.find(' ');
       const std::string_view heading = std::string_view(line).substr(pos + 1);

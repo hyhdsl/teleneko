@@ -3,10 +3,23 @@
  * @brief Lifecycle and offline-audit command option structs, handlers, and the
  *        unified CLI11 `run_cli_argv()` dispatcher for `server-cli`.
  *
- * Covers Track A initialization (`init`), SQLite online backup (`backup`),
- * retention pruning & CAS garbage collection (`prune`), offline Track A audit
- * decryption (`audit decrypt` / `audit-decrypt`), and argv routing for all
- * administrative subcommands.
+ * Covers Track A initialization (`init`), SQLite online backup with SHA-256
+ * manifest (`backup`), retention pruning & CAS garbage collection (`prune`),
+ * offline Track A audit decryption (`audit decrypt` / `audit-decrypt`), and
+ * full `argv` routing across all administrative subcommands.
+ *
+ * Architectural notes:
+ * - **Offline DB access vs online invalidation (`BD-1`)**: Lifecycle commands
+ *   operate directly on the configured SQLite3 or MySQL 8.0 store without
+ *   requiring a running `teleneko-server` daemon; global flags parsed by
+ *   `run_cli_argv()` propagate `--control-url` / `--control-admin-token(-file)`
+ *   to administrative handlers that need online session eviction.
+ * - **Audit attribution (`--operator-id`)**: Global `--operator-id` (or
+ *   `TELENEKO_OPERATOR_ID`) is copied into every mutating command's options so
+ *   `audit_logs` records the responsible operator.
+ * - **Exit-code contract**: Every handler returns a `CliExitCode` (`0` = Ok,
+ *   `1` = RuntimeError, `2` = InvalidArguments, `3` = PolicyOrTrackViolation),
+ *   which `run_cli_argv()` converts directly to the process exit status.
  */
 
 #pragma once
@@ -78,34 +91,59 @@ struct AuditDecryptOptions {
  *        Keypair (`TAK_pub` stored in `server_policies`, `TAK_priv` written with
  *        mode `0600`), and persists initial global policies.
  *
+ * @param opts Connection, migration, key-output, and initial L1 policy options.
+ * @param style Output formatting options (ANSI / JSON).
+ * @param out Standard output stream.
+ * @param err Standard error stream.
  * @return `CliExitCode::Ok` on success, `InvalidArguments` if required paths are
  *         missing, or `RuntimeError` on migration/I/O failure.
  */
 CliExitCode run_cmd_init(const InitOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
 /**
- * @brief Performs a consistent SQLite online backup via `sqlite3_backup_*` and
- *        recursively copies Track A CAS `blobs/` if `media_root` is configured.
+ * @brief Performs a consistent SQLite online backup via `sqlite3_backup_*`,
+ *        copies Track A CAS `blobs/` (excluding transient `.tmp.*` files), and
+ *        writes a SHA-256 `backup_manifest.json` (never copying private keys).
  *
  * Rejects MySQL targets with `InvalidArguments` (use `mysqldump --single-transaction`).
+ *
+ * @param opts SQLite source, optional CAS `media_root`, and backup destination directory.
+ * @param style Output formatting options (ANSI / JSON).
+ * @param out Standard output stream.
+ * @param err Standard error stream.
+ * @return `CliExitCode::Ok`, `InvalidArguments`, or `RuntimeError`.
  */
 CliExitCode run_cmd_backup(const BackupOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
 /**
- * @brief Prunes expired Track A messages for `opts.chat_id` according to the
- *        effective retention cutoff and reclaims unreferenced CAS media blobs.
+ * @brief Prunes expired Track A messages for `opts.chat_id` (or across all
+ *        `active` chats when `opts.all_chats` is set, skipping `archived` chats)
+ *        according to effective retention cutoffs and reclaims unreferenced CAS blobs.
  *
  * Rejects Track B IDs (`s_*`) with `CliExitCode::PolicyOrTrackViolation`.
+ *
+ * @param opts Target chat or `--all` flag, optional timestamp override, and operator ID.
+ * @param style Output formatting options (ANSI / JSON).
+ * @param out Standard output stream.
+ * @param err Standard error stream.
+ * @return `CliExitCode::Ok`, `InvalidArguments`, `PolicyOrTrackViolation`, or `RuntimeError`.
  */
 CliExitCode run_cmd_prune(const PruneOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 
 /**
- * @brief Decrypts a retained Track A message offline using `TAK_priv`, wipes
- *        secret key and plaintext buffers after output, and records a
- *        `CLI_AUDIT_DECRYPT_RETAINED` entry in `audit_logs`.
+ * @brief Decrypts a retained Track A message offline using one or more `TAK_priv`
+ *        key files (`SINGLE`, `ANY_OF_N`, or `ALL_OF_N`), wipes secret key and
+ *        plaintext buffers after output, and records a `CLI_AUDIT_DECRYPT_RETAINED`
+ *        entry in `audit_logs`.
  *
  * Security invariant: Track B sessions (`s_*`) are strictly rejected with
  * `CliExitCode::PolicyOrTrackViolation`.
+ *
+ * @param opts Database connection, key file path(s), target chat/message IDs, and operator ID.
+ * @param style Output formatting options (ANSI / JSON).
+ * @param out Standard output stream.
+ * @param err Standard error stream.
+ * @return `CliExitCode::Ok`, `InvalidArguments`, `PolicyOrTrackViolation`, or `RuntimeError`.
  */
 CliExitCode run_cmd_audit_decrypt(const AuditDecryptOptions& opts, const OutputStyle& style, std::ostream& out, std::ostream& err);
 

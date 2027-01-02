@@ -119,6 +119,9 @@ struct StructuredMessageContent {
 
 /**
  * @brief Serializer, deserializer, and strict validator for `StructuredMessageContent`.
+ *
+ * @note Thread-safety: All methods are stateless static utilities and safe to invoke
+ *       concurrently from any thread.
  */
 class MessageContentCodec {
  public:
@@ -143,16 +146,32 @@ class MessageContentCodec {
   /// Maximum ASCII-armored PGP public key block length in bytes (32 KiB).
   static constexpr size_t kMaxGpgPublicKeyBytes = 32U * 1024U;
 
-  /// @brief Returns `true` if @p fpr is a valid 40-hex (OpenPGP v4) or 64-hex (v5/v6) fingerprint.
+  /**
+   * @brief Validates whether @p fpr is a 40-hex (OpenPGP v4) or 64-hex (v5/v6) fingerprint.
+   * @param fpr Candidate hexadecimal fingerprint string (case-insensitive).
+   * @return `true` if @p fpr has exact length 40 or 64 and contains only ASCII hex digits.
+   */
   static bool is_valid_gpg_fingerprint(std::string_view fpr) noexcept;
 
-  /// @brief Normalizes a validated OpenPGP hex fingerprint to uppercase ASCII.
+  /**
+   * @brief Normalizes a validated OpenPGP hex fingerprint to uppercase ASCII.
+   * @param fpr Candidate hexadecimal fingerprint string.
+   * @return Uppercase normalized fingerprint, or an empty string if invalid.
+   */
   static std::string normalize_gpg_fingerprint(std::string_view fpr);
 
-  /// @brief Returns `true` if @p armored is a bounded ASCII-armored PGP public key block.
+  /**
+   * @brief Checks whether @p armored is a bounded ASCII-armored PGP public key block.
+   * @param armored Candidate ASCII-armored OpenPGP public key block (<= kMaxGpgPublicKeyBytes).
+   * @return `true` if header/footer framing and length bounds are valid, `false` otherwise.
+   */
   static bool is_valid_gpg_public_key_armored(std::string_view armored) noexcept;
 
-  /// @brief Returns `true` if @p armored is a bounded ASCII-armored detached PGP signature block.
+  /**
+   * @brief Checks whether @p armored is a bounded ASCII-armored detached PGP signature block.
+   * @param armored Candidate ASCII-armored OpenPGP signature block (<= kMaxGpgSignatureBytes).
+   * @return `true` if header/footer framing and length bounds are valid, `false` otherwise.
+   */
   static bool is_valid_gpg_signature_armored(std::string_view armored) noexcept;
 
   /**
@@ -161,12 +180,19 @@ class MessageContentCodec {
    * Binds `content_version`, `kind`, sorted attachment SHA-256 digests, and `body` under
    * the `"teleneko.v1.gpg.content"` domain header so both normal messages and group
    * announcements verify identically across platforms.
+   *
+   * @param content Message content whose authorship is being signed or verified.
+   * @return Deterministic LF-delimited canonical UTF-8 signing document.
    */
   static std::string canonical_gpg_signable_text(const StructuredMessageContent& content);
 
   /**
    * @brief Produces the context-bound `teleneko.v2.gpg.content` canonical document preventing
    *        cross-chat, cross-sender, cross-timestamp, and cross-scope GPG signature replay.
+   *
+   * @param content Message content whose authorship is being signed or verified.
+   * @param ctx     Chat, sender, timestamp, and scope binding context.
+   * @return Deterministic LF-delimited canonical UTF-8 v2 signing document.
    */
   static std::string canonical_gpg_signable_text_v2(const StructuredMessageContent& content,
                                                     const GpgSignContext& ctx);

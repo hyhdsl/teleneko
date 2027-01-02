@@ -6,6 +6,10 @@
  * - `Control` (`0x00`): authentication, device revocation, guest leases, heartbeats, errors.
  * - `TrackA`  (`0x01`): persistent, policy-governed, auditable chats (`c_<uuidv7>`).
  * - `TrackB`  (`0x02`): 1:1 online-only, device-bound, RAM-only secret sessions (`s_<uuidv7>`).
+ *
+ * @note Security invariant: Track B opcodes are strictly forbidden for guest principals (`g_*`)
+ *       and never trigger disk or database writes on the server.
+ * @note Thread-safety: Header-only `constexpr` definitions with no mutable state; thread-safe.
  */
 
 #pragma once

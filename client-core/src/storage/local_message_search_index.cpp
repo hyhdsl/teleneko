@@ -1,6 +1,8 @@
 /**
  * @file local_message_search_index.cpp
- * @brief Implementation of the client-side Track A decrypted message cache, search index, and drafts.
+ * @brief Implementation of the thread-safe client-side Track A decrypted message cache,
+ *        pre-lowercased NUL-delimited full-text search index, cascading recall tombstones,
+ *        and Track A-only unsent draft store.
  */
 
 #include "teleneko/client/storage/local_message_search_index.hpp"
@@ -32,7 +34,13 @@ void append_lower_ascii(std::string& dst, std::string_view in) {
   }
 }
 
+/**
+ * @brief Concatenates lowercased searchable text fields (body, attachment filenames,
+ *        and forward origin hint) separated by `'\0'` sentinels so substring queries
+ *        cannot falsely match across adjacent field boundaries.
+ */
 std::string build_lower_search_blob(const CachedTrackAMessage& msg) {
+  // Never index recalled tombstones or ciphertext that failed decryption.
   if (msg.is_recalled || !msg.decrypted_ok) {
     return {};
   }
@@ -76,6 +84,8 @@ LocalMessageSearchIndex::LocalMessageSearchIndex(size_t max_messages_per_chat)
     : max_messages_per_chat_(std::max<size_t>(1U, max_messages_per_chat)) {}
 
 bool LocalMessageSearchIndex::upsert_message(CachedTrackAMessage msg) {
+  // Structural Track B isolation: only Track A (`c_<uuidv7>`) chats and valid
+  // `m_<uuidv7>` messages with a positive server sequence number may be indexed.
   if (!PrefixedUuidV7::parse_expecting(msg.chat_id, EntityPrefix::ChatA).has_value()) {
     return false;
   }
@@ -86,6 +96,7 @@ bool LocalMessageSearchIndex::upsert_message(CachedTrackAMessage msg) {
     return false;
   }
 
+  // Precompute the lowercase search blob outside the mutex to minimize lock hold time.
   IndexedMessageEntry entry;
   entry.lower_search_blob = build_lower_search_blob(msg);
   entry.msg = std::move(msg);
@@ -94,6 +105,7 @@ bool LocalMessageSearchIndex::upsert_message(CachedTrackAMessage msg) {
   auto& bucket = chats_[entry.msg.chat_id];
   const uint64_t seq = entry.msg.chat_seq;
 
+  // Clean up stale secondary-index entries if overwriting an existing chat_seq.
   if (const auto existing = bucket.by_seq.find(seq); existing != bucket.by_seq.end()) {
     if (existing->second.msg.message_id != entry.msg.message_id) {
       bucket.id_to_seq.erase(existing->second.msg.message_id);
@@ -103,6 +115,7 @@ bool LocalMessageSearchIndex::upsert_message(CachedTrackAMessage msg) {
     }
   }
 
+  // Register reverse dependency so recalling the parent message updates this child's quote.
   if (!entry.msg.reply_to_message_id.empty()) {
     auto& deps = bucket.reply_dependents[entry.msg.reply_to_message_id];
     if (std::find(deps.begin(), deps.end(), seq) == deps.end()) {
@@ -113,6 +126,8 @@ bool LocalMessageSearchIndex::upsert_message(CachedTrackAMessage msg) {
   bucket.id_to_seq[entry.msg.message_id] = seq;
   bucket.by_seq[seq] = std::move(entry);
 
+  // Enforce bounded per-chat RAM retention by evicting the lowest chat_seq entries first
+  // and keeping secondary id/reply indices synchronized.
   while (bucket.by_seq.size() > max_messages_per_chat_) {
     const auto oldest = bucket.by_seq.begin();
     const uint64_t evicted_seq = oldest->first;
@@ -146,6 +161,8 @@ bool LocalMessageSearchIndex::mark_recalled(std::string_view chat_id,
     }
   }
 
+  // Cascade recall tombstone into any cached messages that quoted this message,
+  // wiping their cached reply_quote preview immediately.
   if (const auto dep_it = bucket.reply_dependents.find(mid);
       dep_it != bucket.reply_dependents.end()) {
     for (const uint64_t child_seq : dep_it->second) {
@@ -262,6 +279,7 @@ std::vector<CachedTrackAMessage> LocalMessageSearchIndex::search(
 }
 
 bool LocalMessageSearchIndex::set_draft(std::string_view chat_id, std::string text) {
+  // Structural Track B isolation: refuse to cache drafts for non-Track-A (e.g. s_*) IDs.
   if (!PrefixedUuidV7::parse_expecting(chat_id, EntityPrefix::ChatA).has_value()) {
     return false;
   }

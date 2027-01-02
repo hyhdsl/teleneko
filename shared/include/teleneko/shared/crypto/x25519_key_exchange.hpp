@@ -5,6 +5,9 @@
  * Combines libsodium's Curve25519 scalar multiplication (`crypto_box_keypair` / `crypto_scalarmult`)
  * with OpenSSL 3.x `EVP_KDF` (HKDF-SHA256) and `EVP_Digest` (SHA-256). Used across Track A
  * audit/epoch DEK wrapping, Track B ephemeral handshakes, Merkle trees, and CAS media hashing.
+ *
+ * @note Thread-safety: All free functions and `X25519KeyPair` factory methods are stateless and
+ *       safe for concurrent calls across threads.
  */
 
 #pragma once
@@ -104,6 +107,16 @@ std::string sha256_hex(std::span<const uint8_t> data);
  * and `Canonical("teleneko.v2.track_b.root", session_id, initiator_user_id, initiator_device_id,
  * peer_user_id, peer_device_id)` as the HKDF info to guarantee contributory key agreement and
  * prevent unknown-key-share (UKS) or cross-session substitution attacks.
+ *
+ * @param shared_dh_secret        32-byte raw X25519 shared secret from the handshake.
+ * @param session_id              Track B session identifier (`s_<uuidv7>`).
+ * @param initiator_user_id       Initiating registered user (`u_<uuidv7>`).
+ * @param initiator_device_id     Initiating enrolled device (`d_<uuidv7>`).
+ * @param initiator_ephemeral_pub Initiator's 32-byte ephemeral X25519 public key.
+ * @param peer_user_id            Responding registered user (`u_<uuidv7>`).
+ * @param peer_device_id          Responding enrolled device (`d_<uuidv7>`).
+ * @param peer_ephemeral_pub      Responder's 32-byte ephemeral X25519 public key.
+ * @return 32-byte initial root key in a SecureByteBuffer, or `std::nullopt` on invalid sizes or KDF failure.
  */
 std::optional<SecureByteBuffer> derive_track_b_transcript_root_key(
     std::span<const uint8_t> shared_dh_secret,

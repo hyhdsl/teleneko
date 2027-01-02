@@ -2,9 +2,18 @@
  * @file cas_media_storage.hpp
  * @brief Content-Addressable Storage (CAS) for Track A encrypted media attachments.
  *
- * Stores encrypted media blobs sharded by SHA-256 hex prefix under `<media_root>/blobs/`,
- * enforces chat-scoped retention authorization on downloads, and performs reference-counted
- * garbage collection coordinated with `ITrackAStore`.
+ * Architectural role:
+ *   Compiled inside `teleneko_server_storage` (strictly Track A; never linked by Track B).
+ *   Stores client-encrypted media blobs sharded by SHA-256 hex prefix under
+ *   `<media_root>/blobs/<sha256[0..1]>/<sha256[2..3]>/<sha256>`, enforces per-user and
+ *   global storage quotas, authorizes ranged downloads against `ITrackAStore` chat
+ *   retention windows, and performs reference-counted garbage collection plus stale
+ *   `.tmp.*` staging file cleanup.
+ *
+ * Thread-safety:
+ *   Holds a reference to thread-safe `ITrackAStore` and immutable `media_root_` after
+ *   construction. Configure quota/grace setters during startup before concurrent I/O;
+ *   disk writes use unique temp files + atomic rename so concurrent uploads/reads are safe.
  */
 #pragma once
 
@@ -45,6 +54,12 @@ struct MediaBlobSlice {
   bool is_final_chunk = true;      ///< True when `offset + data.size() >= total_size_bytes`.
 };
 
+/**
+ * @brief Content-Addressable Storage manager for Track A encrypted media and avatars.
+ *
+ * Coordinates atomic crash-safe blob writes, quota enforcement, retention-gated
+ * ranged reads, and reference-counted garbage collection against `ITrackAStore`.
+ */
 class CasMediaStorage {
  public:
   /// @brief Default upload grace period before an unreferenced blob becomes GC-eligible (15 min).
@@ -156,6 +171,8 @@ class CasMediaStorage {
   uint64_t sweep_orphan_staging_files(std::chrono::seconds min_age = std::chrono::hours(1));
 
  private:
+  /// Validates `sha256_hex`, verifies on-disk size matches `expected_size_bytes`, and
+  /// reads `[offset, offset + max_bytes)` directly via `std::ifstream::seekg`.
   storage::StorageResult<MediaBlobSlice> read_blob_slice_from_disk(
       std::string_view sha256_hex,
       uint64_t expected_size_bytes,

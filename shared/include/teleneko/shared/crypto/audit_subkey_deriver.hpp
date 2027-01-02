@@ -37,7 +37,9 @@ struct DerivedAuditSubkey {
 };
 
 /**
- * @brief Stateless hardened HKDF-SHA256 deriver for offline Tenant Audit Key (TAK) subkeys.
+ * @brief Stateless, thread-safe hardened HKDF-SHA256 deriver for offline Tenant Audit Key (TAK) subkeys.
+ *
+ * Intermediate HKDF output key material is held in `SecureByteBuffer` and wiped before returning.
  */
 class AuditSubkeyDeriver {
  public:

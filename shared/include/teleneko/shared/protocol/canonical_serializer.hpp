@@ -24,6 +24,9 @@ namespace teleneko::shared::protocol {
  * Every transcript begins with a NUL-terminated ASCII domain-separation tag, preventing
  * cross-protocol signature or hash collisions. Variable-length fields are prefixed with
  * a 32-bit big-endian length to eliminate concatenation ambiguity.
+ *
+ * @note Thread-safety: A single CanonicalSerializer instance is not thread-safe for
+ *       concurrent writes; distinct instances are fully independent and thread-safe.
  */
 class CanonicalSerializer {
  public:
@@ -79,7 +82,7 @@ class CanonicalSerializer {
   std::span<const uint8_t> span() const noexcept { return buffer_; }
 
  private:
-  std::vector<uint8_t> buffer_;
+  std::vector<uint8_t> buffer_;  ///< Accumulated deterministic canonical transcript bytes.
 };
 
 }  // namespace teleneko::shared::protocol

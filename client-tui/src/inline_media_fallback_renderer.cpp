@@ -1,7 +1,11 @@
 /**
  * @file inline_media_fallback_renderer.cpp
  * @brief Implementation of InlineMediaFallbackRenderer across Kitty, iTerm2,
- *        Sixel, 24-bit half-block, and ASCII art terminal tiers.
+ *        Sixel, 24-bit half-block ANSI, and monochrome ASCII art tiers.
+ *
+ * Every tier operates strictly on the in-memory `InMemoryRgbaFrame` buffer via
+ * nearest-neighbor downsampling or direct Base64 encoding, ensuring zero disk
+ * I/O for Track B burn-after-read media compliance.
  */
 
 #include "inline_media_fallback_renderer.hpp"
@@ -70,6 +74,8 @@ std::string InlineMediaFallbackRenderer::render_frame(
   }
 
   // Tier 3: Sixel DCS monochrome/grayscale preview band.
+  // Declares color registers #0 (black) and #1 (white), then emits a single
+  // 6-pixel-tall horizontal preview strip ('~' = all 6 bits lit, '?' = 0 bits).
   if (capability == TerminalGraphicsCapability::Sixel) {
     // Minimal Sixel monochrome/grayscale preview header + raster band
     std::string out = "\x1bPq#0;2;0;0;0#1;2;100;100;100#1";
@@ -82,11 +88,13 @@ std::string InlineMediaFallbackRenderer::render_frame(
                                   frame.rgba_pixels.data()[idx + 2]);
       out.push_back(l > 127 ? '~' : '?');
     }
+    // Terminate the DCS sequence with ST (ESC \) followed by a newline.
     out.append("\x1b\\\n");
     return out;
   }
 
-  // Compute aspect-preserving target character grid dimensions for cell-based tiers.
+  // Compute aspect-preserving target character grid dimensions for cell-based tiers,
+  // clamping both dimensions to at least 1 so narrow/short images never divide by zero.
   const uint32_t cols = std::max<uint32_t>(1U, std::min(frame.width, max_cols));
   const uint32_t rows = std::max<uint32_t>(1U, (frame.height * cols) / std::max<uint32_t>(1U, frame.width));
 
@@ -96,6 +104,7 @@ std::string InlineMediaFallbackRenderer::render_frame(
     std::string out;
     const uint8_t* px = frame.rgba_pixels.data();
     for (uint32_t y = 0; y < rows; y += 2) {
+      // Sample consecutive vertical rows (clamping odd final row to frame.height - 1).
       const uint32_t sy0 = std::min(frame.height - 1, (y * frame.height) / rows);
       const uint32_t sy1 = std::min(frame.height - 1, ((y + 1) * frame.height) / rows);
       for (uint32_t x = 0; x < cols; ++x) {
@@ -107,12 +116,14 @@ std::string InlineMediaFallbackRenderer::render_frame(
                       px[i0], px[i0 + 1], px[i0 + 2], px[i1], px[i1 + 1], px[i1 + 2]);
         out.append(seq);
       }
+      // Reset SGR attributes at every row boundary to prevent background bleed.
       out.append("\x1b[0m\n");
     }
     return out;
   }
 
-  // Tier 5: Monochrome ASCII art fallback mapped across a 10-step luminance ramp.
+  // Tier 5: Monochrome ASCII art fallback mapped across a 10-step luminance ramp
+  // (darkest ' ' at index 0 through brightest '@' at index 9).
   static constexpr char kRamp[] = " .:-=+*#%@";
   std::string out;
   const uint8_t* px = frame.rgba_pixels.data();

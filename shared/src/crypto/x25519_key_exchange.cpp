@@ -1,6 +1,14 @@
 /**
  * @file x25519_key_exchange.cpp
  * @brief Implementation of X25519 key agreement (libsodium), HKDF-SHA256, and SHA-256 (OpenSSL 3.x).
+ *
+ * Security & zeroization invariants:
+ * - X25519 scalar multiplication delegates to libsodium `crypto_scalarmult`, which rejects
+ *   low-order Curve25519 points yielding an all-zero shared point and wipes `shared` on failure.
+ * - HKDF-SHA256 uses OpenSSL 3.x `EVP_KDF` behind RAII deleters, enforces the RFC 5869
+ *   `255 * 32` byte expansion ceiling, and scrubs `out` if derivation fails.
+ * - Track B root-key derivation binds both ephemeral X25519 public keys in a 64-byte HKDF salt
+ *   and all session/endpoint identifiers in `Canonical("teleneko.v2.track_b.root", ...)`.
  */
 
 #include "teleneko/shared/crypto/x25519_key_exchange.hpp"
@@ -122,6 +130,7 @@ std::optional<SecureByteBuffer> hkdf_sha256(
 
   SecureByteBuffer out(output_len);
   if (EVP_KDF_derive(ctx.get(), out.data(), out.size(), params) != 1) {
+    // Zeroize partial derived key material on OpenSSL KDF error.
     out.wipe();
     return std::nullopt;
   }
@@ -169,10 +178,12 @@ std::optional<SecureByteBuffer> derive_track_b_transcript_root_key(
       session_id.empty()) {
     return std::nullopt;
   }
+  // Contributory 64-byte salt binds both sides' ephemeral public keys against UKS/MitM.
   std::array<uint8_t, 64> salt{};
   std::copy(initiator_ephemeral_pub.begin(), initiator_ephemeral_pub.end(), salt.begin());
   std::copy(peer_ephemeral_pub.begin(), peer_ephemeral_pub.end(), salt.begin() + 32);
 
+  // Domain-separated canonical transcript info isolates Track B sessions and device endpoints.
   protocol::CanonicalSerializer info("teleneko.v2.track_b.root");
   info.write_string(session_id);
   info.write_string(initiator_user_id);

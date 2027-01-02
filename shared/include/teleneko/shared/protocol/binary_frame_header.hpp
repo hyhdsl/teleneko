@@ -28,8 +28,11 @@ namespace teleneko::shared::protocol {
  * @brief Fixed 16-byte network-byte-order (big-endian) frame header transported over TLS 1.3.
  *
  * Enforces structural framing, cross-track isolation (`is_msg_type_valid_for_track()`),
- * zeroed reserved bytes, and per-track payload size caps before the receiver allocates any
- * payload buffer.
+ * request/response correlation (`request_id`), and per-track payload size caps before
+ * the receiver allocates any payload buffer.
+ *
+ * @note Thread-safety: `encode()` and `decode()` are pure `noexcept` value functions with
+ *       no shared mutable state; thread-safe across independent header instances.
  */
 struct BinaryFrameHeader {
   /// 4-byte ASCII protocol magic (`"TNK1"`).

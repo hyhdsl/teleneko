@@ -1,6 +1,16 @@
 /**
  * @file totp_authenticator.cpp
  * @brief Implementation of RFC 6238/4226 TOTP generation/verification and Argon2id hashing.
+ *
+ * Security & zeroization invariants:
+ * - TOTP verification evaluates `[current_step - skew, current_step + skew]`, skips any
+ *   step `<= last_accepted_step` (strict anti-replay watermark), and compares digits in
+ *   constant time via `sodium_memcmp()`.
+ * - At-rest TOTP seeds are sealed in `"TKT1"(4) || nonce(24) || XChaCha20-Poly1305(secret)`
+ *   with AAD `"teleneko.v1.totp_kek|" + user_id` to prevent cross-account blob swapping.
+ * - Intermediate HMAC-SHA1 digests and Base32 decode scratch buffers are explicitly scrubbed
+ *   with `wipe_memory()` before returning.
+ * - Recovery codes sample uniformly via `randombytes_uniform()` to eliminate modulo bias.
  */
 
 #include "teleneko/shared/crypto/totp_authenticator.hpp"
@@ -108,10 +118,12 @@ std::optional<int64_t> TotpAuthenticator::verify_code(
   const int64_t current_step = unix_sec / static_cast<int64_t>(period_sec);
   for (int64_t delta = -allowed_skew_steps; delta <= allowed_skew_steps; ++delta) {
     const int64_t candidate_step = current_step + delta;
+    // Enforce strictly monotonic acceptance: reject negative steps or already-consumed steps.
     if (candidate_step < 0 || candidate_step <= last_accepted_step) {
       continue;
     }
     const auto expected = hotp_sha1_6digit(secret, static_cast<uint64_t>(candidate_step));
+    // Constant-time comparison prevents timing side channels on 6-digit OTP verification.
     if (expected.has_value() &&
         sodium_memcmp(expected->data(), code.data(), kDefaultDigits) == 0) {
       return candidate_step;
@@ -166,8 +178,10 @@ std::vector<std::string> TotpAuthenticator::generate_recovery_codes(size_t count
 
 namespace {
 
+/// 4-byte wire magic identifying an encrypted at-rest TOTP seed blob ("TKT1").
 constexpr std::array<uint8_t, 4> kTotpEncMagic = {'T', 'K', 'T', '1'};
 
+/// Builds AEAD AAD binding an encrypted TOTP secret strictly to its owning `u_<uuidv7>`.
 std::vector<uint8_t> make_totp_kek_aad(std::string_view user_id) {
   static constexpr std::string_view kPrefix = "teleneko.v1.totp_kek|";
   std::vector<uint8_t> aad;
@@ -284,6 +298,7 @@ std::optional<SecureByteBuffer> TotpAuthenticator::base32_decode(std::string_vie
   if (bytes.empty()) {
     return std::nullopt;
   }
+  // Copy decoded secret into a self-wiping SecureByteBuffer and immediately scrub temporary vector.
   SecureByteBuffer out(bytes.size());
   std::copy(bytes.begin(), bytes.end(), out.data());
   wipe_memory(bytes.data(), bytes.size());
@@ -292,6 +307,7 @@ std::optional<SecureByteBuffer> TotpAuthenticator::base32_decode(std::string_vie
 
 namespace {
 
+/// RFC 3986 percent-encoder for `otpauth://totp/` issuer and account URI components.
 std::string percent_encode_uri_component(std::string_view s) {
   static constexpr char kHex[] = "0123456789ABCDEF";
   std::string out;

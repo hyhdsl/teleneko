@@ -3,11 +3,18 @@
  * @brief Multi-tier terminal graphics and ASCII fallback renderer for RAM-only
  *        RGBA8888 frames.
  *
- * Implements a strict zero-disk-footprint rendering pipeline: decoded Track A
- * and Track B media frames are encoded directly from RAM into terminal escape
- * sequences (Kitty Graphics, iTerm2 OSC 1337, Sixel, 24-bit half-block ANSI,
- * or monochrome ASCII art) without creating temporary files or invoking
- * external media viewers.
+ * Architectural role:
+ * - Implements the terminal-facing output stage of teleneko's zero-disk-footprint
+ *   media pipeline: decoded Track A and Track B `InMemoryRgbaFrame` buffers are
+ *   serialized directly from RAM into terminal escape sequences (Kitty Graphics,
+ *   iTerm2 OSC 1337, Sixel, 24-bit half-block ANSI, or monochrome ASCII art)
+ *   without ever writing temporary files or spawning external media viewers.
+ *
+ * Thread safety & zeroization:
+ * - Stateless and thread-safe (`render_frame` only reads the caller's frame).
+ * - Callers handling Track B secret media are responsible for zeroizing both
+ *   the source `InMemoryRgbaFrame` and the returned terminal string once written
+ *   to stdout / cleared on burn-after-read expiry.
  */
 
 #pragma once

@@ -1,6 +1,11 @@
 /**
  * @file prefixed_uuidv7.cpp
  * @brief Implementation of entity-prefixed RFC 9562 UUIDv7 generation, parsing, and validation.
+ *
+ * Wire/text layout (exact 38 ASCII bytes): `"<p>_xxxxxxxx-xxxx-7xxx-yxxx-xxxxxxxxxxxx"`,
+ * where bytes 0..5 encode a big-endian 48-bit Unix millisecond timestamp, the high nibble
+ * of byte 6 is `0x7` (UUIDv7), and the top two bits of byte 8 are `0b10` (RFC 9562 variant).
+ * Uses a mutex-guarded monotonic clock clamp plus libsodium CSPRNG (`randombytes_buf`).
  */
 
 #include "teleneko/shared/identity/prefixed_uuidv7.hpp"
@@ -117,6 +122,7 @@ PrefixedUuidV7 PrefixedUuidV7::generate_with_timestamp_ms(EntityPrefix prefix, i
   std::array<uint8_t, 16> bytes{};
   randombytes_buf(bytes.data(), bytes.size());
 
+  // Exact 48-bit big-endian Unix millisecond timestamp across bytes[0..5].
   const uint64_t ts = static_cast<uint64_t>(unix_ms);
   bytes[0] = static_cast<uint8_t>((ts >> 40U) & 0xFFU);
   bytes[1] = static_cast<uint8_t>((ts >> 32U) & 0xFFU);
@@ -190,6 +196,7 @@ bool PrefixedUuidV7::is_valid(std::string_view text) noexcept {
 }
 
 int64_t PrefixedUuidV7::timestamp_ms() const noexcept {
+  // Reassemble the 48-bit big-endian millisecond epoch timestamp from bytes[0..5].
   uint64_t ts = 0;
   for (size_t i = 0; i < 6; ++i) {
     ts = (ts << 8U) | bytes_[i];

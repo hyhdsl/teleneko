@@ -1,7 +1,21 @@
 /**
  * @file terminal_capability_probe.hpp
  * @brief Deterministic terminal graphics capability detection from environment
- *        variables (`TERM`, `TERM_PROGRAM`, `COLORTERM`, `NO_COLOR`, etc.).
+ *        variables (`TERM`, `TERM_PROGRAM`, `COLORTERM`, `NO_COLOR`, etc.) and
+ *        cross-platform UTF-8 / ANSI console initialization.
+ *
+ * Architectural role:
+ * - Decouples raw process environment reads (`read_terminal_environment()`)
+ *   from pure capability classification (`probe_graphics_capability()`), so
+ *   inline media rendering fallback behavior can be deterministically verified
+ *   in headless unit tests without mutating global environment variables.
+ *
+ * Thread safety:
+ * - `probe_graphics_capability()` and `capability_name()` are pure, stateless,
+ *   `noexcept` functions safe to call concurrently from any thread.
+ * - `read_terminal_environment()` calls `std::getenv()`, and
+ *   `initialize_terminal_utf8_and_ansi()` mutates process-wide console/locale
+ *   state; invoke both during single-threaded startup before spawning workers.
  */
 
 #pragma once

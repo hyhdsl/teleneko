@@ -1,6 +1,9 @@
 /**
  * @file encrypted_local_vault.cpp
- * @brief Implementation of Argon2id + XChaCha20-Poly1305 encrypted local vault persistence.
+ * @brief Implementation of `"TKV1"` Argon2id + XChaCha20-Poly1305 encrypted local vault
+ *        serialization, backward-compatible `EXT1`/`EXT2`/`EXT3` trailing extensions,
+ *        structural Track B (`s_*`) refusal, TOFU pin persistence (`DB-1`/`DB-2`/`GPG-4`/
+ *        `KEY-2`/`KEY-6`), and atomic `0600` filesystem persistence.
  */
 
 #include "teleneko/client/storage/encrypted_local_vault.hpp"
@@ -126,6 +129,7 @@ bool is_valid_gpg_fingerprint_hex(std::string_view s) noexcept {
   return is_valid_hex_string(s, 40U) || is_valid_hex_string(s, 64U);
 }
 
+/** @brief Builds domain-separated AEAD AAD binding the random Argon2id salt into the tag. */
 std::vector<uint8_t> build_aad(std::span<const uint8_t> salt) {
   static constexpr std::string_view kPrefix = "teleneko.v1.local_vault|";
   std::vector<uint8_t> aad;
@@ -135,6 +139,10 @@ std::vector<uint8_t> build_aad(std::span<const uint8_t> salt) {
   return aad;
 }
 
+/**
+ * @brief Derives a 256-bit vault encryption key from @p passphrase and a 16-byte random @p salt
+ *        using libsodium Argon2id13 (`OPSLIMIT_INTERACTIVE` / `MEMLIMIT_INTERACTIVE`).
+ */
 std::optional<SecureByteBuffer> derive_vault_key(std::string_view passphrase,
                                                  std::span<const uint8_t> salt) {
   if (sodium_init() < 0) return std::nullopt;
@@ -148,6 +156,13 @@ std::optional<SecureByteBuffer> derive_vault_key(std::string_view passphrase,
   return key;
 }
 
+/**
+ * @brief Serializes `LocalVaultData` into big-endian binary plaintext:
+ *        base v1 header + Track A chat keys, followed by optional ordered trailers
+ *        `EXT1` (drafts & historical keys), `EXT2` (single SPKI + TOFU device pins),
+ *        and `EXT3` (`DB-1` audit policy, `DB-2` Merkle checkpoints, `GPG-4` GPG pins,
+ *        `KEY-2` trusted peer devices, `KEY-6` multi-SPKI pin set).
+ */
 std::vector<uint8_t> serialize_plaintext(const LocalVaultData& data) {
   std::vector<uint8_t> buf;
   buf.reserve(512U + data.track_a_chats.size() * 96U);
@@ -255,9 +270,16 @@ std::vector<uint8_t> serialize_plaintext(const LocalVaultData& data) {
   return buf;
 }
 
+/**
+ * @brief Parses decrypted vault plaintext, accepting base v1 payloads as well as any
+ *        valid ordered subset of `EXT1`, `EXT2`, and `EXT3` trailing blocks while
+ *        enforcing strict count caps and rejecting trailing garbage bytes.
+ */
 std::optional<LocalVaultData> deserialize_plaintext(std::span<const uint8_t> in) {
   size_t pos = 0;
   LocalVaultData data;
+  // Base v1 section: server target, identity metadata, static device private keys,
+  // pinned server checkpoint Ed25519 key, and active Track A chat epoch keys.
   if (!read_str(in, pos, data.server_host) || !read_u16_be(in, pos, data.server_port) ||
       !read_str(in, pos, data.user_id) || !read_str(in, pos, data.username) ||
       !read_str(in, pos, data.device_id) || !read_str(in, pos, data.device_name) ||
@@ -279,10 +301,13 @@ std::optional<LocalVaultData> deserialize_plaintext(std::span<const uint8_t> in)
     }
     data.track_a_chats.push_back(std::move(item));
   }
+  // Parse optional trailing extensions in canonical order: EXT1 -> EXT2 -> EXT3.
+  // Older vaults without extensions end cleanly at `pos == in.size()`.
   if (pos < in.size()) {
     static constexpr std::array<uint8_t, 4> kExt1Magic = {'E', 'X', 'T', '1'};
     static constexpr std::array<uint8_t, 4> kExt2Magic = {'E', 'X', 'T', '2'};
     static constexpr std::array<uint8_t, 4> kExt3Magic = {'E', 'X', 'T', '3'};
+    // Optional EXT1 block: unsent Track A chat drafts + retained historical epoch keys.
     if (pos + 4U <= in.size() &&
         std::equal(kExt1Magic.begin(), kExt1Magic.end(),
                    in.begin() + static_cast<std::ptrdiff_t>(pos))) {
@@ -313,6 +338,7 @@ std::optional<LocalVaultData> deserialize_plaintext(std::span<const uint8_t> in)
         data.historical_epoch_keys.push_back(std::move(hk));
       }
     }
+    // Optional EXT2 block: legacy single SPKI TLS pin + TOFU Ed25519 device signing pins.
     if (pos + 4U <= in.size() &&
         std::equal(kExt2Magic.begin(), kExt2Magic.end(),
                    in.begin() + static_cast<std::ptrdiff_t>(pos))) {
@@ -334,6 +360,8 @@ std::optional<LocalVaultData> deserialize_plaintext(std::span<const uint8_t> in)
         data.pinned_device_keys.push_back(std::move(pk));
       }
     }
+    // Optional EXT3 block: DB-1 audit policy, DB-2 Merkle checkpoints, GPG-4 peer GPG
+    // fingerprints, KEY-2 trusted peer devices, and KEY-6 multi-SPKI pin set.
     if (pos < in.size()) {
       if (pos + 4U > in.size() ||
           !std::equal(kExt3Magic.begin(), kExt3Magic.end(),
@@ -552,6 +580,8 @@ std::optional<std::vector<uint8_t>> EncryptedLocalVault::seal_bytes(
     return std::nullopt;
   }
 
+  // Generate a fresh per-save 16-byte Argon2id salt and 24-byte XChaCha20 nonce,
+  // seal the serialized payload, and immediately scrub the temporary plaintext buffer.
   std::array<uint8_t, kSaltBytes> salt{};
   randombytes_buf(salt.data(), salt.size());
   const auto key = derive_vault_key(passphrase, salt);
@@ -564,6 +594,7 @@ std::optional<std::vector<uint8_t>> EncryptedLocalVault::seal_bytes(
   auto plaintext = serialize_plaintext(data);
   const auto aad = build_aad(salt);
   const auto ciphertext = XChaCha20Poly1305Cipher::encrypt(key->span(), nonce, plaintext, aad);
+  // Zeroize serialized private keys/epoch keys before returning or handling errors.
   if (!plaintext.empty()) {
     sodium_memzero(plaintext.data(), plaintext.size());
   }
@@ -693,12 +724,16 @@ bool EncryptedLocalVault::save_to_file(const std::filesystem::path& path,
   }
 #endif
 
+  // Persist atomically: stage into a unique sibling temp file, fsync data + metadata,
+  // rename over the destination, and fsync the parent directory on POSIX so power loss
+  // cannot corrupt the previously valid vault file.
   std::filesystem::rename(tmp_path, path, ec);
   if (ec) {
     std::filesystem::remove(tmp_path, ec);
     return set_err(error_out, "failed to atomically replace vault file");
   }
 #if !defined(_WIN32)
+  // Flush the directory entry so the atomic rename is durable across crash/reboot.
   if (path.has_parent_path()) {
     const int dfd = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
     if (dfd >= 0) {

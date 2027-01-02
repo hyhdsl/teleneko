@@ -1,6 +1,12 @@
 /**
  * @file merkle_hash_tree.cpp
  * @brief Implementation of domain-separated SHA-256 Merkle root and inclusion proof verification.
+ *
+ * Second-preimage & malleability defenses:
+ * - Distinct domain tags AND leading type prefix bytes (`0x00` for leaves under
+ *   `"teleneko.v1.merkle.leaf"`, `0x01` for interior nodes under `"teleneko.v1.merkle.node"`).
+ * - Unpaired trailing nodes on odd-length tree levels are promoted upward unchanged rather
+ *   than duplicated, preventing CVE-2012-2459-style duplicate-leaf root collisions.
  */
 
 #include "teleneko/shared/crypto/merkle_hash_tree.hpp"
@@ -32,6 +38,7 @@ std::array<uint8_t, 32> MerkleHashTree::compute_leaf_hash(
 std::array<uint8_t, 32> MerkleHashTree::compute_node_hash(
     const std::array<uint8_t, 32>& left,
     const std::array<uint8_t, 32>& right) {
+  // Leading 0x01 byte strictly separates interior node preimages from leaf preimages (0x00).
   protocol::CanonicalSerializer ser("teleneko.v1.merkle.node");
   ser.write_u8(0x01);
   ser.write_fixed_bytes(left);
@@ -105,6 +112,7 @@ bool MerkleHashTree::verify_inclusion_proof(
     const std::vector<MerkleProofStep>& proof,
     const std::array<uint8_t, 32>& expected_root) noexcept {
   try {
+    // Fold leaf_hash upward through every sibling step and verify exact 32-byte equality with expected_root.
     std::array<uint8_t, 32> current = leaf_hash;
     for (const auto& step : proof) {
       if (step.sibling_is_right) {
@@ -115,6 +123,7 @@ bool MerkleHashTree::verify_inclusion_proof(
     }
     return current == expected_root;
   } catch (...) {
+    // Preserve noexcept contract if OpenSSL digest or allocation throws.
     return false;
   }
 }

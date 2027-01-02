@@ -1,8 +1,22 @@
 /**
  * @file cli_commands.cpp
  * @brief Implementation of lifecycle commands (`init`, `backup`, `prune`),
- *        offline Track A audit decryption (`audit decrypt`), and the CLI11
- *        command-tree router (`run_cli_argv`).
+ *        offline Track A audit decryption (`audit decrypt`), and the unified
+ *        CLI11 command-tree router (`run_cli_argv`).
+ *
+ * Key invariants enforced across this translation unit:
+ * - **Physical backup separation**: `backup` snapshots SQLite via the Online
+ *   Backup API and copies CAS blobs while filtering out transient `.tmp.*`
+ *   staging files and any private key files (`*.key`, `*.pem`, `*.tkb`,
+ *   `totp_kek`, `checkpoint`, `tak_priv`), sealing `manifest.json` with
+ *   `contains_keys = false` and a domain-separated SHA-256 digest.
+ * - **Archived chat preservation**: `prune --all` paginates active Track A
+ *   chats and skips `archived` chats completely so soft-frozen compliance
+ *   archives are never silently purged by routine retention sweeps.
+ * - **Secret ingestion hygiene**: `resolve_secret_input()` requires exactly one
+ *   secret source (`--password` / `--password-file` / `--password-stdin`; key
+ *   backups intentionally disallow inline `--passphrase` in argv).
+ * - **Configuration precedence**: CLI flags > `TELENEKO_*` env > TOML > defaults.
  */
 
 #include "cli_commands.hpp"
@@ -198,6 +212,8 @@ CliExitCode run_cmd_backup(const BackupOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Strictly exclude transient atomic-write staging files (`.tmp.*`) and any
+  // cryptographic key material from data backups (KEY-1 physical separation).
   auto is_excluded_backup_file = [](const std::filesystem::path& p) -> bool {
     const std::string fname = p.filename().string();
     const std::string ext = p.extension().string();
@@ -261,9 +277,11 @@ CliExitCode run_cmd_backup(const BackupOptions& opts,
     }
   }
 
+  // Sort entries lexicographically by relative path for deterministic manifest hashing.
   std::sort(manifest_files.begin(), manifest_files.end(),
             [](const auto& a, const auto& b) { return std::get<0>(a) < std::get<0>(b); });
 
+  // Seal the manifest with a domain-separated SHA-256 digest matching `run_cmd_restore()`.
   const int64_t now_ms = current_utc_ms();
   shared::protocol::CanonicalSerializer ser("teleneko.v1.backup.manifest");
   ser.write_u32(1U);
@@ -362,6 +380,7 @@ CliExitCode run_cmd_prune(const PruneOptions& opts,
   uint64_t total_pruned_msgs = 0;
 
   if (opts.all_chats) {
+    // Cursor-paginate all Track A chats in batches of 500 to bound memory usage.
     std::string cursor_chat_id;
     while (true) {
       const auto page = store->list_all_chats_page(cursor_chat_id, 500U);
@@ -371,6 +390,7 @@ CliExitCode run_cmd_prune(const PruneOptions& opts,
       }
       if (page.value->empty()) break;
       for (const auto& c : *page.value) {
+        // Soft-archived chats are frozen and MUST be skipped by routine retention pruning.
         if (c.status == "archived") {
           ++archived_chats_skipped;
           continue;
@@ -395,6 +415,7 @@ CliExitCode run_cmd_prune(const PruneOptions& opts,
       err << style.err_tag() << "chat not found\n";
       return CliExitCode::RuntimeError;
     }
+    // Preserve archived single-target chats consistently with `--all` behavior.
     if (chat.value->status == "archived") {
       archived_chats_skipped = 1;
     } else {
@@ -410,6 +431,7 @@ CliExitCode run_cmd_prune(const PruneOptions& opts,
     }
   }
 
+  // Reclaim unreferenced CAS media blobs whose DB reference counts dropped to zero.
   uint64_t reclaimed_blobs = 0;
   if (!conn.media_root.empty()) {
     server::track_a::CasMediaStorage cas(conn.media_root, *store);
@@ -550,8 +572,12 @@ int run_cli_argv(int argc,
                  std::ostream& out,
                  std::ostream& err,
                  std::istream* stdin_stream) {
+  // Allow injectable stdin for unit tests while defaulting to std::cin in production.
   std::istream& secret_in = (stdin_stream != nullptr) ? *stdin_stream : std::cin;
 
+  // Enable `fallthrough(true)` across the entire command tree so global options
+  // (`--db`, `--config`, `--json`, `--operator-id`, `--control-url`, etc.) work
+  // whether placed before or after subcommand names.
   CLI::App app{"teleneko — production server operations & audit CLI"};
   app.set_version_flag("-V,--version", std::string("teleneko ") + TELENEKO_VERSION);
   app.require_subcommand(1);
@@ -1148,6 +1174,9 @@ int run_cli_argv(int argc,
   OutputStyle style = base_style;
   style.json_output = json_flag;
 
+  // Enforce mutually exclusive secret ingestion: callers must provide exactly one
+  // of direct flag (when permitted), `--*-file`, or `--*-stdin`. Key backup
+  // commands pass `has_direct = false` so passphrases never appear in `argv`.
   auto resolve_secret_input = [&](bool has_direct, std::string& direct_val,
                                   const std::filesystem::path& file_path, bool from_stdin,
                                   const char* label) -> bool {

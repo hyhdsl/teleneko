@@ -1,10 +1,23 @@
 /**
  * @file authentication_service.hpp
- * @brief Authentication, 2FA (TOTP + recovery codes), device enrollment, and guest lease issuance.
+ * @brief Authentication, 2FA (TOTP + recovery codes), device enrollment, GPG PoP binding,
+ *        invite self-registration, and guest lease issuance.
  *
- * Implements Track A identity verification using Argon2id password hashing,
- * RFC 6238 TOTP with replay-window protection, single-use Argon2id-hashed recovery
- * codes, device key registration/revocation, and policy-gated ephemeral guest leases.
+ * Architectural role:
+ *   Compiled into `teleneko_server_track_a` and backed by `ITrackAStore`. Owns all
+ *   server-side Track A credential verification, timing-safe Argon2id password checks
+ *   (including dummy hash verification against username enumeration), at-rest `"TKT1"`
+ *   KEK-encrypted TOTP secrets, atomic replay-safe TOTP/recovery-code consumption,
+ *   RAM-only SHA-256-hashed single-use reconnect tokens, GPG Proof-of-Possession
+ *   challenges, same-account device cross-endorsements (`KEY-2`), and policy-gated
+ *   Track A guest leases.
+ *
+ * Thread-safety:
+ *   Safe for concurrent invocation from `TlsFrameGateway`'s bounded authentication
+ *   worker pool and control/frame dispatchers: delegates durable atomic state
+ *   transitions to `ITrackAStore` and guards in-memory RAM maps (`resume_tokens_`,
+ *   `pending_totp_setups_`, `pending_gpg_challenges_`) with dedicated mutexes
+ *   (`resume_tokens_mutex_`, `pending_totp_mutex_`, `pending_gpg_mutex_`).
  */
 #pragma once
 
@@ -338,22 +351,25 @@ class AuthenticationService {
   list_user_gpg_keys(std::string_view user_id, std::string_view username = {});
 
  private:
+  /// RAM-only single-use reconnect token record keyed by SHA-256 hex digest of the raw token.
   struct ResumeTokenEntry {
-    std::string user_id;
-    std::string device_id;
-    int64_t expires_at_ms = 0;
+    std::string user_id;      ///< Bound registered user ID (`u_<uuidv7>`).
+    std::string device_id;    ///< Bound enrolled device ID (`d_<uuidv7>`).
+    int64_t expires_at_ms = 0;///< Token expiration deadline in UTC epoch ms.
   };
 
+  /// RAM-only two-step TOTP enrollment/rotation state held between `begin_totp_setup` and `confirm_totp_setup`.
   struct PendingTotpSetupEntry {
-    std::vector<uint8_t> raw_secret;
-    int64_t expires_at_ms = 0;
-    bool was_rotation = false;
+    std::vector<uint8_t> raw_secret; ///< Ephemeral 160-bit TOTP shared secret (zeroized on confirm/replace).
+    int64_t expires_at_ms = 0;       ///< Pending enrollment expiration deadline (default 5 min).
+    bool was_rotation = false;       ///< True if user already had TOTP enabled when step 1 started.
   };
 
+  /// RAM-only one-time GPG Proof-of-Possession challenge held between `begin_gpg_key_bind` and `commit_gpg_key_bind`.
   struct PendingGpgBindEntry {
-    std::string nonce;
-    std::string challenge_text;
-    int64_t expires_at_ms = 0;
+    std::string nonce;          ///< Random 128-bit hex challenge nonce.
+    std::string challenge_text; ///< Exact canonical text the user must detach-sign with their GPG key.
+    int64_t expires_at_ms = 0;  ///< Challenge expiration deadline (default 5 min).
   };
 
   /// @brief Shared atomic verifier for 6-digit TOTP or single-use recovery codes (replay-safe).
@@ -365,12 +381,12 @@ class AuthenticationService {
   storage::ITrackAStore& store_;                     ///< Track A repository for user, device, recovery code, and lease persistence.
   std::optional<std::array<uint8_t, 32>> totp_kek_;  ///< Optional 256-bit KEK for encrypting/decrypting at-rest TOTP secrets.
   bool require_totp_kek_ = false;                    ///< When true, refuses silent plaintext TOTP secret writes.
-  std::mutex resume_tokens_mutex_;                   ///< Protects RAM-only single-use reconnect tokens.
-  std::unordered_map<std::string, ResumeTokenEntry> resume_tokens_;
-  std::mutex pending_totp_mutex_;                    ///< Protects RAM-only pending 2-step TOTP enrollments.
-  std::unordered_map<std::string, PendingTotpSetupEntry> pending_totp_setups_;
-  std::mutex pending_gpg_mutex_;                     ///< Protects RAM-only one-time GPG PoP challenges.
-  std::unordered_map<std::string, PendingGpgBindEntry> pending_gpg_challenges_;
+  std::mutex resume_tokens_mutex_;                   ///< Protects `resume_tokens_`.
+  std::unordered_map<std::string, ResumeTokenEntry> resume_tokens_;        ///< Map: SHA-256(raw_token) -> RAM resume entry.
+  std::mutex pending_totp_mutex_;                    ///< Protects `pending_totp_setups_`.
+  std::unordered_map<std::string, PendingTotpSetupEntry> pending_totp_setups_; ///< Map: user_id -> pending 2-step TOTP secret.
+  std::mutex pending_gpg_mutex_;                     ///< Protects `pending_gpg_challenges_`.
+  std::unordered_map<std::string, PendingGpgBindEntry> pending_gpg_challenges_;///< Map: user_id -> pending GPG PoP challenge.
 };
 
 }  // namespace teleneko::server::auth

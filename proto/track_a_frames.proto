@@ -1,3 +1,22 @@
+// =============================================================================
+// track_a_frames.proto — Track A Persistent & Auditable Chat Wire Payloads
+// =============================================================================
+// Defines all Track A (FrameTrack::kTrackA, 0x01) wire messages for persistent
+// direct/group/public_channel/private_room chats, dual-key encrypted messages,
+// recall tombstones, tamper-evident Merkle checkpoints, membership & RBAC
+// management, client-sealed epoch key distribution, encrypted announcements,
+// pins, reactions, read cursors, RAM-only typing indicators, and L2 policies.
+//
+// Track isolation & security invariants:
+// - Track A messages are persisted in SQLite/MySQL with dual-key encryption:
+//   one DEK wrap for active chat members (epoch key) and one or more DEK wraps
+//   for offline auditors (TAK_pub). The online server never holds DEK or TAK_priv.
+// - Track A frames are strictly isolated from Track B (0x02) volatile 1-to-1
+//   sessions; no Track B session IDs or ratchet state ever appear here.
+// - Every Track A message and recall tombstone is anchored into a per-chat
+//   Merkle hash tree and periodically signed by the server checkpoint Ed25519 key.
+// =============================================================================
+
 syntax = "proto3";
 
 package teleneko.proto.track_a;
@@ -9,124 +28,140 @@ message DualKeyEnvelopePayload {
   bytes content_nonce = 2;       // 24 bytes
   bytes wrapped_dek_group = 3;   // XChaCha20-Poly1305(epoch_sender_wrap_key, group_nonce, DEK, AAD)
   bytes group_wrap_nonce = 4;    // 24 bytes
-  bytes wrapped_dek_audit = 5;   // eph_x25519_pk(32) || iv(12) || tag(16) || aes256gcm_ct(32)
-  uint32 audit_key_version = 6;
+  bytes wrapped_dek_audit = 5;   // Single-auditor (60B) or multi-auditor ("TKA2" container) AES-256-GCM DEK wrap(s)
+  uint32 audit_key_version = 6;  // Audit key version bound into AAD and auditor HKDF derivation
 }
 
+// Client request to append an encrypted, sender-signed message to a Track A chat.
 message SendMessageRequest {
   string chat_id = 1;            // c_<uuidv7>
   string message_id = 2;         // m_<uuidv7>
-  uint64 epoch = 3;
-  int64 created_at_ms = 4;
-  DualKeyEnvelopePayload envelope = 5;
-  repeated string media_sha256_refs = 6;
+  uint64 epoch = 3;              // Must match chat's current_epoch (prevents stale-epoch sends)
+  int64 created_at_ms = 4;       // Sender UTC epoch ms (validated against server skew window)
+  DualKeyEnvelopePayload envelope = 5; // Dual-key E2EE + audit-wrapped ciphertext envelope
+  repeated string media_sha256_refs = 6; // Referenced Track A CAS SHA-256 digests (for GC retention/auth)
   bytes sig_sender = 7;          // Ed25519 over Canonical("teleneko.v1.track_a.msg", ...)
   string reply_to_message_id = 8;// Optional quoted/replied-to m_<uuidv7> in the same chat
   repeated string mentioned_principal_ids = 9; // Optional @mentions (group chats only, max 64)
   bool mention_all = 10;         // Optional @all broadcast mention (group chats only; daily quota)
 }
 
+// Server acknowledgement once a Track A message is committed and assigned chat_seq.
 message SendMessageAck {
-  string chat_id = 1;
-  string message_id = 2;
-  uint64 chat_seq = 3;
-  bytes merkle_leaf_hash = 4;
+  string chat_id = 1;            // c_<uuidv7>
+  string message_id = 2;         // m_<uuidv7>
+  uint64 chat_seq = 3;           // Server-assigned monotonic per-chat sequence number
+  bytes merkle_leaf_hash = 4;    // 32-byte SHA-256 Merkle leaf digest anchored in audit chain
 }
 
+// Immutable signed tombstone emitted when a Track A message is recalled.
+// Replaces live envelope delivery on sync while preserving Merkle log continuity.
 message RecallTombstoneEvent {
   string chat_id = 1;            // c_<uuidv7>
   string recall_event_id = 2;    // r_<uuidv7>
   string target_message_id = 3;  // m_<uuidv7>
-  string actor_role = 4;
-  uint32 reason_code = 5;
-  int64 recalled_at_ms = 6;
-  bytes tombstone_leaf_hash = 7;
-  bytes tombstone_sig = 8;
+  string actor_role = 4;         // Role of recalling principal ("self" | "moderator" | "admin" | "owner")
+  uint32 reason_code = 5;        // Application/policy recall reason code
+  int64 recalled_at_ms = 6;      // Server-verified UTC epoch ms of recall
+  bytes tombstone_leaf_hash = 7; // 32-byte SHA-256 Merkle leaf hash of the tombstone entry
+  bytes tombstone_sig = 8;       // 64-byte Ed25519 signature over canonical tombstone payload
 }
 
+// Aggregated emoji reaction tally for a single emoji on a Track A message.
 message ReactionCountItem {
   string emoji = 1;              // UTF-8 emoji token (<= 32 bytes)
   repeated string principal_ids = 2; // Active principals who reacted with this emoji
 }
 
+// Unified message record returned in Track A live pushes and history sync pages.
 message SyncMessageItem {
-  string chat_id = 1;
-  string message_id = 2;
-  uint64 chat_seq = 3;
+  string chat_id = 1;            // c_<uuidv7>
+  string message_id = 2;         // m_<uuidv7>
+  uint64 chat_seq = 3;           // Monotonic per-chat sequence number
   string sender_id = 4;          // u_<uuidv7> or g_<uuidv7>
   string sender_device_id = 5;   // d_<uuidv7> (empty for guest)
-  uint64 epoch = 6;
-  int64 created_at_ms = 7;
-  bool is_recalled = 8;
+  uint64 epoch = 6;              // Chat epoch key version under which envelope was sealed
+  int64 created_at_ms = 7;       // Message creation timestamp (UTC epoch ms)
+  bool is_recalled = 8;          // True when message has been recalled and replaced by recall_tombstone
   // Exactly one of envelope (when !is_recalled) or recall_tombstone (when is_recalled).
   DualKeyEnvelopePayload envelope = 9;
   RecallTombstoneEvent recall_tombstone = 10;
-  repeated string media_sha256_refs = 11;
-  bytes sig_sender = 12;
-  bytes merkle_leaf_hash = 13;
-  string reply_to_message_id = 14;
-  repeated string mentioned_principal_ids = 15;
-  bool mention_all = 16;
+  repeated string media_sha256_refs = 11; // CAS media SHA-256 digests referenced by this message
+  bytes sig_sender = 12;         // 64-byte Ed25519 sender signature for client-side verification
+  bytes merkle_leaf_hash = 13;   // 32-byte SHA-256 Merkle leaf digest
+  string reply_to_message_id = 14; // Optional replied-to m_<uuidv7>
+  repeated string mentioned_principal_ids = 15; // Explicitly mentioned principal IDs
+  bool mention_all = 16;         // True if message triggered an @all mention
   bool reply_target_recalled = 17; // True when reply_to_message_id was recalled or pruned; clients MUST mask quote preview
   uint64 reply_to_chat_seq = 18;   // Per-chat seq of reply_to_message_id (0 when none, recalled, or pruned); enables O(1) window jump
   repeated ReactionCountItem reactions = 19; // Aggregated emoji reactions on this message
 }
 
+// Paginated Track A history fetch request supporting forward catch-up
+// (after_chat_seq) and backward scroll-up (before_chat_seq).
 message SyncPageRequest {
   string chat_id = 1;            // c_<uuidv7>
-  uint64 after_chat_seq = 2;
-  uint32 limit = 3;
+  uint64 after_chat_seq = 2;     // Forward cursor: fetch items with chat_seq > after_chat_seq
+  uint32 limit = 3;              // Requested page size (clamped by server ceiling)
   uint64 before_chat_seq = 4;    // When > 0, fetches up to `limit` items with chat_seq < before_chat_seq (use UINT64_MAX for latest page)
 }
 
+// Paginated Track A history response bounded by effective retention cutoff.
 message SyncPageResponse {
-  string chat_id = 1;
-  repeated SyncMessageItem items = 2;
-  uint64 next_after_chat_seq = 3;
-  bool has_more = 4;
-  int64 effective_cutoff_ms = 5;
+  string chat_id = 1;            // c_<uuidv7>
+  repeated SyncMessageItem items = 2; // Ordered sequence of active messages and tombstones
+  uint64 next_after_chat_seq = 3;// Cursor for subsequent forward sync requests
+  bool has_more = 4;             // True if additional pages exist in the requested direction
+  int64 effective_cutoff_ms = 5; // Effective retention visibility cutoff (UTC epoch ms)
   uint64 earliest_chat_seq = 6;  // Lowest chat_seq in `items` (0 when empty); pass as `before_chat_seq` to scroll older history
 }
 
+// Request to recall an existing Track A message (self-recall within window or moderator/admin recall).
 message RecallMessageRequest {
-  string chat_id = 1;
-  string target_message_id = 2;
-  uint32 reason_code = 3;
-  bytes actor_sig = 4;
+  string chat_id = 1;            // c_<uuidv7>
+  string target_message_id = 2;  // m_<uuidv7> to recall
+  uint32 reason_code = 3;        // Policy/application recall reason code
+  bytes actor_sig = 4;           // 64-byte Ed25519 signature by the recalling principal's active device key
 }
 
+// Request to fetch the latest signed Merkle checkpoint for a Track A chat.
 message CheckpointFetchRequest {
   string chat_id = 1;            // c_<uuidv7>
 }
 
+// Signed tamper-evident Merkle checkpoint anchoring a contiguous [range_start_seq, range_end_seq]
+// slice of a chat's audit log and chaining via prev_checkpoint_hash.
 message MerkleCheckpointPayload {
   string checkpoint_id = 1;      // k_<uuidv7>
-  string chat_id = 2;
-  uint64 checkpoint_seq = 3;
-  uint64 epoch = 4;
-  uint64 range_start_seq = 5;
-  uint64 range_end_seq = 6;
-  bytes prev_checkpoint_hash = 7;
-  bytes merkle_root = 8;
-  int64 created_at_ms = 9;
-  bytes server_sig = 10;
+  string chat_id = 2;            // c_<uuidv7>
+  uint64 checkpoint_seq = 3;     // Monotonic per-chat checkpoint counter
+  uint64 epoch = 4;              // Chat epoch active when checkpoint was minted
+  uint64 range_start_seq = 5;    // First chat_seq included in merkle_root
+  uint64 range_end_seq = 6;      // Last chat_seq included in merkle_root
+  bytes prev_checkpoint_hash = 7;// 32-byte SHA-256 hash chaining to the prior checkpoint (32 zeros for seq 1)
+  bytes merkle_root = 8;         // 32-byte SHA-256 Merkle root over leaf hashes in range
+  int64 created_at_ms = 9;       // Server UTC epoch ms when checkpoint was sealed
+  bytes server_sig = 10;         // 64-byte Ed25519 signature by server checkpoint key
 }
 
+// Request to list all Track A chats the authenticated principal belongs to.
 message ListChatsRequest {}
 
+// Per-chat summary returned by ListChatsResponse, carrying metadata, unread counters,
+// caller's RBAC mask, opaque wrapped epoch key bundle, announcement, and L2 policy.
 message ChatSummaryItem {
   string chat_id = 1;            // c_<uuidv7>
   string chat_type = 2;          // direct | group | public_channel | private_room
-  string title = 3;
-  uint64 current_epoch = 4;
-  uint64 latest_chat_seq = 5;
-  uint64 last_read_seq = 6;
-  uint64 unread_count = 7;
-  string my_role = 8;
-  uint64 my_permission_mask = 9;
-  bytes wrapped_epoch_key_for_devices = 10;
-  string announcement_id = 11;
-  bytes announcement_blob = 12;
+  string title = 3;              // UTF-8 chat title
+  uint64 current_epoch = 4;      // Active Track A epoch key version
+  uint64 latest_chat_seq = 5;    // Highest committed chat_seq in this chat
+  uint64 last_read_seq = 6;      // Caller's synced read cursor sequence number
+  uint64 unread_count = 7;       // Count of unread messages (latest_chat_seq - last_read_seq)
+  string my_role = 8;            // Caller's role ("owner" | "admin" | "moderator" | "member" | "guest")
+  uint64 my_permission_mask = 9; // Caller's effective RBAC bitmask (see rbac_permission_mask.hpp)
+  bytes wrapped_epoch_key_for_devices = 10; // Opaque EpochKeyDistributor bundle for caller's devices
+  string announcement_id = 11;   // Latest announcement identifier (empty if none)
+  bytes announcement_blob = 12;  // Encrypted announcement payload (EncryptedAnnouncement binary format)
   int64 notifications_muted_until_ms = 13; // Caller's own notification mute expiry (0 = unmuted)
   int64 my_muted_until_ms = 14;            // Administrative chat mute expiry on caller (0 = not muted)
   uint32 slow_mode_max_msgs_per_min = 15;  // Group slow mode per-member messages/min cap (0 = disabled)
@@ -139,25 +174,29 @@ message ChatSummaryItem {
   bool needs_epoch_rotation = 22;          // True when a private chat awaits client-sealed epoch keys
 }
 
+// Response containing all Track A chats accessible to the caller.
 message ListChatsResponse {
   repeated ChatSummaryItem chats = 1;
 }
 
+// Request to list all active members and their roles/permissions in a Track A chat.
 message ListMembersRequest {
   string chat_id = 1;            // c_<uuidv7>
 }
 
+// Membership and RBAC metadata for a single participant in a Track A chat.
 message ChatMemberItem {
   string principal_id = 1;       // u_<uuidv7> or g_<uuidv7>
-  string role = 2;
-  uint64 permission_mask = 3;
-  uint64 joined_epoch = 4;
-  uint64 last_read_seq = 5;
+  string role = 2;               // owner | admin | moderator | member | guest
+  uint64 permission_mask = 3;    // Effective RBAC permission bitmask
+  uint64 joined_epoch = 4;       // Epoch at which principal joined (bounds historical visibility)
+  uint64 last_read_seq = 5;      // Member's latest read sequence number
   int64 muted_until_ms = 6;      // Administrative send-mute expiry in UTC ms (0 = not muted)
 }
 
+// Response listing active members of a Track A chat.
 message ListMembersResponse {
-  string chat_id = 1;
+  string chat_id = 1;            // c_<uuidv7>
   repeated ChatMemberItem members = 2;
 }
 
@@ -167,21 +206,24 @@ message MemberWrappedEpochKey {
   bytes wrapped_epoch_key_for_devices = 2;  // EpochKeyDistributor binary bundle
 }
 
+// Create a new Track A chat (direct chats deduplicate an existing active pair).
 message CreateChatRequest {
   string chat_type = 1;          // direct | group | public_channel | private_room
-  string title = 2;
-  repeated string initial_member_ids = 3;
+  string title = 2;              // UTF-8 chat title (<= 128 bytes)
+  repeated string initial_member_ids = 3; // Initial participant principal IDs (caller implicitly added as owner)
   repeated MemberWrappedEpochKey client_wrapped_epoch_keys = 4; // Optional client-sealed epoch 1 keys
   string client_chat_id = 5;     // Optional client-generated c_<uuidv7> paired with client_wrapped_epoch_keys
 }
 
+// Result of CreateChatRequest returning assigned chat_id and caller's wrapped epoch key.
 message CreateChatResponse {
   string chat_id = 1;            // c_<uuidv7>
-  uint64 current_epoch = 2;
-  bytes my_wrapped_epoch_key_for_devices = 3;
+  uint64 current_epoch = 2;      // Initial (or existing) chat epoch
+  bytes my_wrapped_epoch_key_for_devices = 3; // Caller's opaque wrapped epoch key bundle
   bool already_existed = 4;      // True when an existing direct chat between the same two peers was reused
 }
 
+// Invite a user or guest into a Track A chat (requires InviteMembers permission or policy override).
 message InviteMemberRequest {
   string chat_id = 1;            // c_<uuidv7>
   string target_principal_id = 2;// u_<uuidv7> or g_<uuidv7>
@@ -189,63 +231,74 @@ message InviteMemberRequest {
   repeated MemberWrappedEpochKey client_wrapped_epoch_keys = 4; // Optional client-sealed next-epoch keys
 }
 
+// Confirmation of a successful member invitation.
 message InviteMemberResponse {
-  string chat_id = 1;
-  string target_principal_id = 2;
-  string assigned_role = 3;
+  string chat_id = 1;            // c_<uuidv7>
+  string target_principal_id = 2;// Newly added principal ID
+  string assigned_role = 3;      // Effective role assigned by server
 }
 
+// Remove a lower-privileged member from a Track A chat and advance the chat epoch
+// so the kicked principal cannot decrypt subsequent messages.
 message KickMemberRequest {
   string chat_id = 1;            // c_<uuidv7>
   string target_principal_id = 2;// u_<uuidv7> or g_<uuidv7>
   repeated MemberWrappedEpochKey client_wrapped_epoch_keys = 3; // Optional client-sealed next-epoch keys
 }
 
+// Server broadcast pushed when a chat's epoch rotates (e.g., on kick, leave, or rekey).
 message EpochRotateEvent {
   string chat_id = 1;            // c_<uuidv7>
-  uint64 new_epoch = 2;
-  string kicked_principal_id = 3;
-  int64 rotated_at_ms = 4;
+  uint64 new_epoch = 2;          // Newly active epoch number
+  string kicked_principal_id = 3;// Principal removed (or empty on voluntary leave/rekey)
+  int64 rotated_at_ms = 4;       // Server UTC epoch ms of rotation
 }
 
+// Publish or update a signed, epoch-encrypted chat announcement (requires UpdateAnnouncement).
 message AnnouncementSetRequest {
   string chat_id = 1;            // c_<uuidv7>
-  string announcement_id = 2;
-  bytes announcement_blob = 3;
-  bytes announcement_sig = 4;
+  string announcement_id = 2;    // Unique identifier for this announcement revision
+  bytes announcement_blob = 3;   // Encrypted announcement payload (EncryptedAnnouncement binary format)
+  bytes announcement_sig = 4;    // 64-byte Ed25519 signature by publisher's active device key
 }
 
+// Pin or unpin an active Track A message (requires PinMessage permission).
 message PinToggleRequest {
   string chat_id = 1;            // c_<uuidv7>
   string message_id = 2;         // m_<uuidv7>
-  bool pinned = 3;
+  bool pinned = 3;               // true = pin message, false = unpin message
 }
 
+// Monotonically advance the caller's read cursor for a Track A chat.
 message ReadCursorUpdateRequest {
   string chat_id = 1;            // c_<uuidv7>
-  uint64 last_read_seq = 2;
+  uint64 last_read_seq = 2;      // Highest chat_seq read by caller
 }
 
+// Voluntarily leave a Track A group/channel/room (triggers epoch rotation for remaining members).
 message LeaveChatRequest {
   string chat_id = 1;            // c_<uuidv7>
 }
 
+// Confirmation of LeaveChatRequest with the post-leave epoch.
 message LeaveChatResponse {
   string chat_id = 1;            // c_<uuidv7>
-  uint64 new_epoch = 2;
+  uint64 new_epoch = 2;          // Rotated epoch number after caller's departure
 }
 
+// Change a chat member's RBAC role (enforces strict privilege hierarchy checks).
 message SetMemberRoleRequest {
   string chat_id = 1;            // c_<uuidv7>
   string target_principal_id = 2;// u_<uuidv7> or g_<uuidv7>
   string new_role = 3;           // member | moderator | admin | owner
 }
 
+// Confirmation of role assignment with the resulting effective permission bitmask.
 message SetMemberRoleResponse {
   string chat_id = 1;            // c_<uuidv7>
-  string target_principal_id = 2;
-  string assigned_role = 3;
-  uint64 assigned_permission_mask = 4;
+  string target_principal_id = 2;// Target principal ID
+  string assigned_role = 3;      // Persisted role name
+  uint64 assigned_permission_mask = 4; // Effective RBAC permission bitmask
 }
 
 // Rename a Track A group/channel/room title (requires UpdateAnnouncement permission).
@@ -254,9 +307,10 @@ message RenameChatRequest {
   string new_title = 2;          // Non-empty UTF-8 title (<= 128 bytes)
 }
 
+// Confirmation of RenameChatRequest.
 message RenameChatResponse {
   string chat_id = 1;            // c_<uuidv7>
-  string new_title = 2;
+  string new_title = 2;          // Persisted chat title
 }
 
 // Atomically transfer Track A chat ownership from current Owner to another active registered user.
@@ -265,10 +319,11 @@ message TransferOwnershipRequest {
   string target_user_id = 2;     // Must be an active registered member (u_<uuidv7>)
 }
 
+// Confirmation of atomic ownership transfer.
 message TransferOwnershipResponse {
   string chat_id = 1;            // c_<uuidv7>
-  string previous_owner_id = 2;
-  string new_owner_id = 3;
+  string previous_owner_id = 2;  // Former owner u_<uuidv7> (demoted to admin)
+  string new_owner_id = 3;       // New owner u_<uuidv7>
 }
 
 // Temporarily mute or unmute a lower-privileged chat member (requires KickMembers permission).
@@ -278,10 +333,11 @@ message MuteMemberRequest {
   int64 muted_until_ms = 3;      // UTC epoch ms expiry (0 = immediately unmute)
 }
 
+// Confirmation of MuteMemberRequest.
 message MuteMemberResponse {
   string chat_id = 1;            // c_<uuidv7>
-  string target_principal_id = 2;
-  int64 muted_until_ms = 3;
+  string target_principal_id = 2;// Affected principal ID
+  int64 muted_until_ms = 3;      // Persisted mute expiry (0 = unmuted)
 }
 
 // Add or remove an emoji reaction on an active (non-recalled) Track A message.
@@ -315,9 +371,10 @@ message SetChatMuteRequest {
   int64 muted_until_ms = 2;      // UTC epoch ms expiry (0 = unmute; e.g. INT64_MAX = mute forever)
 }
 
+// Confirmation of caller's notification mute preference update.
 message SetChatMuteResponse {
   string chat_id = 1;            // c_<uuidv7>
-  int64 muted_until_ms = 2;
+  int64 muted_until_ms = 2;      // Persisted notification mute expiry (0 = unmuted)
 }
 
 // Configure per-chat slow mode (Admin/Owner; forbidden on direct chats).
@@ -326,9 +383,10 @@ message SetSlowModeRequest {
   uint32 max_msgs_per_min = 2;       // 0 = disable slow mode; >0 = max messages per member per 60s
 }
 
+// Confirmation of SetSlowModeRequest.
 message SetSlowModeResponse {
   string chat_id = 1;                // c_<uuidv7>
-  uint32 max_msgs_per_min = 2;
+  uint32 max_msgs_per_min = 2;       // Active slow mode rate cap
 }
 
 // Unified L2 per-chat policy snapshot (all overrides are bounded by L1 tenant server_policies).
@@ -343,23 +401,25 @@ message ChatPolicyPayload {
 }
 
 // Partial update request for unified L2 per-chat policies (Admin/Owner; forbidden on direct chats).
+// Unset optional fields retain their existing persisted values unless the paired reset_* flag is true.
 message UpdateChatPolicyRequest {
   string chat_id = 1;                                    // c_<uuidv7>
-  optional uint32 retention_days_override = 2;
-  bool reset_retention_days_override = 3;
-  optional uint32 slow_mode_max_msgs_per_min = 4;
-  optional uint32 mention_all_daily_limit_override = 5;
-  bool reset_mention_all_daily_limit_override = 6;
-  optional bool allow_guests_override = 7;
-  bool reset_allow_guests_override = 8;
-  optional bool allow_media_upload = 9;
-  optional bool allow_member_invite = 10;
-  optional string extra_policy_json = 11;
+  optional uint32 retention_days_override = 2;           // Set explicit retention days override (<= L1 max)
+  bool reset_retention_days_override = 3;                // Clear override to inherit L1 default
+  optional uint32 slow_mode_max_msgs_per_min = 4;        // Update slow-mode messages/min cap
+  optional uint32 mention_all_daily_limit_override = 5;  // Set explicit @all daily quota override
+  bool reset_mention_all_daily_limit_override = 6;       // Clear override to inherit L1 default
+  optional bool allow_guests_override = 7;               // Override guest membership allowance
+  bool reset_allow_guests_override = 8;                  // Clear override to inherit L1 default
+  optional bool allow_media_upload = 9;                  // Toggle Track A media attachment permission
+  optional bool allow_member_invite = 10;                // Toggle regular member invitation permission
+  optional string extra_policy_json = 11;                // Forward-compatible JSON extension object (<= 4 KiB)
 }
 
+// Response returning the resulting effective L2 policy snapshot.
 message UpdateChatPolicyResponse {
   string chat_id = 1;                                    // c_<uuidv7>
-  ChatPolicyPayload policy = 2;
+  ChatPolicyPayload policy = 2;                          // Effective post-update policy
 }
 
 // Discover public_channel Track A chats (optional title filter, capped at 50).
@@ -368,12 +428,14 @@ message ListPublicChatsRequest {
   uint32 limit = 2;                                      // Clamped to 1..50
 }
 
+// Public directory entry for a discoverable Track A public_channel.
 message PublicChatSummaryItem {
   string chat_id = 1;                                    // c_<uuidv7>
-  string title = 2;
-  uint64 member_count = 3;
+  string title = 2;                                      // UTF-8 channel title
+  uint64 member_count = 3;                               // Active member count
 }
 
+// Response listing matching public_channel chats.
 message ListPublicChatsResponse {
   repeated PublicChatSummaryItem chats = 1;
 }
@@ -383,10 +445,11 @@ message JoinPublicChatRequest {
   string chat_id = 1;                                    // c_<uuidv7>
 }
 
+// Confirmation of joining a public_channel chat.
 message JoinPublicChatResponse {
   string chat_id = 1;                                    // c_<uuidv7>
-  uint64 current_epoch = 2;
-  string assigned_role = 3;
+  uint64 current_epoch = 2;                              // Active epoch at join time
+  string assigned_role = 3;                              // Role assigned to joining principal ("member" or "guest")
 }
 
 // Distribute client-sealed opaque epoch key bundles for an existing chat epoch
@@ -397,10 +460,11 @@ message DistributeEpochKeysRequest {
   repeated MemberWrappedEpochKey member_keys = 3;        // Opaque per-member bundles
 }
 
+// Confirmation reporting how many member epoch-key bundles were stored.
 message DistributeEpochKeysResponse {
   string chat_id = 1;                                    // c_<uuidv7>
-  uint64 epoch = 2;
-  uint32 updated_members = 3;
+  uint64 epoch = 2;                                      // Epoch updated
+  uint32 updated_members = 3;                            // Count of member rows updated
 }
 
 // Soft-archive or unarchive a Track A chat (Owner-only via ArchiveChat permission; never hard-deletes).
@@ -409,6 +473,7 @@ message ArchiveChatRequest {
   bool archived = 2;                                     // true = archive (freeze), false = unarchive
 }
 
+// Confirmation of soft-archive/unarchive state transition.
 message ArchiveChatResponse {
   string chat_id = 1;                                    // c_<uuidv7>
   string status = 2;                                     // "active" or "archived"

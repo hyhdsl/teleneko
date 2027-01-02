@@ -6,6 +6,12 @@
  * into a flat dotted-key lookup map. Intentionally avoids third-party dependencies so
  * both server and client binaries can load configuration early in startup without extra
  * runtime requirements.
+ *
+ * @note Security & fuzzing invariant: All parsing is single-pass, non-recursive, and
+ *       strictly bounded; malformed escapes, integer overflows, duplicate keys, or
+ *       unsupported TOML constructs fail deterministically with a line-numbered error.
+ * @note Thread-safety: TomlConfigParser static methods are stateless and thread-safe.
+ *       TomlParseResult instances are safe for concurrent read-only access after parsing.
  */
 
 #pragma once

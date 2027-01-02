@@ -1,7 +1,38 @@
 /**
  * @file track_a_messaging_service.cpp
- * @brief Track A (c_<uuidv7>) message send, sync, recall, pins, announcements,
- *        reactions, read cursor, and typing authorization methods of TrackAChatService.
+ * @brief Track A (`c_<uuidv7>`) message ingestion, retention-filtered sync, media
+ *        authorization, recall tombstone archival, pins, announcements, reactions,
+ *        read cursor, and typing authorization methods of `TrackAChatService`.
+ *
+ * Architectural role:
+ *   Enforces all server-side authorization, cryptographic verification, compliance
+ *   validation, and retention/epoch isolation rules for persistent Track A chat traffic.
+ *
+ * Concurrency and locking:
+ *   - All durable message, quota, recall, pin, and reaction mutations execute atomically
+ *     inside `ITrackAStore` transactions.
+ *   - Audit trail entries emitted on recall, announcement update, and pin toggle
+ *     serialize through `TrackAChatService::audit_chain_mutex_`.
+ *
+ * Security invariants:
+ *   - Strict Track A prefix isolation: every entry point rejects non-`c_<uuidv7>` IDs
+ *     (including Track B `s_<uuidv7>`) with `TrackViolation`.
+ *   - Archived chats (`status == "archived"`) are strictly read-only across all mutating
+ *     operations (send, media upload, recall, announcement, pin, reaction, typing).
+ *   - `send_message()` verifies Ed25519 `sig_sender` against an active enrolled device
+ *     (forbidding legacy user-key fallback once any device exists) or a live guest lease,
+ *     validates `wrapped_dek_audit` against active tenant audit policy via
+ *     `validate_audit_blob_against_policy()`, enforces slow-mode and `@all` quotas
+ *     (clamped by L1 ceilings), and verifies CAS media ownership before attaching refs.
+ *   - `joined_epoch` isolation (`effective_member_min_epoch`): private/group/direct chats
+ *     never serve pre-join messages or media; only `public_channel` with explicit L2
+ *     `allow_history_for_new_members == true` relaxes the minimum epoch to 0.
+ *   - 1:1 direct chats enforce bidirectional user blocks on message send.
+ *   - `recall_message()` enforces the 5-level RBAC rank hierarchy (`Owner > Admin >
+ *     Moderator > Member > Guest`) for moderator recalls and `self_recall_window_sec`
+ *     for self-recalls, atomically archives ciphertext into `messages_retained`, scrubs
+ *     the live row, unpins the message, emits a server-signed recall tombstone leaf, and
+ *     subsequent pin/reaction operations freeze recalled messages.
  */
 
 #include "teleneko/server/track_a/track_a_chat_service.hpp"
@@ -42,6 +73,11 @@ TrackAChatService::TrackAChatService(storage::ITrackAStore& store,
   }
 }
 
+// Validates, authenticates, compliance-checks, and persists an incoming Track A message.
+// Enforces: c_<uuidv7> prefix, active SendMessage membership & mute window, archived/rotation/
+// epoch state, media permission & slow-mode, 1:1 DM user blocks, Ed25519 device/guest signature,
+// offline audit envelope policy, reply target existence, @mention/@all L1-capped daily quota,
+// CAS media reference authorization, and atomic chat_seq + Merkle leaf binding.
 storage::StorageResult<uint64_t> TrackAChatService::send_message(
     const storage::TrackAMessageRecord& msg,
     int64_t now_ms,
@@ -80,6 +116,8 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
       return storage::StorageResult<uint64_t>::failure(
           ProtocolErrorCode::Forbidden, "chat is archived and read-only");
     }
+    // Reject sends while a chat is waiting for a client to upload freshly sealed epoch keys,
+    // or when the client signed the message under a stale epoch.
     if (cached_chat_meta.has_value() && cached_chat_meta->needs_epoch_rotation) {
       return storage::StorageResult<uint64_t>::failure(
           ProtocolErrorCode::Forbidden,
@@ -100,6 +138,8 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
       return storage::StorageResult<uint64_t>::failure(
           ProtocolErrorCode::Forbidden, "media uploads are disabled by chat policy");
     }
+    // Slow-mode rate limit applies to non-direct chats for regular members; moderators and
+    // admins holding MuteMembers or KickMembers are exempt.
     if (cached_chat_meta.has_value() && cached_chat_meta->chat_type != "direct" &&
         cached_chat_meta->slow_mode_max_msgs_per_min > 0 &&
         !has_permission(member.value->permission_mask, PermissionBit::MuteMembers) &&
@@ -114,6 +154,8 @@ storage::StorageResult<uint64_t> TrackAChatService::send_message(
             ProtocolErrorCode::RateLimited, "chat slow mode rate limit exceeded");
       }
     }
+    // Bidirectional block enforcement for 1:1 direct chats: if either party blocked the other,
+    // message delivery is denied.
     if (cached_chat_meta.has_value() && cached_chat_meta->chat_type == "direct") {
       const auto members = store_.list_active_chat_members(msg.chat_id);
       if (members.ok()) {
@@ -378,6 +420,9 @@ uint64_t effective_member_min_epoch(const storage::ChatRecord& chat,
 
 }  // namespace
 
+// Paginates Track A messages for an active member in forward (`after_chat_seq`) or
+// backward (`before_chat_seq`) order, applying both the L1-clamped retention cutoff
+// and the member's `effective_member_min_epoch` (`joined_epoch`) boundary.
 storage::StorageResult<storage::SyncPageResult> TrackAChatService::sync_messages(
     std::string_view chat_id,
     std::string_view requester_principal_id,
@@ -422,6 +467,8 @@ storage::StorageResult<storage::SyncPageResult> TrackAChatService::sync_messages
   return res;
 }
 
+// Authorizes an active member to download chat media and computes both the effective
+// retention cutoff timestamp and the member's minimum readable epoch (`out_min_epoch`).
 storage::StorageResult<int64_t> TrackAChatService::authorize_active_member_and_cutoff(
     std::string_view chat_id,
     std::string_view requester_principal_id,
@@ -453,6 +500,8 @@ storage::StorageResult<int64_t> TrackAChatService::authorize_active_member_and_c
           now_ms, cfg, chat.value->retention_days_override));
 }
 
+// Authorizes an active member to upload encrypted CAS media to a Track A chat.
+// Enforces UploadMedia permission, non-archived chat status, and L2 `allow_media_upload`.
 storage::StorageResult<int64_t> TrackAChatService::authorize_media_upload(
     std::string_view chat_id,
     std::string_view requester_principal_id,
@@ -492,6 +541,10 @@ storage::StorageResult<int64_t> TrackAChatService::authorize_media_upload(
           now_ms, cfg, chat.value->retention_days_override));
 }
 
+// Recalls a Track A message via either self-recall (bounded by `self_recall_window_sec`
+// unless the actor also holds `RecallAnyMessage`) or moderator recall (strictly requiring
+// `role_rank(actor) > role_rank(author)`). Atomically archives ciphertext into
+// `messages_retained`, scrubs live content, unpins, and signs a Merkle recall tombstone.
 storage::StorageResult<storage::RecallEventRecord> TrackAChatService::recall_message(
     std::string_view chat_id,
     std::string_view target_message_id,
@@ -603,6 +656,8 @@ storage::StorageResult<storage::RecallEventRecord> TrackAChatService::recall_mes
   return storage::StorageResult<storage::RecallEventRecord>::success(std::move(rec));
 }
 
+// Updates a chat's signed encrypted announcement blob (requires active UpdateAnnouncement
+// permission on a non-archived Track A chat) and appends an audit event.
 storage::StorageStatus TrackAChatService::set_announcement(
     std::string_view chat_id,
     std::string_view actor_user_id,
@@ -637,6 +692,8 @@ storage::StorageStatus TrackAChatService::set_announcement(
   return st;
 }
 
+// Pins or unpins an active (non-recalled) Track A message.
+// Rejects archived chats and recalled messages (whose pin state is frozen on recall).
 storage::StorageStatus TrackAChatService::toggle_pin(
     std::string_view chat_id,
     std::string_view actor_user_id,
@@ -678,6 +735,7 @@ storage::StorageStatus TrackAChatService::toggle_pin(
   return st;
 }
 
+// Advances a member's per-chat `last_read_seq` cursor in persistent storage.
 storage::StorageStatus TrackAChatService::update_read_cursor(
     std::string_view chat_id,
     std::string_view principal_id,
@@ -691,6 +749,8 @@ storage::StorageStatus TrackAChatService::update_read_cursor(
   return store_.update_member_read_cursor(chat_id, principal_id, last_read_seq, now_ms);
 }
 
+// Adds or removes a UTF-8 emoji reaction (1..32 bytes) on an active Track A message.
+// Rejects archived chats and recalled messages (reactions are frozen once recalled).
 storage::StorageStatus TrackAChatService::toggle_reaction(std::string_view chat_id,
                                                           std::string_view message_id,
                                                           std::string_view principal_id,
@@ -734,6 +794,8 @@ storage::StorageStatus TrackAChatService::toggle_reaction(std::string_view chat_
   return store_.toggle_message_reaction(chat_id, message_id, principal_id, emoji, add, now_ms);
 }
 
+// Checks whether a principal may broadcast a live typing indicator in a Track A chat
+// (requires non-archived chat, active SendMessage permission, and not currently muted).
 storage::StorageStatus TrackAChatService::can_emit_typing(std::string_view chat_id,
                                                           std::string_view principal_id,
                                                           int64_t now_ms) {

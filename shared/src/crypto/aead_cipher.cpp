@@ -1,6 +1,14 @@
 /**
  * @file aead_cipher.cpp
  * @brief Implementation of XChaCha20-Poly1305 (libsodium) and AES-256-GCM (OpenSSL EVP) ciphers.
+ *
+ * Security & memory-safety invariants:
+ * - XChaCha20-Poly1305 uses 192-bit random nonces (`randombytes_buf`) and libsodium's
+ *   one-shot detached-tag-appended IETF construction (`ciphertext || tag(16)`).
+ * - AES-256-GCM uses an isolated RAII `EVP_CIPHER_CTX` per call and checks OpenSSL `int`
+ *   length ceilings before passing spans to EVP APIs.
+ * - On any decryption or tag-verification failure, candidate plaintext buffers are wiped
+ *   immediately via `SecureByteBuffer::wipe()` before returning `std::nullopt`.
  */
 
 #include "teleneko/shared/crypto/aead_cipher.hpp"
@@ -55,8 +63,10 @@ std::optional<std::vector<uint8_t>> XChaCha20Poly1305Cipher::encrypt(
     return std::nullopt;
   }
 
+  // Allocate exact output size: plaintext bytes + 16-byte Poly1305 authentication tag.
   std::vector<uint8_t> out(plaintext.size() + kTagBytes);
   unsigned long long out_len = 0;
+  // Pass nullptr (not dangling .data()) for empty spans to satisfy sanitizer/UBSan rules.
   const int rc = crypto_aead_xchacha20poly1305_ietf_encrypt(
       out.data(),
       &out_len,
@@ -98,10 +108,12 @@ std::optional<SecureByteBuffer> XChaCha20Poly1305Cipher::decrypt(
       nonce.data(),
       key.data());
   if (rc != 0) {
+    // Authentication failed: wipe any partial output before releasing the buffer.
     plaintext.wipe();
     return std::nullopt;
   }
   if (pt_len != plaintext.size()) {
+    // Defense-in-depth length check against unexpected libsodium truncation.
     plaintext.wipe();
     return std::nullopt;
   }
@@ -120,6 +132,7 @@ std::optional<std::vector<uint8_t>> Aes256GcmCipher::encrypt(
     std::span<const uint8_t> iv,
     std::span<const uint8_t> plaintext,
     std::span<const uint8_t> aad) {
+  // OpenSSL EVP APIs accept `int` lengths; reject inputs that would overflow signed 32-bit int.
   if (key.size() != kKeyBytes || iv.size() != kIvBytes ||
       plaintext.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
       aad.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {

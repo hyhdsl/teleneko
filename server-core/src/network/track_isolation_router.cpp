@@ -1,11 +1,39 @@
 /**
  * @file track_isolation_router.cpp
- * @brief Implementation of the central dual-track binary frame isolation router.
+ * @brief Central dual-track binary frame isolation router and Control-plane dispatcher.
  *
- * Validates track/message-type coherence on every incoming frame, enforces
- * Ed25519 device binding signatures for Track B session establishment, rejects
- * guest Track B attempts, and routes Track A chat/media operations exclusively to
- * persistent Track A services.
+ * Architectural role:
+ *   Routes every post-authentication binary frame received by `TlsFrameGateway` across
+ *   three isolated protocol tracks:
+ *     - Track B (`FrameTrack::TrackB`, `s_<uuidv7>`): RAM-only 1:1 secret sessions
+ *       handled exclusively by `RamOnlyFrameForwarder`.
+ *     - Track A (`FrameTrack::TrackA`, `c_<uuidv7>`): persistent auditable chats and
+ *       CAS media delegated to `dispatch_track_a()` (`track_a_frame_dispatch.cpp`).
+ *     - Control (`FrameTrack::Control`): identity directory, device revocation and
+ *       cross-endorsement, password/TOTP/GPG security management, profiles, RAM-only
+ *       presence, user blocks, same-account historical key relay, and heartbeats.
+ *
+ * Concurrency and locking:
+ *   Callbacks are configured once during server bootstrap before accepting sessions.
+ *   `dispatch()` holds no internal router locks; thread safety is provided by
+ *   `TrackAChatService`, `RamOnlyFrameForwarder`, `AuthenticationService`, and the
+ *   gateway's thread-safe push/presence callbacks.
+ *
+ * Security invariants:
+ *   - Track/opcode coherence (`is_msg_type_valid_for_track`) is checked first; any
+ *     mismatch triggers immediate disconnect (`TrackViolation`).
+ *   - Every `ControlError` response propagates the inbound `header.request_id` as
+ *     `correlation_id` so pipelined clients match errors to pending requests.
+ *   - Track B unconditionally rejects guests and unbound devices (`TrackBGuestForbidden`,
+ *     disconnect=true), enforces a +/-5 minute handshake freshness window on offers and
+ *     accepts, verifies active Ed25519 device signatures over canonical v2 preimages,
+ *     enforces DM/user-block policies, and never persists Track B payloads to disk/DB.
+ *   - Mutual user blocks suppress peer online status and `last_seen_ms` across device
+ *     directory lookups and batch presence queries.
+ *   - Online device revocation disconnects the revoked session and immediately rotates
+ *     `current_epoch` across all active chats with `TrackAEpochRotate` push fan-out.
+ *   - Historical key sync (`ControlSyncHistoricalKeys`) enforces a strict same-account
+ *     active-device boundary and relays the E2EE bundle blindly.
  */
 #include "teleneko/server/network/track_isolation_router.hpp"
 
@@ -60,6 +88,8 @@ void TrackIsolationRouter::set_control_device_push_callback(ControlDevicePushFn 
   control_device_push_fn_ = std::move(fn);
 }
 
+// Builds a serialized ControlError response frame. When `request_id` is non-zero,
+// populates `correlation_id` so async clients can match errors to the originating frame.
 RoutedFrameResponse TrackIsolationRouter::make_error(ProtocolErrorCode code,
                                                      std::string_view message,
                                                      bool disconnect,
@@ -81,6 +111,9 @@ RoutedFrameResponse TrackIsolationRouter::make_error(ProtocolErrorCode code,
   };
 }
 
+// Top-level post-authentication frame dispatcher. Enforces track/opcode coherence,
+// isolates Track B (RAM-only, registered devices only) from Track A (persistent),
+// and handles all Control-plane account, security, presence, and relay opcodes.
 RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrincipal& principal,
                                                    const BinaryFrameHeader& header,
                                                    std::span<const uint8_t> payload,
@@ -111,6 +144,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
 
     const track_b::DeviceEndpointKey sender{principal.principal_id, principal.device_id};
 
+    // Track B Offer: bind a fresh s_<uuidv7> 1:1 session in RAM after validating
+    // initiator identity, key/sig lengths, +/-5 min freshness window, Ed25519 device
+    // bind signature, and peer DM/block policy; then forward immediately to peer in RAM.
     if (header.msg_type == FrameMsgType::TrackBSessionOffer) {
       teleneko::proto::track_b::SessionBindOffer offer;
       if (!offer.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -170,6 +206,9 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
     }
 
+    // Track B Accept: validate peer identity, v2 transcript fields (both ephemeral X25519
+    // pubkeys and initiator IDs to bind the accept to a specific offer), +/-5 min freshness
+    // window, and peer Ed25519 device signature; then forward in RAM to the initiator.
     if (header.msg_type == FrameMsgType::TrackBSessionAccept) {
       teleneko::proto::track_b::SessionBindAccept accept;
       if (!accept.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -222,6 +261,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
     }
 
+    // Track B Double-Ratchet message: opaque RAM-only forwarding strictly between bound peers.
     if (header.msg_type == FrameMsgType::TrackBRatchetMessage) {
       teleneko::proto::track_b::RatchetMessageFrame msg;
       if (!msg.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -236,6 +276,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
     }
 
+    // Track B ephemeral media chunk: forwarded purely in RAM without touching Track A CAS.
     if (header.msg_type == FrameMsgType::TrackBEphemeralMediaChunk) {
       teleneko::proto::track_b::EphemeralMediaChunkFrame chunk;
       if (!chunk.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -250,6 +291,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
       return RoutedFrameResponse{FrameTrack::Control, FrameMsgType::ControlAck, {}, false, true};
     }
 
+    // Track B burn acknowledgment: RAM-only signal confirming peer burned an ephemeral item.
     if (header.msg_type == FrameMsgType::TrackBBurnAck) {
       teleneko::proto::track_b::BurnAckFrame ack;
       if (!ack.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
@@ -289,6 +331,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     if (!res.ok()) {
       return make_error(res.status.code, res.status.message);
     }
+    // Suppress online status and last_seen timestamps when either user blocked the other
+    // (the caller always sees their own devices accurately).
     const bool hide_presence =
         (res.value->user_id != principal.principal_id) &&
         track_a_.is_blocked_between(principal.principal_id, res.value->user_id);
@@ -377,6 +421,8 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     if (!st.ok()) {
       return make_error(st.code, st.message);
     }
+    // If the caller is revoking a different own device, disconnect it immediately;
+    // if revoking the current device, set `disconnect = true` so the Ack flushes before close.
     const bool revoking_self = (req.target_device_id() == principal.device_id);
     if (!revoking_self && device_disconnect_fn_) {
       device_disconnect_fn_(principal.principal_id, req.target_device_id());
@@ -549,6 +595,7 @@ RoutedFrameResponse TrackIsolationRouter::dispatch(const auth::AuthenticatedPrin
     for (const auto& uid : req.user_ids()) {
       auto* item = resp.add_items();
       item->set_user_id(uid);
+      // Report "offline" when blocked by either party to prevent presence side-channel leaks.
       const bool hide_presence =
           (uid != principal.principal_id) &&
           track_a_.is_blocked_between(principal.principal_id, uid);

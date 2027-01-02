@@ -1,8 +1,22 @@
 /**
  * @file cli_keys_ops_commands.cpp
- * @brief Administrative CLI handlers for `guest`, `restore`, `doctor`, and
- *        physically separated encrypted key backup (`keys export-encrypted` /
- *        `keys import-encrypted`, `TKB1` Argon2id + XChaCha20-Poly1305).
+ * @brief Administrative CLI handlers for `guest` lease management, verified
+ *        `restore`, offline `doctor` diagnostics, and physically separated
+ *        encrypted key backups (`keys export-encrypted` / `keys import-encrypted`).
+ *
+ * Security & operational architecture:
+ * - **Physical separation of data backups vs key backups**:
+ *   `teleneko backup` / `teleneko restore` handle ONLY SQLite Track A DB and
+ *   CAS media blobs (manifest enforces `contains_keys == false` and exact
+ *   SHA-256 verification of every listed file while rejecting stray files).
+ *   Server secrets (`totp_kek.key`, `checkpoint_ed25519.key`) are exported and
+ *   restored independently via `TKB1` containers protected by Argon2id13 +
+ *   XChaCha20-Poly1305 AEAD, written atomically with `0600` permissions, and
+ *   wiped from memory (`SecureByteBuffer::wipe()` / `sodium_memzero()`) immediately
+ *   after use.
+ * - **Guest lease revocation**: `guest revoke` updates Track A storage, logs
+ *   `CLI_GUEST_REVOKED`, and optionally calls `notify_control_plane_invalidate_session()`
+ *   (`BD-1`) to drop live guest sessions immediately.
  */
 
 #include "cli_admin_commands.hpp"
@@ -35,17 +49,27 @@ using shared::crypto::SecureByteBuffer;
 using shared::identity::EntityPrefix;
 using shared::identity::PrefixedUuidV7;
 
+// TKB1 binary container header layout (61 bytes total, authenticated as AEAD AAD):
+//   [0..3]   magic     = "TKB1"
+//   [4]      version   = 1
+//   [5..20]  salt      = 16-byte random Argon2id salt
+//   [21..28] opslimit  = uint64_t little-endian Argon2id opslimit
+//   [29..36] memlimit  = uint64_t little-endian Argon2id memlimit (bytes)
+//   [37..60] nonce     = 24-byte random XChaCha20-Poly1305 nonce
+// Followed by AEAD ciphertext + 16-byte Poly1305 authentication tag.
 constexpr std::array<uint8_t, 4> kKeyBackupMagic{'T', 'K', 'B', '1'};
 constexpr uint8_t kKeyBackupVersion = 1;
 constexpr size_t kKeyBackupHeaderBytes =
     4 + 1 + crypto_pwhash_SALTBYTES + 8 + 8 + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
 
+/** @brief Encodes a 64-bit unsigned integer in little-endian byte order. */
 void write_u64_le(uint8_t* dst, uint64_t v) noexcept {
   for (size_t i = 0; i < 8; ++i) {
     dst[i] = static_cast<uint8_t>((v >> (i * 8U)) & 0xFFU);
   }
 }
 
+/** @brief Decodes a 64-bit unsigned integer from little-endian byte order. */
 uint64_t read_u64_le(const uint8_t* src) noexcept {
   uint64_t v = 0;
   for (size_t i = 0; i < 8; ++i) {
@@ -54,6 +78,14 @@ uint64_t read_u64_le(const uint8_t* src) noexcept {
   return v;
 }
 
+/**
+ * @brief Recomputes the domain-separated SHA-256 manifest digest matching
+ *        `run_cmd_backup()` (`"teleneko.v1.backup.manifest"`).
+ *
+ * Binds `schema_version`, `created_at_ms`, `db_file`, `contains_keys`, and the
+ * ordered `(rel_path, size_bytes, sha256)` tuple list so any manifest edit or
+ * file substitution causes verification failure during `restore`.
+ */
 std::string compute_backup_manifest_digest(uint32_t schema_version,
                                            int64_t created_at_ms,
                                            std::string_view db_file,
@@ -73,6 +105,10 @@ std::string compute_backup_manifest_digest(uint32_t schema_version,
   return bytes_to_hex(shared::crypto::sha256_digest(ser.span()));
 }
 
+/**
+ * @brief Rejects absolute paths or `..` traversal components in untrusted
+ *        backup manifest file entries before joining with `input_dir` or `media_root`.
+ */
 bool is_safe_relative_backup_path(const std::string& rel) {
   if (rel.empty() || rel[0] == '/' || rel[0] == '\\') return false;
   if (rel.find("..") != std::string::npos) return false;
@@ -84,6 +120,10 @@ bool is_safe_relative_backup_path(const std::string& rel) {
   return true;
 }
 
+/**
+ * @brief Returns `true` iff @p path exists and grants zero group/other bits
+ *        (`(mode & 0077) == 0`, i.e., `0600` or stricter).
+ */
 bool is_file_mode_owner_only(const std::filesystem::path& path, unsigned* mode_out = nullptr) {
   struct stat st{};
   if (::stat(path.c_str(), &st) != 0) {
@@ -172,6 +212,7 @@ CliExitCode run_cmd_guest_revoke(const GuestRevokeOptions& opts,
   (void)audit_recorder.record_audit_event(
       opts.operator_id, "cli", "CLI_GUEST_REVOKED", std::nullopt, opts.guest_id, "{}", now);
 
+  // BD-1 online invalidation: immediately disconnect live sessions for this guest if daemon URL is configured.
   size_t invalidated_sessions = 0;
   if (!opts.conn.control_url.empty()) {
     std::string ctrl_err;
@@ -266,6 +307,7 @@ CliExitCode run_cmd_restore(const RestoreOptions& opts,
     return CliExitCode::PolicyOrTrackViolation;
   }
 
+  // Enforce physical separation: data backups must never carry key material.
   if (manifest["contains_keys"].get<bool>()) {
     err << style.err_tag() << "refusing to restore backup marked as containing key material\n";
     return CliExitCode::PolicyOrTrackViolation;
@@ -301,6 +343,7 @@ CliExitCode run_cmd_restore(const RestoreOptions& opts,
     expected_map.emplace(rel, std::make_pair(sz, sha));
   }
 
+  // Recompute the canonical manifest SHA-256 digest before touching any destination files.
   const std::string recomputed_manifest_sha = compute_backup_manifest_digest(
       schema_version, created_at_ms, db_file, false, manifest_files);
   if (recomputed_manifest_sha != declared_manifest_sha) {
@@ -341,7 +384,8 @@ CliExitCode run_cmd_restore(const RestoreOptions& opts,
     }
   }
 
-  // Atomically restore SQLite database file (copy -> fsync -> remove stale WAL/SHM -> rename).
+  // Atomically restore SQLite database file (stage temp -> remove stale WAL/SHM -> rename)
+  // so no pre-restore WAL tail can replay over the restored snapshot.
   if (opts.conn.sqlite_db_path.has_parent_path()) {
     std::filesystem::create_directories(opts.conn.sqlite_db_path.parent_path(), ec);
   }
@@ -518,6 +562,8 @@ CliExitCode run_cmd_keys_export_encrypted(const KeysExportEncryptedOptions& opts
     return CliExitCode::RuntimeError;
   }
 
+  // Validate and stage raw key material into an ephemeral JSON envelope, wiping
+  // each `SecureByteBuffer` immediately after hex encoding.
   nlohmann::json keys_obj = nlohmann::json::object();
   std::vector<std::string> exported_names;
   if (!opts.totp_kek_file.empty()) {
@@ -549,12 +595,15 @@ CliExitCode run_cmd_keys_export_encrypted(const KeysExportEncryptedOptions& opts
       {"keys", std::move(keys_obj)},
   }.dump();
 
+  // Explicitly zeroize heap string buffers containing serialized key hex via libsodium.
   auto wipe_string = [](std::string& s) {
     if (!s.empty()) sodium_memzero(s.data(), s.size());
     s.clear();
   };
 
   // Build authenticated header: magic(4) | version(1) | salt(16) | opslimit(8) | memlimit(8) | nonce(24).
+  // The full 61-byte header is passed as AEAD Additional Authenticated Data (AAD)
+  // so KDF parameters, version, and salt are integrity-protected by Poly1305.
   std::array<uint8_t, kKeyBackupHeaderBytes> header{};
   std::copy(kKeyBackupMagic.begin(), kKeyBackupMagic.end(), header.begin());
   header[4] = kKeyBackupVersion;
@@ -569,6 +618,7 @@ CliExitCode run_cmd_keys_export_encrypted(const KeysExportEncryptedOptions& opts
   uint8_t* nonce_ptr = header.data() + 5 + crypto_pwhash_SALTBYTES + 16;
   randombytes_buf(nonce_ptr, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
 
+  // Derive 32-byte XChaCha20-Poly1305 key from passphrase + random salt using Argon2id v1.3.
   SecureByteBuffer derived_key(crypto_aead_xchacha20poly1305_ietf_KEYBYTES);
   if (crypto_pwhash(derived_key.data(), derived_key.size(), opts.passphrase.data(),
                     opts.passphrase.size(), salt_ptr, opslimit, static_cast<size_t>(memlimit),
@@ -582,6 +632,7 @@ CliExitCode run_cmd_keys_export_encrypted(const KeysExportEncryptedOptions& opts
       kKeyBackupHeaderBytes + plaintext_json.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
   std::copy(header.begin(), header.end(), container.begin());
 
+  // Encrypt & authenticate JSON bundle, then immediately wipe derived key and plaintext from RAM.
   unsigned long long clen = 0;
   const int enc_rc = crypto_aead_xchacha20poly1305_ietf_encrypt(
       container.data() + kKeyBackupHeaderBytes, &clen,
@@ -595,6 +646,7 @@ CliExitCode run_cmd_keys_export_encrypted(const KeysExportEncryptedOptions& opts
   }
   container.resize(kKeyBackupHeaderBytes + static_cast<size_t>(clen));
 
+  // Persist container atomically with mode 0600 (`fsync` + `rename`).
   std::string write_err;
   if (!write_bytes_atomic_0600(opts.out_file, container, &write_err)) {
     err << style.err_tag() << write_err << "\n";
@@ -675,6 +727,8 @@ CliExitCode run_cmd_keys_import_encrypted(const KeysImportEncryptedOptions& opts
     return CliExitCode::RuntimeError;
   }
 
+  // Verify Poly1305 authentication tag over ciphertext + 61-byte header AAD,
+  // wiping both derived key and raw plaintext buffer immediately after JSON parse.
   const size_t cipher_len = container.size() - kKeyBackupHeaderBytes;
   SecureByteBuffer plaintext(cipher_len - crypto_aead_xchacha20poly1305_ietf_ABYTES);
   unsigned long long plen = 0;
@@ -698,6 +752,7 @@ CliExitCode run_cmd_keys_import_encrypted(const KeysImportEncryptedOptions& opts
     return CliExitCode::PolicyOrTrackViolation;
   }
 
+  // Guard against accidental clobbering of active server keys unless `--overwrite` is explicit.
   const auto& keys_obj = doc["keys"];
   if (!opts.totp_kek_out.empty() && !opts.overwrite && std::filesystem::exists(opts.totp_kek_out)) {
     err << style.err_tag() << "refusing to overwrite existing TOTP KEK file (pass --overwrite): "
@@ -712,6 +767,8 @@ CliExitCode run_cmd_keys_import_encrypted(const KeysImportEncryptedOptions& opts
     return CliExitCode::RuntimeError;
   }
 
+  // Validate exact decoded key length (32B TOTP KEK, 64B Ed25519 checkpoint key),
+  // write atomically with `0600`, and zeroize temporary hex string buffers.
   std::vector<std::string> restored_names;
   if (!opts.totp_kek_out.empty()) {
     if (!keys_obj.contains("totp_kek") || !keys_obj["totp_kek"].is_string()) {

@@ -1,3 +1,19 @@
+// =============================================================================
+// track_b_frames.proto — Track B Volatile 1-to-1 Double-Ratchet Wire Payloads
+// =============================================================================
+// Defines all Track B (FrameTrack::kTrackB, 0x02) wire messages for strict
+// 1-to-1, registered-users-only, device-bound, online-only, RAM-only
+// Double Ratchet sessions with optional burn-after-read timers.
+//
+// Track isolation & zero-persistence invariants:
+// - Server NEVER persists any Track B payload, ratchet state, ephemeral media
+//   chunk, or session metadata to SQLite/MySQL, CAS storage, or audit logs.
+// - Guests (g_<uuidv7>) are strictly forbidden from Track B.
+// - Both endpoints must be online simultaneously; disconnect or server
+//   shutdown immediately destroys the in-RAM relay session and zeros key state.
+// - No audit key wrap (TAK_pub) exists on Track B.
+// =============================================================================
+
 syntax = "proto3";
 
 package teleneko.proto.track_b;
@@ -5,46 +21,52 @@ package teleneko.proto.track_b;
 // Strict 1-to-1, registered-users-only, device-bound, online-only, RAM-only frames.
 // Server never persists any Track B payload or metadata to disk or database.
 
+// Initiator's signed handshake offer binding two specific enrolled devices
+// into a volatile Track B session identified by session_id.
 message SessionBindOffer {
   string session_id = 1;         // s_<uuidv7>
   string initiator_user_id = 2;  // u_<uuidv7>
   string initiator_device_id = 3;// d_<uuidv7>
   string peer_user_id = 4;       // u_<uuidv7>
   string peer_device_id = 5;     // d_<uuidv7>
-  bytes ephemeral_x25519_pub = 6;// 32 bytes
-  int64 created_at_ms = 7;
+  bytes ephemeral_x25519_pub = 6;// 32 bytes X25519 ephemeral ratchet seed public key
+  int64 created_at_ms = 7;       // Initiator UTC epoch ms bound in bind_sig
   bytes bind_sig = 8;            // Ed25519 over Canonical("teleneko.v1.track_b.bind", ...)
 }
 
+// Peer's signed handshake acceptance completing mutual X25519 + Ed25519 transcript binding.
 message SessionBindAccept {
   string session_id = 1;         // s_<uuidv7>
   string peer_user_id = 2;       // u_<uuidv7>
   string peer_device_id = 3;     // d_<uuidv7>
-  bytes ephemeral_x25519_pub = 4;// 32 bytes
-  int64 accepted_at_ms = 5;
+  bytes ephemeral_x25519_pub = 4;// 32 bytes peer X25519 ephemeral public key
+  int64 accepted_at_ms = 5;      // Peer UTC epoch ms bound in bind_sig
   bytes bind_sig = 6;            // Ed25519 over Canonical("teleneko.v2.track_b.bind.accept", full transcript)
   string initiator_user_id = 7;  // u_<uuidv7> (bound in v2 transcript signature)
   string initiator_device_id = 8;// d_<uuidv7> (bound in v2 transcript signature)
   bytes initiator_ephemeral_x25519_pub = 9; // 32 bytes initiator ephemeral pubkey (anti-MitM transcript binding)
 }
 
+// Double-Ratchet encrypted 1-to-1 message frame carrying canonical
+// MessageContentPayload plaintext inside ciphertext.
 message RatchetMessageFrame {
   string session_id = 1;         // s_<uuidv7>
-  bytes ratchet_dh_pub = 2;      // 32 bytes X25519
-  uint32 prev_chain_len = 3;
-  uint32 msg_num = 4;
-  bytes nonce = 5;               // 24 bytes XChaCha20-Poly1305
-  bytes ciphertext = 6;
+  bytes ratchet_dh_pub = 2;      // 32 bytes X25519 sender DH ratchet public key
+  uint32 prev_chain_len = 3;     // Length of sender's previous sending chain (PN)
+  uint32 msg_num = 4;            // Message index within current sending chain (N)
+  bytes nonce = 5;               // 24 bytes XChaCha20-Poly1305 AEAD nonce
+  bytes ciphertext = 6;          // XChaCha20-Poly1305 ciphertext + 16-byte Poly1305 tag
   uint32 burn_after_read_sec = 7;// Client-enforced volatile TTL after read (authenticated in AEAD AAD)
 }
 
+// RAM-only chunked ephemeral media relay frame for Track B (never touches CAS/disk).
 message EphemeralMediaChunkFrame {
   string session_id = 1;         // s_<uuidv7>
-  string stream_id = 2;
-  uint32 chunk_index = 3;
-  bool is_final_chunk = 4;
-  bytes nonce = 5;
-  bytes ciphertext = 6;
+  string stream_id = 2;          // Ephemeral per-transfer stream identifier
+  uint32 chunk_index = 3;        // Zero-based monotonic chunk index (0 carries key_envelope)
+  bool is_final_chunk = 4;       // True on the terminating chunk of stream_id
+  bytes nonce = 5;               // 24 bytes XChaCha20-Poly1305 nonce for this chunk
+  bytes ciphertext = 6;          // Encrypted chunk payload authenticated with session_id/stream_id/chunk_index/TTL
   uint32 burn_after_read_sec = 7;// Authenticated volatile TTL for this ephemeral media stream
   RatchetMessageFrame key_envelope = 8; // Chunk 0 carries Double-Ratchet-encrypted 32-byte per-stream media key
 }
@@ -52,12 +74,12 @@ message EphemeralMediaChunkFrame {
 // Read-and-burn acknowledgement relayed in RAM only between bound Track B devices.
 message BurnAckFrame {
   string session_id = 1;         // s_<uuidv7>
-  uint32 msg_num = 2;
-  int64 burned_at_ms = 3;
+  uint32 msg_num = 2;            // Ratchet message number acknowledged as read/burned
+  int64 burned_at_ms = 3;        // Peer-observed UTC epoch ms when volatile wipe occurred
 }
 
 // Broadcast by server on graceful shutdown so clients immediately zero Track B RAM state.
 message ShutdownWipeBroadcast {
-  int64 server_time_ms = 1;
-  string reason = 2;
+  int64 server_time_ms = 1;      // Server UTC epoch ms at shutdown initiation
+  string reason = 2;             // Human-readable shutdown reason
 }

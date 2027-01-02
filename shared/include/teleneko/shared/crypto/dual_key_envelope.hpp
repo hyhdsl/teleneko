@@ -20,6 +20,9 @@
  *
  * Security invariant: All auditor private keys (`TAK_priv`) are held strictly offline outside the
  * live server process; normal server nodes can never decrypt Track A payloads.
+ *
+ * @note Thread-safety: All free functions in this header are stateless and thread-safe;
+ *       ephemeral keys, DEKs, and XOR shares are scrubbed via SecureByteBuffer on scope exit.
  */
 
 #pragma once
@@ -53,12 +56,14 @@ enum class AuditPolicyMode : uint8_t {
 
 /**
  * @brief Converts an @ref AuditPolicyMode to its canonical lowercase wire/config string.
+ * @param mode Audit policy mode enumerator.
  * @return `"single"`, `"any_of_n"`, or `"all_of_n"`.
  */
 std::string_view audit_policy_mode_to_string(AuditPolicyMode mode) noexcept;
 
 /**
  * @brief Parses a case-insensitive policy mode string (`"single"`, `"any_of_n"`, `"all_of_n"`).
+ * @param value Wire or configuration policy mode string.
  * @return Parsed @ref AuditPolicyMode, or `std::nullopt` on unrecognized input.
  */
 std::optional<AuditPolicyMode> parse_audit_policy_mode(std::string_view value) noexcept;

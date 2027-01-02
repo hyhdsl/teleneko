@@ -1,6 +1,22 @@
 /**
  * @file cli_chat_commands.cpp
- * @brief Administrative CLI handlers for the Track A chat command tree (rejects Track B s_*).
+ * @brief Administrative CLI handlers for the Track A `chat` command tree.
+ *
+ * Key invariants enforced across all handlers:
+ * - **Track A/B isolation**: Every chat-scoped handler calls
+ *   `reject_if_not_track_a_chat()`, returning `CliExitCode::PolicyOrTrackViolation`
+ *   for any RAM-only Track B session ID (`s_<uuidv7>`).
+ * - **Single-Owner guard**: `chat set-role` delegates to `TrackAChatService`,
+ *   which forbids creating a second Owner; ownership transitions must use atomic
+ *   `chat transfer-owner`.
+ * - **L2 per-chat policy ceilings**: `chat policy set` validates all overrides
+ *   against global L1 `server_policies` bounds inside `TrackAChatService`.
+ * - **Soft-archive vs hard-purge**: `chat archive`/`unarchive` are Owner-only
+ *   soft-freezes that preserve all history and CAS blobs (and are skipped by
+ *   `teleneko prune`). `chat purge` is a CLI-only, double-confirmed
+ *   (`--confirm-chat-id == --chat-id`) irreversible physical destruction that
+ *   deletes dependent rows in FK-safe order and loops CAS GC until zero
+ *   unreferenced blobs remain.
  */
 
 #include "cli_admin_commands.hpp"
@@ -28,6 +44,7 @@ using shared::identity::PrefixedUuidV7;
 using shared::identity::default_permission_mask;
 using shared::identity::role_to_string;
 
+/** @brief Returns `true` if @p id is a Track B ephemeral session identifier (`s_<uuidv7>`). */
 bool is_track_b_id(std::string_view id) {
   return id.rfind("s_", 0) == 0 ||
          PrefixedUuidV7::parse_expecting(id, EntityPrefix::SecretB).has_value();
@@ -361,6 +378,8 @@ CliExitCode run_cmd_chat_set_role(const ChatSetRoleOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Delegate to TrackAChatService to enforce ManageRoles RBAC, privilege hierarchy,
+  // and the single-Owner invariant (rejecting attempts to assign a second Owner).
   server::track_a::TrackAChatService svc(*store, Ed25519KeyPair::generate());
   const auto res = svc.set_member_role(
       opts.chat_id, opts.actor_user_id, opts.target_principal_id, *role, current_utc_ms());
@@ -556,6 +575,7 @@ CliExitCode run_cmd_chat_mute_member(const ChatMuteMemberOptions& opts,
     err << style.err_tag() << "--actor and --target are required\n";
     return CliExitCode::InvalidArguments;
   }
+  // Enforce mutually exclusive mute modes: relative duration, absolute expiry, or unmute.
   const int mode_count = (opts.unmute ? 1 : 0) + (opts.duration_sec.has_value() ? 1 : 0) +
                          (opts.until_ms.has_value() ? 1 : 0);
   if (mode_count != 1) {
@@ -650,6 +670,7 @@ CliExitCode run_cmd_chat_set_slow_mode(const ChatSetSlowModeOptions& opts,
 
 namespace {
 
+/** @brief Serializes a unified L2 `ChatPolicyRecord` to JSON (`null` represents L1 inheritance). */
 nlohmann::json chat_policy_to_json(std::string_view chat_id,
                                    const server::storage::ChatPolicyRecord& p) {
   nlohmann::json j = {
@@ -677,6 +698,7 @@ nlohmann::json chat_policy_to_json(std::string_view chat_id,
   return j;
 }
 
+/** @brief Formats a unified L2 `ChatPolicyRecord` as human-readable `key: value` lines. */
 void print_chat_policy_text(std::ostream& out,
                             std::string_view chat_id,
                             const server::storage::ChatPolicyRecord& p) {
@@ -747,6 +769,8 @@ CliExitCode run_cmd_chat_policy_set(const ChatPolicySetOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Enforce Admin/Owner RBAC and L1 tenant ceilings (retention <= L1 max,
+  // mention_all <= L1 cap, guest allow requires L1 guest_enabled, extra_json <= 4 KiB).
   server::track_a::TrackAChatService svc(*store, Ed25519KeyPair::generate());
   const auto res = svc.update_chat_policy(
       opts.chat_id, opts.actor_user_id, opts.patch, current_utc_ms());
@@ -783,6 +807,8 @@ CliExitCode run_cmd_chat_archive(const ChatArchiveOptions& opts,
     err << style.err_tag() << open_err << "\n";
     return CliExitCode::RuntimeError;
   }
+  // Soft-archive freezes message writes and protects the chat from routine `prune`,
+  // without deleting messages or CAS blobs; Owner-only RBAC is enforced in TrackAChatService.
   server::track_a::TrackAChatService svc(*store, Ed25519KeyPair::generate());
   const int64_t now_ms = current_utc_ms();
   const auto st = opts.archive ? svc.archive_chat(opts.chat_id, opts.actor_user_id, now_ms)
@@ -814,6 +840,7 @@ CliExitCode run_cmd_chat_purge(const ChatPurgeOptions& opts,
   if (auto rc = reject_if_not_track_a_chat(opts.chat_id, style, err); rc != CliExitCode::Ok) {
     return rc;
   }
+  // Require explicit double-confirmation matching the exact chat_id before physical destruction.
   if (opts.confirm_chat_id != opts.chat_id) {
     err << style.err_tag()
         << "hard purge requires --confirm-chat-id to exactly match --chat-id\n";
@@ -826,13 +853,16 @@ CliExitCode run_cmd_chat_purge(const ChatPurgeOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Atomically delete the chat and all dependent rows in FK-safe order (messages,
+  // retained envelopes, epoch keys, memberships, media refs, then chats row).
   const int64_t now_ms = current_utc_ms();
   if (auto st = store->purge_chat_hard_atomic(opts.chat_id); !st.ok()) {
     err << style.err_tag() << "hard purge failed: " << st.message << "\n";
     return CliExitCode::RuntimeError;
   }
 
-  // Loop CAS GC until zero newly unreferenced blobs remain on disk (ST-8).
+  // Drain CAS garbage collection in batches of 256 until zero unreferenced blobs
+  // remain on disk (blobs still referenced by other chats remain untouched).
   server::track_a::CasMediaStorage cas(opts.media_root, *store);
   uint64_t total_reclaimed = 0;
   while (true) {

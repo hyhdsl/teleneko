@@ -2,12 +2,33 @@
  * @file sqlite_track_a_store.cpp
  * @brief Thread-safe SQLite3 implementation of `ITrackAStore` (WAL mode, `foreign_keys = ON`).
  *
- * Uses `std::mutex` serialization plus explicit `BEGIN IMMEDIATE` / `COMMIT` /
- * `ROLLBACK` transactions to guarantee atomicity for per-chat monotonic `chat_seq`
- * allocation, recall-to-retained ciphertext isolation (`messages_retained`),
- * retention pruning, and reference-counted CAS media garbage collection.
+ * Architecture & Dialect Model:
+ * - Single embedded SQLite3 connection opened with `SQLITE_OPEN_FULLMUTEX` and guarded by
+ *   `std::mutex mutex_` for deterministic host-level serialization across worker threads.
+ * - Configured on open with `PRAGMA foreign_keys = ON`, `journal_mode = WAL`,
+ *   `synchronous = NORMAL`, `temp_store = MEMORY`, a 32 MiB page cache (`-32000`),
+ *   a 64 MiB WAL size cap (`journal_size_limit`), and a 5-second `busy_timeout`.
+ * - Every prepared `sqlite3_stmt` is wrapped in the local `StmtGuard` RAII helper so
+ *   statement handles are finalized on every early-return and error path.
+ * - All multi-statement mutations use explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`
+ *   transactions so writer locks are acquired upfront, guaranteeing atomicity for:
+ *   per-chat monotonic `chat_seq` allocation, inline `MerkleHashTree::compute_leaf_hash`
+ *   binding, five-step recall-to-retained ciphertext isolation (`messages_retained`),
+ *   policy + `audit_key_history` archival, retention pruning, ownership transfer,
+ *   atomic quota/invite consumption, and reference-counted CAS media garbage collection.
+ * - Dialect parity: implements all 22 Track A schema tables (`schema_migrations`,
+ *   `server_policies`, `audit_key_history`, `users`, `devices`, `guest_leases`, `chats`,
+ *   `chat_members`, `messages`, `mention_all_daily_usage`, `recall_events`,
+ *   `messages_retained`, `pinned_messages`, `merkle_checkpoints`, `media_blobs`,
+ *   `chat_media_refs`, `audit_logs`, `invite_tokens`, `message_reactions`, `user_blocks`,
+ *   `user_gpg_keys`, `checkpoint_key_rotations`) with semantic parity to `MysqlTrackAStore`.
+ * - Status invariants: every repository method returns a `[[nodiscard]]` `StorageStatus`
+ *   or `StorageResult<T>` mapping constraint misses and authorization failures to typed
+ *   `ProtocolErrorCode` values (`NotFound`, `Forbidden`, `TotpInvalid`, `RateLimited`,
+ *   `RetentionExpiredGone`, `GuestLeaseExpired`, `InvalidIdentifier`, `InvalidSignature`).
  *
- * @security Track B (`s_<uuidv7>`) is structurally absent from every table and query.
+ * @security Track B ephemeral sessions (`s_<uuidv7>`) have zero database tables and are
+ *           structurally absent from every schema definition and SQL predicate.
  */
 #include "teleneko/server/storage/sqlite/sqlite_track_a_store.hpp"
 
@@ -29,6 +50,10 @@ using shared::identity::ChatRole;
 using shared::identity::role_to_string;
 using shared::protocol::ProtocolErrorCode;
 
+// ============================================================================
+// Internal SQLite3 Statement, Binding, and Serialization Helpers
+// ============================================================================
+
 // RAII wrapper guaranteeing sqlite3_finalize() on all return paths.
 struct StmtGuard {
   sqlite3_stmt* stmt = nullptr;
@@ -39,7 +64,7 @@ struct StmtGuard {
   }
 };
 
-// Extracts a UTF-8 string column from the current SQLite row (empty if NULL).
+// Extracts a binary-safe UTF-8 string column from the current SQLite row (empty if NULL).
 std::string col_text(sqlite3_stmt* s, int col) {
   const auto* ptr = sqlite3_column_text(s, col);
   if (ptr == nullptr) return {};
@@ -47,6 +72,7 @@ std::string col_text(sqlite3_stmt* s, int col) {
                      static_cast<size_t>(sqlite3_column_bytes(s, col)));
 }
 
+// Extracts a variable-length BLOB column into a byte vector (empty if NULL or 0 bytes).
 std::vector<uint8_t> col_blob(sqlite3_stmt* s, int col) {
   const auto* ptr = static_cast<const uint8_t*>(sqlite3_column_blob(s, col));
   const int len = sqlite3_column_bytes(s, col);
@@ -54,6 +80,8 @@ std::vector<uint8_t> col_blob(sqlite3_stmt* s, int col) {
   return std::vector<uint8_t>(ptr, ptr + len);
 }
 
+// Extracts a fixed-size BLOB (e.g., 32-byte key/hash or 64-byte Ed25519 signature),
+// zero-filling any trailing bytes if the stored value is shorter or NULL.
 template <size_t N>
 std::array<uint8_t, N> col_fixed_blob(sqlite3_stmt* s, int col) {
   std::array<uint8_t, N> out{};
@@ -65,12 +93,15 @@ std::array<uint8_t, N> col_fixed_blob(sqlite3_stmt* s, int col) {
   return out;
 }
 
+// Binds a non-NULL UTF-8 string view; SQLite treats nullptr as SQL NULL even when
+// byte length is 0, so empty string_views explicitly pass "" to satisfy NOT NULL columns.
 void bind_text(sqlite3_stmt* s, int idx, std::string_view v) {
   // SQLite binds NULL when ptr == nullptr even if len == 0; pass "" for empty views so NOT NULL holds.
   sqlite3_bind_text(s, idx, v.empty() ? "" : v.data(), static_cast<int>(v.size()),
                     SQLITE_TRANSIENT);
 }
 
+// Binds a non-NULL BLOB payload; zero-length spans bind an empty BLOB ("", 0) rather than SQL NULL.
 void bind_blob(sqlite3_stmt* s, int idx, const uint8_t* ptr, size_t len) {
   if (ptr == nullptr || len == 0) {
     sqlite3_bind_blob(s, idx, "", 0, SQLITE_STATIC);
@@ -79,6 +110,7 @@ void bind_blob(sqlite3_stmt* s, int idx, const uint8_t* ptr, size_t len) {
   }
 }
 
+// Maps persisted lowercase chat role strings back to ChatRole (defaults to least-privileged Guest).
 ChatRole parse_role(std::string_view s) {
   if (s == "owner") return ChatRole::Owner;
   if (s == "admin") return ChatRole::Admin;
@@ -87,6 +119,7 @@ ChatRole parse_role(std::string_view s) {
   return ChatRole::Guest;
 }
 
+// Encodes a 32-byte public key or digest into a 64-character lowercase hex string.
 std::string encode_hex_32(const std::array<uint8_t, 32>& bytes) {
   static constexpr char kHex[] = "0123456789abcdef";
   std::string out;
@@ -98,6 +131,7 @@ std::string encode_hex_32(const std::array<uint8_t, 32>& bytes) {
   return out;
 }
 
+// Decodes a 64-character hex string into 32 raw bytes; returns false on length or character errors.
 bool decode_hex_32(std::string_view hex, std::array<uint8_t, 32>* out) {
   if (hex.size() != 64) return false;
   auto nibble = [](char c) -> int {
@@ -115,6 +149,7 @@ bool decode_hex_32(std::string_view hex, std::array<uint8_t, 32>* out) {
   return true;
 }
 
+// Serializes the multi-auditor TAK key roster into JSON for server_policies / audit_key_history.
 std::string serialize_auditors_json(
     const std::vector<shared::crypto::AuditorPublicKey>& auditors) {
   nlohmann::json arr = nlohmann::json::array();
@@ -124,6 +159,7 @@ std::string serialize_auditors_json(
   return arr.dump();
 }
 
+// Fault-tolerant parser for stored auditor rosters; skips malformed entries instead of throwing.
 std::vector<shared::crypto::AuditorPublicKey> deserialize_auditors_json(std::string_view raw) {
   std::vector<shared::crypto::AuditorPublicKey> out;
   if (raw.empty()) return out;
@@ -146,6 +182,10 @@ std::vector<shared::crypto::AuditorPublicKey> deserialize_auditors_json(std::str
 }
 
 }  // namespace
+
+// ============================================================================
+// Connection Lifecycle & Schema Migrations
+// ============================================================================
 
 SqliteTrackAStore::SqliteTrackAStore(const std::string& db_path) {
   // Open with FULLMUTEX for defensive thread safety alongside mutex_, then enable
@@ -171,6 +211,7 @@ SqliteTrackAStore::SqliteTrackAStore(const std::string& db_path) {
       "PRAGMA busy_timeout = 5000;");
 }
 
+// Runs PRAGMA optimize to refresh planner statistics before closing the SQLite handle.
 SqliteTrackAStore::~SqliteTrackAStore() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (db_ != nullptr) {
@@ -180,6 +221,7 @@ SqliteTrackAStore::~SqliteTrackAStore() {
   }
 }
 
+// Executes a raw SQL script or transaction control statement; caller MUST hold mutex_.
 StorageStatus SqliteTrackAStore::exec_sql_unlocked(std::string_view sql) {
   if (db_ == nullptr) {
     return StorageStatus::error(ProtocolErrorCode::InternalError, "SQLite DB not open");
@@ -194,11 +236,14 @@ StorageStatus SqliteTrackAStore::exec_sql_unlocked(std::string_view sql) {
   return StorageStatus::success();
 }
 
+// Applies an unversioned DDL/DML migration script under mutex_ serialization.
 StorageStatus SqliteTrackAStore::apply_migrations(std::string_view migration_sql) {
   std::lock_guard<std::mutex> lock(mutex_);
   return exec_sql_unlocked(migration_sql);
 }
 
+// Idempotently applies a named schema migration and verifies its SHA-256 digest against
+// schema_migrations; rejects tampered or drifted scripts with InvalidSignature.
 StorageStatus SqliteTrackAStore::apply_versioned_migration(std::string_view version,
                                                            std::string_view migration_sql,
                                                            int64_t applied_at_ms) {
@@ -258,6 +303,11 @@ StorageStatus SqliteTrackAStore::apply_versioned_migration(std::string_view vers
   return StorageStatus::success();
 }
 
+// ============================================================================
+// Server Policy & Audit Key History
+// ============================================================================
+
+// Reads the singleton server policy row (policy_id = 1); returns NotFound if uninitialized.
 StorageResult<ServerPolicyRecord> SqliteTrackAStore::get_policy() {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -290,6 +340,8 @@ StorageResult<ServerPolicyRecord> SqliteTrackAStore::get_policy() {
   return StorageResult<ServerPolicyRecord>::success(std::move(rec));
 }
 
+// Atomically upserts singleton server_policies (policy_id = 1), retires prior active
+// audit_key_history versions, and archives the active TAK roster snapshot in one transaction.
 StorageStatus SqliteTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
@@ -383,6 +435,7 @@ StorageStatus SqliteTrackAStore::upsert_policy(const ServerPolicyRecord& p) {
   return StorageStatus::success();
 }
 
+// Upserts an explicit audit key version snapshot into audit_key_history for offline audit replay.
 StorageStatus SqliteTrackAStore::record_audit_key_history(const AuditKeyHistoryRecord& rec) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -412,6 +465,7 @@ StorageStatus SqliteTrackAStore::record_audit_key_history(const AuditKeyHistoryR
   return StorageStatus::success();
 }
 
+// Looks up a historical TAK key version by audit_key_version (returns NotFound if absent).
 StorageResult<AuditKeyHistoryRecord> SqliteTrackAStore::find_audit_key_history(
     uint32_t audit_key_version) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -440,6 +494,7 @@ StorageResult<AuditKeyHistoryRecord> SqliteTrackAStore::find_audit_key_history(
   return StorageResult<AuditKeyHistoryRecord>::success(std::move(r));
 }
 
+// Lists all recorded audit key versions in ascending version order for audit verification.
 StorageResult<std::vector<AuditKeyHistoryRecord>> SqliteTrackAStore::list_audit_key_history() {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -466,6 +521,12 @@ StorageResult<std::vector<AuditKeyHistoryRecord>> SqliteTrackAStore::list_audit_
   return StorageResult<std::vector<AuditKeyHistoryRecord>>::success(std::move(out));
 }
 
+// ============================================================================
+// Users, TOTP Replay Protection & Recovery Codes
+// ============================================================================
+
+// Inserts a new user account row; empty totp_secret_enc is stored as SQL NULL and empty
+// dm_policy defaults to "everyone".
 StorageStatus SqliteTrackAStore::create_user(const UserRecord& u) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -501,6 +562,7 @@ StorageStatus SqliteTrackAStore::create_user(const UserRecord& u) {
   return StorageStatus::success();
 }
 
+// Fetches a complete user record (including profile and hosted GPG summary) by user_id.
 StorageResult<UserRecord> SqliteTrackAStore::find_user_by_id(std::string_view user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -536,6 +598,7 @@ StorageResult<UserRecord> SqliteTrackAStore::find_user_by_id(std::string_view us
   return StorageResult<UserRecord>::success(std::move(u));
 }
 
+// Fetches a complete user record by unique username for authentication and lookup flows.
 StorageResult<UserRecord> SqliteTrackAStore::find_user_by_username(std::string_view username) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -571,6 +634,7 @@ StorageResult<UserRecord> SqliteTrackAStore::find_user_by_username(std::string_v
   return StorageResult<UserRecord>::success(std::move(u));
 }
 
+// Returns the most recently created user accounts up to limit for administrative inspection.
 StorageResult<std::vector<UserRecord>> SqliteTrackAStore::list_users(uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -602,6 +666,7 @@ StorageResult<std::vector<UserRecord>> SqliteTrackAStore::list_users(uint32_t li
   return StorageResult<std::vector<UserRecord>>::success(std::move(users));
 }
 
+// Updates a user's account lifecycle status (e.g., active/disabled); returns NotFound if missing.
 StorageStatus SqliteTrackAStore::update_user_status(std::string_view user_id,
                                                     std::string_view status) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -621,6 +686,7 @@ StorageStatus SqliteTrackAStore::update_user_status(std::string_view user_id,
   return StorageStatus::success();
 }
 
+// Replaces a user's Argon2id password hash; returns NotFound if user_id does not exist.
 StorageStatus SqliteTrackAStore::update_user_password_hash(std::string_view user_id,
                                                            std::string_view new_password_hash) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -640,6 +706,8 @@ StorageStatus SqliteTrackAStore::update_user_password_hash(std::string_view user
   return StorageStatus::success();
 }
 
+// Atomically advances totp_last_step via `WHERE totp_last_step < ?` to prevent TOTP code
+// replay within the same 30-second window (returns TotpInvalid if already consumed or missing).
 StorageStatus SqliteTrackAStore::update_user_totp_step(std::string_view user_id,
                                                        int64_t last_step) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -663,6 +731,8 @@ StorageStatus SqliteTrackAStore::update_user_totp_step(std::string_view user_id,
   return StorageStatus::success();
 }
 
+// Persists encrypted TOTP secret, enabled flag, initial/reset step watermark, and hashed
+// recovery codes JSON; returns NotFound if user_id is missing.
 StorageStatus SqliteTrackAStore::update_user_totp_config(
     std::string_view user_id,
     const std::vector<uint8_t>& totp_secret_enc,
@@ -696,6 +766,7 @@ StorageStatus SqliteTrackAStore::update_user_totp_config(
   return StorageStatus::success();
 }
 
+// Unconditionally replaces the hashed recovery_codes_hash_json payload (e.g., on regeneration).
 StorageStatus SqliteTrackAStore::update_user_recovery_codes_json(
     std::string_view user_id,
     std::string_view recovery_codes_hash_json) {
@@ -713,6 +784,8 @@ StorageStatus SqliteTrackAStore::update_user_recovery_codes_json(
   return StorageStatus::success();
 }
 
+// Compare-and-swap update for single-use recovery code consumption: succeeds iff the stored
+// JSON still matches expected_old_json, blocking concurrent double-spend (TotpInvalid).
 StorageStatus SqliteTrackAStore::compare_and_swap_user_recovery_codes_json(
     std::string_view user_id,
     std::string_view expected_old_json,
@@ -739,6 +812,12 @@ StorageStatus SqliteTrackAStore::compare_and_swap_user_recovery_codes_json(
   return StorageStatus::success();
 }
 
+// ============================================================================
+// Devices & Cross-Device Endorsements
+// ============================================================================
+
+// Registers an active device with its Ed25519 signing key, X25519 key-agreement public key,
+// and optional cross-device endorsement signature (revoked_at_ms starts NULL).
 StorageStatus SqliteTrackAStore::register_device(const DeviceRecord& d) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -765,6 +844,7 @@ StorageStatus SqliteTrackAStore::register_device(const DeviceRecord& d) {
   return StorageStatus::success();
 }
 
+// Soft-revokes a device by stamping revoked_at_ms so future key wraps and auth exclude it.
 StorageStatus SqliteTrackAStore::revoke_device(std::string_view device_id, int64_t revoked_at_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -780,6 +860,8 @@ StorageStatus SqliteTrackAStore::revoke_device(std::string_view device_id, int64
   return StorageStatus::success();
 }
 
+// Records an existing trusted device's endorsement signature onto an active target device
+// belonging to the same user; rejects missing or already-revoked devices with NotFound.
 StorageStatus SqliteTrackAStore::set_device_endorsement(std::string_view user_id,
                                                         std::string_view target_device_id,
                                                         std::string_view endorsed_by_device_id,
@@ -807,6 +889,7 @@ StorageStatus SqliteTrackAStore::set_device_endorsement(std::string_view user_id
   return StorageStatus::success();
 }
 
+// Lists all non-revoked (`revoked_at_ms IS NULL`) devices for user_id (used for key wrapping).
 StorageResult<std::vector<DeviceRecord>> SqliteTrackAStore::list_active_devices(
     std::string_view user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -837,6 +920,7 @@ StorageResult<std::vector<DeviceRecord>> SqliteTrackAStore::list_active_devices(
   return StorageResult<std::vector<DeviceRecord>>::success(std::move(out));
 }
 
+// Lists both active and revoked devices for user_id (used for device audit/history views).
 StorageResult<std::vector<DeviceRecord>> SqliteTrackAStore::list_all_devices(
     std::string_view user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -871,6 +955,12 @@ StorageResult<std::vector<DeviceRecord>> SqliteTrackAStore::list_all_devices(
   return StorageResult<std::vector<DeviceRecord>>::success(std::move(out));
 }
 
+// ============================================================================
+// Guest Leases
+// ============================================================================
+
+// Creates or extends a temporary guest lease; COALESCE preserves an existing ephemeral
+// X25519 key if a lease renewal omits it.
 StorageStatus SqliteTrackAStore::upsert_guest_lease(const GuestLeaseRecord& gl) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -899,6 +989,8 @@ StorageStatus SqliteTrackAStore::upsert_guest_lease(const GuestLeaseRecord& gl) 
   return StorageStatus::success();
 }
 
+// Resolves a guest lease only if unrevoked and strictly unexpired (`expires_at_ms > now_ms`),
+// otherwise returns GuestLeaseExpired.
 StorageResult<GuestLeaseRecord> SqliteTrackAStore::find_valid_guest(std::string_view guest_id,
                                                                     int64_t now_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -927,6 +1019,7 @@ StorageResult<GuestLeaseRecord> SqliteTrackAStore::find_valid_guest(std::string_
   return StorageResult<GuestLeaseRecord>::success(std::move(r));
 }
 
+// Lists guest leases (either active-only or including expired/revoked) newest-first up to limit.
 StorageResult<std::vector<GuestLeaseRecord>> SqliteTrackAStore::list_guest_leases(
     bool include_expired,
     int64_t now_ms,
@@ -970,6 +1063,8 @@ StorageResult<std::vector<GuestLeaseRecord>> SqliteTrackAStore::list_guest_lease
   return StorageResult<std::vector<GuestLeaseRecord>>::success(std::move(out));
 }
 
+// Atomically revokes a guest lease (preserving first revocation timestamp via COALESCE) and
+// evicts the guest from all active chat_members rows while scrubbing wrapped epoch keys.
 StorageStatus SqliteTrackAStore::revoke_guest_lease(std::string_view guest_id,
                                                     int64_t revoked_at_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1024,6 +1119,8 @@ StorageStatus SqliteTrackAStore::revoke_guest_lease(std::string_view guest_id,
   return StorageStatus::success();
 }
 
+// Maintenance sweep: atomically evicts expired/revoked guests from active chat_members
+// (clearing wrapped epoch keys) and deletes their guest_leases rows, returning deleted count.
 StorageResult<uint64_t> SqliteTrackAStore::prune_expired_guest_leases(int64_t now_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
@@ -1075,6 +1172,12 @@ StorageResult<uint64_t> SqliteTrackAStore::prune_expired_guest_leases(int64_t no
   return StorageResult<uint64_t>::success(deleted);
 }
 
+// ============================================================================
+// Chats, Memberships & Lifecycle State
+// ============================================================================
+
+// Inserts a new Track A chat (direct, group, or public_channel) with initial epoch and policy
+// overrides; defaults empty extra_policy_json to "{}" and empty status to "active".
 StorageStatus SqliteTrackAStore::create_chat(const ChatRecord& c) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -1124,6 +1227,7 @@ StorageStatus SqliteTrackAStore::create_chat(const ChatRecord& c) {
   return StorageStatus::success();
 }
 
+// Fetches full chat metadata, signed announcement payload, policy overrides, and archive state.
 StorageResult<ChatRecord> SqliteTrackAStore::find_chat(std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -1175,6 +1279,8 @@ StorageResult<ChatRecord> SqliteTrackAStore::find_chat(std::string_view chat_id)
   return StorageResult<ChatRecord>::success(std::move(c));
 }
 
+// Inserts or updates a principal's chat membership, role, permission mask, joined_epoch floor,
+// and wrapped epoch keys; rejects invalid join_state values outside {active, kicked, left}.
 StorageStatus SqliteTrackAStore::upsert_chat_member(const ChatMemberRecord& m) {
   // Close dead `pending` state: only active, kicked, and left transitions are valid.
   if (m.join_state != "active" && m.join_state != "kicked" && m.join_state != "left") {
@@ -1211,6 +1317,7 @@ StorageStatus SqliteTrackAStore::upsert_chat_member(const ChatMemberRecord& m) {
   return StorageStatus::success();
 }
 
+// Fetches a single principal's membership record (including joined_epoch and mute state).
 StorageResult<ChatMemberRecord> SqliteTrackAStore::find_chat_member(std::string_view chat_id,
                                                                     std::string_view principal_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1243,6 +1350,7 @@ StorageResult<ChatMemberRecord> SqliteTrackAStore::find_chat_member(std::string_
   return StorageResult<ChatMemberRecord>::success(std::move(m));
 }
 
+// Lists all members with `join_state = 'active'` for key distribution and authorization checks.
 StorageResult<std::vector<ChatMemberRecord>> SqliteTrackAStore::list_active_chat_members(
     std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1276,6 +1384,8 @@ StorageResult<std::vector<ChatMemberRecord>> SqliteTrackAStore::list_active_chat
   return StorageResult<std::vector<ChatMemberRecord>>::success(std::move(members));
 }
 
+// Returns active chat summaries for a principal, joining chats + chat_members with a correlated
+// subquery for latest_chat_seq (0 if empty) to drive unread badges and sync cursors.
 StorageResult<std::vector<ChatSummaryRecord>> SqliteTrackAStore::list_chats_for_principal(
     std::string_view principal_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1347,6 +1457,7 @@ StorageResult<std::vector<ChatSummaryRecord>> SqliteTrackAStore::list_chats_for_
   return StorageResult<std::vector<ChatSummaryRecord>>::success(std::move(out));
 }
 
+// Lists Track A chats ordered oldest-first up to limit (used by bounded administrative views).
 StorageResult<std::vector<ChatRecord>> SqliteTrackAStore::list_all_chats(uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -1400,6 +1511,8 @@ StorageResult<std::vector<ChatRecord>> SqliteTrackAStore::list_all_chats(uint32_
   return StorageResult<std::vector<ChatRecord>>::success(std::move(out));
 }
 
+// Keyset-paginated scan of all chats ordered by `chat_id ASC` for background retention and
+// checkpoint maintenance loops without OFFSET drift.
 StorageResult<std::vector<ChatRecord>> SqliteTrackAStore::list_all_chats_page(
     std::string_view after_chat_id,
     uint32_t limit) {
@@ -1458,6 +1571,7 @@ StorageResult<std::vector<ChatRecord>> SqliteTrackAStore::list_all_chats_page(
   return StorageResult<std::vector<ChatRecord>>::success(std::move(out));
 }
 
+// Transitions a chat between 'active' and 'archived' (soft-archive freezes retention pruning).
 StorageStatus SqliteTrackAStore::set_chat_status(std::string_view chat_id,
                                                  std::string_view status,
                                                  std::optional<int64_t> archived_at_ms) {
@@ -1487,6 +1601,7 @@ StorageStatus SqliteTrackAStore::set_chat_status(std::string_view chat_id,
   return StorageStatus::success();
 }
 
+// Marks or clears the deferred epoch-rotation flag on a chat (e.g., after member eviction).
 StorageStatus SqliteTrackAStore::set_chat_needs_epoch_rotation(std::string_view chat_id,
                                                                bool needs_rotation) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1506,6 +1621,11 @@ StorageStatus SqliteTrackAStore::set_chat_needs_epoch_rotation(std::string_view 
   return StorageStatus::success();
 }
 
+// ============================================================================
+// Checkpoint Signing Key Rotations
+// ============================================================================
+
+// Appends a signed server checkpoint-key rotation certificate establishing key-version continuity.
 StorageStatus SqliteTrackAStore::append_checkpoint_key_rotation(
     const shared::crypto::CheckpointKeyRotationCert& cert,
     int64_t created_at_ms) {
@@ -1529,6 +1649,7 @@ StorageStatus SqliteTrackAStore::append_checkpoint_key_rotation(
   return StorageStatus::success();
 }
 
+// Lists all persisted checkpoint key rotation certificates in ascending key_version order.
 StorageResult<std::vector<shared::crypto::CheckpointKeyRotationCert>>
 SqliteTrackAStore::list_checkpoint_key_rotations() {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1557,6 +1678,13 @@ SqliteTrackAStore::list_checkpoint_key_rotations() {
       std::move(out));
 }
 
+// ============================================================================
+// Hard Purge, Read Cursors & Chat Metadata Mutations
+// ============================================================================
+
+// Permanently deletes a chat and all dependent Track A rows in a single BEGIN IMMEDIATE
+// transaction, ordered to respect foreign keys (messages_retained -> recall_events -> chats)
+// and clearing media_blobs.gc_eligible_after_ms so CAS GC reclaims exclusive blobs promptly.
 StorageStatus SqliteTrackAStore::purge_chat_hard_atomic(std::string_view chat_id) {
   // Hard delete (CLI-only): strictly ordered to satisfy all FOREIGN KEY constraints
   // (especially messages_retained.recall_event_id ON DELETE RESTRICT) and immediately
@@ -1622,6 +1750,8 @@ StorageStatus SqliteTrackAStore::purge_chat_hard_atomic(std::string_view chat_id
   return StorageStatus::success();
 }
 
+// Monotonically advances an active member's read cursor via `MAX(last_read_seq, ?)` so
+// out-of-order client acks never regress unread tracking; returns Forbidden if not active.
 StorageStatus SqliteTrackAStore::update_member_read_cursor(std::string_view chat_id,
                                                            std::string_view principal_id,
                                                            uint64_t last_read_seq,
@@ -1647,6 +1777,8 @@ StorageStatus SqliteTrackAStore::update_member_read_cursor(std::string_view chat
   return StorageStatus::success();
 }
 
+// Returns sender_id, created_at_ms, and chat_seq for a non-recalled (`is_recalled = 0`)
+// message to validate self-recall windows and moderation permissions.
 StorageResult<ActiveMessageMetadata> SqliteTrackAStore::find_message_sender(
     std::string_view chat_id,
     std::string_view message_id) {
@@ -1672,6 +1804,7 @@ StorageResult<ActiveMessageMetadata> SqliteTrackAStore::find_message_sender(
   return StorageResult<ActiveMessageMetadata>::success(std::move(meta));
 }
 
+// Atomically increments chats.current_epoch under BEGIN IMMEDIATE and returns the new epoch.
 StorageResult<uint64_t> SqliteTrackAStore::increment_chat_epoch(std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
@@ -1706,6 +1839,7 @@ StorageResult<uint64_t> SqliteTrackAStore::increment_chat_epoch(std::string_view
   return StorageResult<uint64_t>::success(new_epoch);
 }
 
+// Updates or clears (NULL) a chat's per-chat retention_days_override; returns NotFound if missing.
 StorageStatus SqliteTrackAStore::update_chat_retention_override(
     std::string_view chat_id,
     std::optional<uint32_t> retention_days) {
@@ -1730,6 +1864,7 @@ StorageStatus SqliteTrackAStore::update_chat_retention_override(
   return StorageStatus::success();
 }
 
+// Stores an announcement's identifier, ciphertext/metadata blob, and sender signature on the chat.
 StorageStatus SqliteTrackAStore::set_chat_announcement(std::string_view chat_id,
                                                        std::string_view announcement_id,
                                                        const std::vector<uint8_t>& blob,
@@ -1751,6 +1886,13 @@ StorageStatus SqliteTrackAStore::set_chat_announcement(std::string_view chat_id,
   return StorageStatus::success();
 }
 
+// ============================================================================
+// Messages, Quotas, Sync, Recall Tombstones, Pins & Retention Pruning
+// ============================================================================
+
+// Atomically allocates the next monotonic per-chat `chat_seq` under BEGIN IMMEDIATE,
+// computes `MerkleHashTree::compute_leaf_hash` inline against the allocated sequence when
+// the caller passed an all-zero placeholder, and inserts the message row.
 StorageResult<uint64_t> SqliteTrackAStore::append_message(const TrackAMessageRecord& msg) {
   // BEGIN IMMEDIATE acquires a write lock up front so MAX(chat_seq)+1 allocation
   // and INSERT execute atomically without sequence races.
@@ -1852,6 +1994,9 @@ StorageResult<uint64_t> SqliteTrackAStore::append_message(const TrackAMessageRec
   return StorageResult<uint64_t>::success(next_seq);
 }
 
+// Atomically checks and increments a sender's per-chat daily `@all` mention quota using
+// INSERT ... DO NOTHING + conditional `UPDATE ... WHERE used_count < ?` under BEGIN IMMEDIATE;
+// returns Forbidden when disabled (daily_limit == 0) or RateLimited when exhausted.
 StorageStatus SqliteTrackAStore::consume_mention_all_quota_atomic(
     std::string_view chat_id,
     std::string_view sender_id,
@@ -1920,6 +2065,15 @@ StorageStatus SqliteTrackAStore::consume_mention_all_quota_atomic(
   return StorageStatus::success();
 }
 
+// Forward-paginated Track A sync (`chat_seq > after_chat_seq`, ascending order):
+// - Rejects cursors older than effective_cutoff_ms with RetentionExpiredGone (410 Gone).
+// - Enforces `m.epoch >= min_epoch` (member.joined_epoch) to guarantee forward secrecy for
+//   newly joined members, and filters by `m.created_at_ms >= effective_cutoff_ms`.
+// - Uses LEFT JOIN recall_events for recall masking: recalled rows NEVER hydrate ciphertext
+//   or wrapped DEKs and emit only the signed tombstone; also LEFT JOINs reply targets to flag
+//   recalled/pruned parent messages.
+// - Fetches `safe_limit + 1` rows to compute `has_more`, then batch-loads ACTIVE media refs
+//   (`ref_id ASC`, preserving canonical signature order) and emoji reactions for live items.
 StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_view chat_id,
                                                                  uint64_t after_chat_seq,
                                                                  int64_t effective_cutoff_ms,
@@ -2107,12 +2261,20 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page(std::string_vie
   return StorageResult<SyncPageResult>::success(std::move(page));
 }
 
+// Five-step atomic recall transaction (BEGIN IMMEDIATE with full ROLLBACK on any failure):
+//   1. Insert signed recall tombstone into recall_events.
+//   2. Copy live ciphertext & wrapped DEKs (`is_recalled = 0`) into isolated messages_retained.
+//   3. Strip live ciphertext/DEKs (set NULL) and set `is_recalled = 1` in messages.
+//   4. Transition ACTIVE chat_media_refs to RECALLED_RETAINED (blocks member downloads,
+//      protects audit blobs from CAS GC).
+//   5. Delete any pinned_messages entry so recalled items never linger in pin lists.
 StorageStatus SqliteTrackAStore::recall_message_atomic(const RecallEventRecord& recall) {
-  // Four-step atomic recall transaction:
+  // Five-step atomic recall transaction:
   //   1. Record signed tombstone in recall_events.
   //   2. Copy original ciphertext/DEKs into isolated messages_retained vault.
   //   3. Null out live ciphertext/DEKs and set is_recalled=1 in messages.
   //   4. Transition ACTIVE chat_media_refs to RECALLED_RETAINED (blocks regular downloads, preserves audit blobs).
+  //   5. Remove any pinned_messages entry for the recalled message.
   std::lock_guard<std::mutex> lock(mutex_);
   if (auto st = exec_sql_unlocked("BEGIN IMMEDIATE;"); !st.ok()) {
     return st;
@@ -2229,6 +2391,7 @@ StorageStatus SqliteTrackAStore::recall_message_atomic(const RecallEventRecord& 
   return StorageStatus::success();
 }
 
+// Upserts a message's pinned state (`pinned_flag = 1` or `0`) in pinned_messages.
 StorageStatus SqliteTrackAStore::set_pinned_flag(std::string_view chat_id,
                                                  std::string_view message_id,
                                                  std::string_view pinned_by,
@@ -2254,6 +2417,10 @@ StorageStatus SqliteTrackAStore::set_pinned_flag(std::string_view chat_id,
   return StorageStatus::success();
 }
 
+// Background retention sweep for a single chat under BEGIN IMMEDIATE:
+// - Short-circuits with 0 deletions if `chats.status = 'archived'` (soft-archive freeze).
+// - Marks expired ACTIVE media refs as PURGEABLE while leaving RECALLED_RETAINED untouched.
+// - Deletes expired non-recalled messages (`is_recalled = 0`), preserving recall tombstones.
 StorageResult<uint64_t> SqliteTrackAStore::prune_expired_messages(std::string_view chat_id,
                                                                   int64_t effective_cutoff_ms) {
   // Atomically mark expired ACTIVE media refs as PURGEABLE (preserving RECALLED_RETAINED
@@ -2316,6 +2483,9 @@ StorageResult<uint64_t> SqliteTrackAStore::prune_expired_messages(std::string_vi
   return StorageResult<uint64_t>::success(deleted);
 }
 
+// Admin-only audit-vault retention sweep under BEGIN IMMEDIATE: clears upload grace timers
+// on referenced blobs, transitions aged RECALLED_RETAINED media refs to PURGEABLE, and
+// deletes messages_retained rows strictly older than retained_before_ms.
 StorageResult<uint64_t> SqliteTrackAStore::prune_retained_messages_older_than(
     int64_t retained_before_ms) {
   // Explicit admin-only audit retention pruning (BD-6): deletes messages_retained older
@@ -2383,6 +2553,8 @@ StorageResult<uint64_t> SqliteTrackAStore::prune_retained_messages_older_than(
   return StorageResult<uint64_t>::success(deleted);
 }
 
+// Reads an isolated recalled message from messages_retained for authorized offline audit
+// decryption; never exposed to regular client sync endpoints.
 StorageResult<RetainedMessageRecord> SqliteTrackAStore::fetch_retained_message(
     std::string_view chat_id,
     std::string_view message_id) {
@@ -2420,6 +2592,12 @@ StorageResult<RetainedMessageRecord> SqliteTrackAStore::fetch_retained_message(
   return StorageResult<RetainedMessageRecord>::success(std::move(r));
 }
 
+// ============================================================================
+// CAS Media Blobs, Reference Authorization & Garbage Collection
+// ============================================================================
+
+// Registers a content-addressed media blob by SHA-256; duplicate re-uploads monotonically
+// extend `gc_eligible_after_ms` without overwriting an existing non-empty `uploader_user_id`.
 StorageStatus SqliteTrackAStore::register_media_blob(const MediaBlobRecord& b) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -2457,6 +2635,8 @@ StorageStatus SqliteTrackAStore::register_media_blob(const MediaBlobRecord& b) {
   return StorageStatus::success();
 }
 
+// Binds a registered CAS blob to a Track A message as an ACTIVE chat_media_refs entry and
+// clears `media_blobs.gc_eligible_after_ms` so future retention expiry unlocks timely GC.
 StorageStatus SqliteTrackAStore::attach_media_ref(std::string_view chat_id,
                                                   std::string_view message_id,
                                                   std::string_view sha256_hex,
@@ -2491,6 +2671,9 @@ StorageStatus SqliteTrackAStore::attach_media_ref(std::string_view chat_id,
   return StorageStatus::success();
 }
 
+// Authorizes a member's media download in chat_id: prioritizes ACTIVE refs and newest epoch,
+// then rejects non-ACTIVE refs (Forbidden), pre-join epochs (`ref_epoch < min_epoch`, Forbidden),
+// and retention-expired refs (`ref_created < effective_cutoff_ms`, RetentionExpiredGone).
 StorageResult<MediaBlobRecord> SqliteTrackAStore::resolve_authorized_media_download(
     std::string_view chat_id,
     std::string_view sha256_hex,
@@ -2538,6 +2721,7 @@ StorageResult<MediaBlobRecord> SqliteTrackAStore::resolve_authorized_media_downl
   return StorageResult<MediaBlobRecord>::success(std::move(b));
 }
 
+// Direct metadata lookup by SHA-256 in media_blobs (used for upload dedup and audit export).
 StorageResult<MediaBlobRecord> SqliteTrackAStore::find_media_blob(std::string_view sha256_hex) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -2567,6 +2751,8 @@ StorageResult<MediaBlobRecord> SqliteTrackAStore::find_media_blob(std::string_vi
   return StorageResult<MediaBlobRecord>::success(std::move(b));
 }
 
+// Resolves a media blob ONLY if referenced by at least one `users.avatar_sha256` row,
+// preventing arbitrary unreferenced or chat-private blob reads via the avatar endpoint.
 StorageResult<MediaBlobRecord> SqliteTrackAStore::find_avatar_media_blob(
     std::string_view sha256_hex) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2600,6 +2786,9 @@ StorageResult<MediaBlobRecord> SqliteTrackAStore::find_avatar_media_blob(
   return StorageResult<MediaBlobRecord>::success(std::move(b));
 }
 
+// Verifies whether principal_id may attach sha256_hex to a new message: allows the original
+// uploader, any active member of an active chat holding an ACTIVE ref at `r.epoch >= joined_epoch`
+// (zero-copy forwarding), or an unattributed legacy blob with zero prior chat_media_refs.
 StorageResult<bool> SqliteTrackAStore::can_principal_reference_media(
     std::string_view principal_id,
     std::string_view sha256_hex) {
@@ -2657,6 +2846,7 @@ StorageResult<bool> SqliteTrackAStore::can_principal_reference_media(
   return StorageResult<bool>::success(false);
 }
 
+// Sums stored media_blobs bytes attributed to uploader_user_id for per-user quota checks.
 StorageResult<uint64_t> SqliteTrackAStore::get_media_storage_usage_bytes(
     std::string_view uploader_user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2673,6 +2863,7 @@ StorageResult<uint64_t> SqliteTrackAStore::get_media_storage_usage_bytes(
   return StorageResult<uint64_t>::success(static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 0)));
 }
 
+// Sums total stored bytes across all media_blobs rows for server-wide storage cap checks.
 StorageResult<uint64_t> SqliteTrackAStore::get_total_media_storage_usage_bytes() {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -2686,6 +2877,10 @@ StorageResult<uint64_t> SqliteTrackAStore::get_total_media_storage_usage_bytes()
   return StorageResult<uint64_t>::success(static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 0)));
 }
 
+// Atomic CAS GC sweep under BEGIN IMMEDIATE: selects up to batch_limit blobs whose upload
+// grace window elapsed (`gc_eligible_after_ms IS NULL OR <= now_ms`) with ZERO ACTIVE /
+// RECALLED_RETAINED refs and ZERO `users.avatar_sha256` references, deletes PURGEABLE refs
+// and media_blobs rows, and returns the evicted records so caller can unlink disk files.
 StorageResult<std::vector<MediaBlobRecord>> SqliteTrackAStore::collect_and_delete_unreferenced_blobs(
     uint32_t batch_limit,
     int64_t now_ms) {
@@ -2752,6 +2947,11 @@ StorageResult<std::vector<MediaBlobRecord>> SqliteTrackAStore::collect_and_delet
   return StorageResult<std::vector<MediaBlobRecord>>::success(std::move(candidates));
 }
 
+// ============================================================================
+// Merkle Checkpoints & Tamper-Evident Audit Hash Chain
+// ============================================================================
+
+// Returns the highest-checkpoint_seq Merkle checkpoint for chat_id, or std::nullopt if none.
 StorageResult<std::optional<MerkleCheckpointRecord>> SqliteTrackAStore::latest_checkpoint(
     std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2781,6 +2981,7 @@ StorageResult<std::optional<MerkleCheckpointRecord>> SqliteTrackAStore::latest_c
   return StorageResult<std::optional<MerkleCheckpointRecord>>::success(std::move(c));
 }
 
+// Appends a signed Merkle checkpoint row chaining prev_checkpoint_hash -> merkle_root.
 StorageStatus SqliteTrackAStore::append_checkpoint(const MerkleCheckpointRecord& c) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -2807,6 +3008,8 @@ StorageStatus SqliteTrackAStore::append_checkpoint(const MerkleCheckpointRecord&
   return StorageStatus::success();
 }
 
+// Appends an immutable entry to audit_logs storing both prev_log_hash and entry_hash to
+// maintain the server's tamper-evident SHA-256 audit hash chain.
 StorageStatus SqliteTrackAStore::append_audit_log(const AuditLogRecord& a) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -2841,6 +3044,8 @@ StorageStatus SqliteTrackAStore::append_audit_log(const AuditLogRecord& a) {
   return StorageStatus::success();
 }
 
+// Lists audit_logs newest-first with deterministic `(created_at_ms DESC, audit_id DESC)`
+// tie-breaking so callers can inspect or reconstruct the tail of the audit hash chain.
 StorageResult<std::vector<AuditLogRecord>> SqliteTrackAStore::list_audit_logs(uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -2874,6 +3079,11 @@ StorageResult<std::vector<AuditLogRecord>> SqliteTrackAStore::list_audit_logs(ui
   return StorageResult<std::vector<AuditLogRecord>>::success(std::move(out));
 }
 
+// ============================================================================
+// Invite Tokens
+// ============================================================================
+
+// Persists a new registration invite token (only its SHA-256 digest is stored, never plaintext).
 StorageStatus SqliteTrackAStore::create_invite_token(const InviteTokenRecord& invite) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -2902,6 +3112,9 @@ StorageStatus SqliteTrackAStore::create_invite_token(const InviteTokenRecord& in
   return StorageStatus::success();
 }
 
+// Atomically consumes one use of an invite token under BEGIN IMMEDIATE (`revoked_at_ms IS NULL`,
+// `expires_at_ms > now_ms`, and `used_count < max_uses`) and returns the updated token record;
+// rolls back with AuthenticationFailed if invalid, expired, revoked, or exhausted.
 StorageResult<InviteTokenRecord> SqliteTrackAStore::consume_invite_token_atomic(
     std::string_view token_hash_sha256,
     int64_t now_ms) {
@@ -2978,6 +3191,7 @@ StorageResult<InviteTokenRecord> SqliteTrackAStore::consume_invite_token_atomic(
   return StorageResult<InviteTokenRecord>::success(std::move(rec));
 }
 
+// Lists invite token metadata newest-first up to limit for administrative management.
 StorageResult<std::vector<InviteTokenRecord>> SqliteTrackAStore::list_invite_tokens(uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -3009,6 +3223,7 @@ StorageResult<std::vector<InviteTokenRecord>> SqliteTrackAStore::list_invite_tok
   return StorageResult<std::vector<InviteTokenRecord>>::success(std::move(out));
 }
 
+// Revokes an invite token by stamping revoked_at_ms; returns NotFound if invite_id is unknown.
 StorageStatus SqliteTrackAStore::revoke_invite_token(std::string_view invite_id,
                                                      int64_t revoked_at_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -3028,6 +3243,12 @@ StorageStatus SqliteTrackAStore::revoke_invite_token(std::string_view invite_id,
   return StorageStatus::success();
 }
 
+// ============================================================================
+// User Profiles, Chat Governance, Moderation & Reactions
+// ============================================================================
+
+// Updates a user's mutable profile fields (display_name, avatar_sha256, bio, and active
+// GPG fingerprint/public-key summary); returns NotFound if user_id does not exist.
 StorageStatus SqliteTrackAStore::update_user_profile(std::string_view user_id,
                                                      std::string_view display_name,
                                                      std::string_view avatar_sha256,
@@ -3057,6 +3278,7 @@ StorageStatus SqliteTrackAStore::update_user_profile(std::string_view user_id,
   return StorageStatus::success();
 }
 
+// Updates a user's direct-message admission policy (`dm_policy`); returns NotFound if missing.
 StorageStatus SqliteTrackAStore::set_user_dm_policy(std::string_view user_id,
                                                     std::string_view dm_policy) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -3076,6 +3298,7 @@ StorageStatus SqliteTrackAStore::set_user_dm_policy(std::string_view user_id,
   return StorageStatus::success();
 }
 
+// Updates a chat's display title; returns NotFound if chat_id does not exist.
 StorageStatus SqliteTrackAStore::rename_chat(std::string_view chat_id, std::string_view new_title) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -3094,6 +3317,9 @@ StorageStatus SqliteTrackAStore::rename_chat(std::string_view chat_id, std::stri
   return StorageStatus::success();
 }
 
+// Atomically transfers chat ownership under BEGIN IMMEDIATE: demotes from_owner_id (must be
+// active owner, else Forbidden) to admin and promotes active target to_user_id (else NotFound)
+// to owner, resetting both permission masks to role defaults.
 StorageStatus SqliteTrackAStore::transfer_chat_ownership_atomic(std::string_view chat_id,
                                                                 std::string_view from_owner_id,
                                                                 std::string_view to_user_id,
@@ -3161,6 +3387,7 @@ StorageStatus SqliteTrackAStore::transfer_chat_ownership_atomic(std::string_view
   return StorageStatus::success();
 }
 
+// Sets or clears (0) a member's speaking mute deadline (`muted_until_ms`); requires active membership.
 StorageStatus SqliteTrackAStore::set_member_muted_until(std::string_view chat_id,
                                                         std::string_view target_principal_id,
                                                         int64_t muted_until_ms,
@@ -3186,6 +3413,7 @@ StorageStatus SqliteTrackAStore::set_member_muted_until(std::string_view chat_id
   return StorageStatus::success();
 }
 
+// Updates a chat's per-sender slow-mode rate limit (`slow_mode_max_msgs_per_min`, 0 = disabled).
 StorageStatus SqliteTrackAStore::update_chat_slow_mode(std::string_view chat_id,
                                                        uint32_t max_msgs_per_min) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -3205,6 +3433,8 @@ StorageStatus SqliteTrackAStore::update_chat_slow_mode(std::string_view chat_id,
   return StorageStatus::success();
 }
 
+// Applies per-chat policy overrides (retention, slow mode, @all limit, guest access, media
+// upload, member invite, and extensible extra_policy_json); returns NotFound if missing.
 StorageStatus SqliteTrackAStore::update_chat_policy(std::string_view chat_id,
                                                     const ChatPolicyRecord& policy) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -3248,6 +3478,7 @@ StorageStatus SqliteTrackAStore::update_chat_policy(std::string_view chat_id,
   return StorageStatus::success();
 }
 
+// Counts messages sent by sender_id in chat_id strictly after since_ms for slow-mode enforcement.
 StorageResult<uint32_t> SqliteTrackAStore::count_recent_messages_by_sender(
     std::string_view chat_id,
     std::string_view sender_id,
@@ -3269,6 +3500,7 @@ StorageResult<uint32_t> SqliteTrackAStore::count_recent_messages_by_sender(
       static_cast<uint32_t>(sqlite3_column_int64(g.stmt, 0)));
 }
 
+// Sets or clears a member's personal notification-mute deadline (`notifications_muted_until_ms`).
 StorageStatus SqliteTrackAStore::set_member_notifications_muted_until(
     std::string_view chat_id,
     std::string_view principal_id,
@@ -3295,6 +3527,7 @@ StorageStatus SqliteTrackAStore::set_member_notifications_muted_until(
   return StorageStatus::success();
 }
 
+// Idempotently adds (upsert) or removes a principal's emoji reaction on a Track A message.
 StorageStatus SqliteTrackAStore::toggle_message_reaction(std::string_view chat_id,
                                                          std::string_view message_id,
                                                          std::string_view principal_id,
@@ -3334,6 +3567,11 @@ StorageStatus SqliteTrackAStore::toggle_message_reaction(std::string_view chat_i
   return StorageStatus::success();
 }
 
+// ============================================================================
+// User Blocks, Reverse Sync, Pinned Queries & Discovery
+// ============================================================================
+
+// Idempotently adds or removes a directional block edge (`blocker_user_id -> blocked_user_id`).
 StorageStatus SqliteTrackAStore::set_user_block(std::string_view blocker_user_id,
                                                 std::string_view blocked_user_id,
                                                 bool block,
@@ -3365,6 +3603,7 @@ StorageStatus SqliteTrackAStore::set_user_block(std::string_view blocker_user_id
   return StorageStatus::success();
 }
 
+// Returns true iff blocker_user_id currently blocks blocked_user_id.
 StorageResult<bool> SqliteTrackAStore::is_user_blocked(std::string_view blocker_user_id,
                                                        std::string_view blocked_user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -3380,6 +3619,7 @@ StorageResult<bool> SqliteTrackAStore::is_user_blocked(std::string_view blocker_
   return StorageResult<bool>::success(found);
 }
 
+// Lists all user IDs blocked by blocker_user_id ordered most-recently-blocked first.
 StorageResult<std::vector<std::string>> SqliteTrackAStore::list_blocked_users(
     std::string_view blocker_user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -3399,6 +3639,12 @@ StorageResult<std::vector<std::string>> SqliteTrackAStore::list_blocked_users(
   return StorageResult<std::vector<std::string>>::success(std::move(out));
 }
 
+// Backward-paginated Track A history fetch (`chat_seq < before_chat_seq`, clamped to int64_t max):
+// - Enforces `m.created_at_ms >= effective_cutoff_ms` and `m.epoch >= min_epoch` (joined_epoch).
+// - Masks recalled rows identically to `fetch_sync_page` via LEFT JOIN recall_events.
+// - Queries DESC with `safe_limit + 1` to compute `has_more`, reverses items back to ascending
+//   chronological display order, populates earliest/next sequence bounds, and batch-loads
+//   ACTIVE media refs and reactions for non-recalled rows.
 StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page_before(
     std::string_view chat_id,
     uint64_t before_chat_seq,
@@ -3562,6 +3808,8 @@ StorageResult<SyncPageResult> SqliteTrackAStore::fetch_sync_page_before(
   return StorageResult<SyncPageResult>::success(std::move(page));
 }
 
+// Lists pinned message IDs for chat_id newest-pinned-first, joining messages to exclude
+// recalled rows (`m.is_recalled = 0`) defensively.
 StorageResult<std::vector<std::string>> SqliteTrackAStore::list_pinned_message_ids(
     std::string_view chat_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -3583,6 +3831,8 @@ StorageResult<std::vector<std::string>> SqliteTrackAStore::list_pinned_message_i
   return StorageResult<std::vector<std::string>>::success(std::move(out));
 }
 
+// Counts unread non-recalled messages sent by others after last_read_seq within the retention
+// window that either set `mention_all = 1` or contain the quoted principal_id in mentions JSON.
 StorageResult<uint64_t> SqliteTrackAStore::count_unread_mentions(std::string_view chat_id,
                                                                  std::string_view principal_id,
                                                                  uint64_t last_read_seq,
@@ -3609,6 +3859,8 @@ StorageResult<uint64_t> SqliteTrackAStore::count_unread_mentions(std::string_vie
   return StorageResult<uint64_t>::success(cnt);
 }
 
+// Case-insensitive substring search over active users' username and display_name (capped at 20),
+// escaping LIKE wildcards ('%', '_', and backslash) with an explicit SQLite ESCAPE clause.
 StorageResult<std::vector<UserRecord>> SqliteTrackAStore::search_users(std::string_view query,
                                                                        uint32_t limit) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -3649,6 +3901,8 @@ StorageResult<std::vector<UserRecord>> SqliteTrackAStore::search_users(std::stri
   return StorageResult<std::vector<UserRecord>>::success(std::move(out));
 }
 
+// Lists active `public_channel` chats with active member counts (capped at 50), optionally
+// filtered by case-insensitive title substring with escaped LIKE wildcards.
 StorageResult<std::vector<PublicChatSummaryRecord>> SqliteTrackAStore::list_public_chats(
     std::string_view query,
     uint32_t limit) {
@@ -3688,6 +3942,12 @@ StorageResult<std::vector<PublicChatSummaryRecord>> SqliteTrackAStore::list_publ
   return StorageResult<std::vector<PublicChatSummaryRecord>>::success(std::move(out));
 }
 
+// ============================================================================
+// Hosted User GPG Keys (Key Ring & Rotation Handover)
+// ============================================================================
+
+// Inserts or updates a user's hosted armored OpenPGP public key, lifecycle status, and
+// optional cryptographic rotation handover signature from a predecessor fingerprint.
 StorageStatus SqliteTrackAStore::upsert_user_gpg_key(const UserGpgKeyRecord& key) {
   std::lock_guard<std::mutex> lock(mutex_);
   StmtGuard g;
@@ -3726,6 +3986,7 @@ StorageStatus SqliteTrackAStore::upsert_user_gpg_key(const UserGpgKeyRecord& key
   return StorageStatus::success();
 }
 
+// Lists all hosted GPG keys (active, retired, revoked) for user_id newest-first.
 StorageResult<std::vector<UserGpgKeyRecord>> SqliteTrackAStore::list_user_gpg_keys(
     std::string_view user_id) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -3760,6 +4021,7 @@ StorageResult<std::vector<UserGpgKeyRecord>> SqliteTrackAStore::list_user_gpg_ke
   return StorageResult<std::vector<UserGpgKeyRecord>>::success(std::move(out));
 }
 
+// Looks up a specific hosted GPG key by `(user_id, fingerprint)`; returns NotFound if absent.
 StorageResult<UserGpgKeyRecord> SqliteTrackAStore::find_user_gpg_key(
     std::string_view user_id,
     std::string_view fingerprint) {
@@ -3796,6 +4058,7 @@ StorageResult<UserGpgKeyRecord> SqliteTrackAStore::find_user_gpg_key(
   return StorageResult<UserGpgKeyRecord>::success(std::move(rec));
 }
 
+// Marks all currently `active` hosted GPG keys for user_id as `retired` prior to activating a replacement.
 StorageStatus SqliteTrackAStore::retire_active_user_gpg_keys(std::string_view user_id,
                                                              int64_t retired_at_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -3814,6 +4077,8 @@ StorageStatus SqliteTrackAStore::retire_active_user_gpg_keys(std::string_view us
   return StorageStatus::success();
 }
 
+// Transitions a single hosted GPG key's lifecycle status (`revoked`, `retired`, or reactivated)
+// while stamping or clearing the corresponding lifecycle timestamps; returns NotFound if missing.
 StorageStatus SqliteTrackAStore::update_user_gpg_key_status(std::string_view user_id,
                                                             std::string_view fingerprint,
                                                             std::string_view status,

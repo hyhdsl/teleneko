@@ -1,7 +1,9 @@
 /**
  * @file track_b_double_ratchet.cpp
- * @brief Implementation of Track B 1:1 Double Ratchet key evolution, AEAD
- *        packet encryption/decryption, and volatile burn-after-read storage.
+ * @brief Implementation of Track B 1:1 transactional verify-before-commit Double
+ *        Ratchet key evolution, v2 AAD-bound AEAD encryption/decryption,
+ *        bounded `MKSKIPPED` out-of-order caching, and RAM-only burn-after-read
+ *        storage with `emergency_shutdown_wipe()`.
  */
 
 #include "teleneko/client/crypto/track_b_double_ratchet.hpp"
@@ -51,12 +53,15 @@ std::optional<std::pair<SecureByteBuffer, SecureByteBuffer>> kdf_root_step(
     const std::array<uint8_t, 32>& dh_pub_b,
     std::span<const uint8_t> root_key,
     std::span<const uint8_t> dh_secret) {
+  // Root-KDF uses lexicographically sorted DH public keys so both initiator and
+  // responder compute identical canonical `info` regardless of who initiated the step.
   const bool a_less = std::lexicographical_compare(
       dh_pub_a.begin(), dh_pub_a.end(), dh_pub_b.begin(), dh_pub_b.end());
   shared::protocol::CanonicalSerializer info("teleneko.v2.ratchet.root");
   info.write_string(session_id);
   info.write_fixed_bytes(a_less ? dh_pub_a : dh_pub_b);
   info.write_fixed_bytes(a_less ? dh_pub_b : dh_pub_a);
+  // Split the 64-byte HKDF output into [0..31] next root key and [32..63] next chain key.
   auto derived = hkdf_sha256(dh_secret, root_key, info.span(), 64);
   if (!derived.has_value() || derived->size() != 64) {
     return std::nullopt;
@@ -317,12 +322,14 @@ std::optional<uint64_t> TrackBDoubleRatchetSession::decrypt_into_volatile_buffer
     }
   }
 
-  // Commit ratchet state transition atomically.
+  // Commit ratchet state transition atomically now that AEAD authentication succeeded.
   if (dh_changed) {
     peer_dh_pub_ = packet.dh_pub;
     has_peer_dh_ = true;
     root_key_ = std::move(candidate_root);
-    // Rotate our own ephemeral DH keypair for post-compromise security (PCS).
+    // Rotate our own ephemeral DH keypair for post-compromise security (PCS) and
+    // record the completed sending chain length in prev_send_chain_len_ (PN) so the
+    // peer can derive any still-in-flight messages from our previous chain.
     own_dh_.secret_key.wipe();
     own_dh_ = X25519KeyPair::generate();
     prev_send_chain_len_ = send_msg_num_;
@@ -379,7 +386,9 @@ size_t TrackBDoubleRatchetSession::sweep_expired_messages(int64_t now_ms) noexce
 }
 
 void TrackBDoubleRatchetSession::emergency_shutdown_wipe() noexcept {
-  // Latch wiped_ first and zeroize every key buffer, peer public key, and volatile message.
+  // Latch wiped_ first so any subsequent encrypt/decrypt calls immediately fail closed,
+  // then zeroize every symmetric chain key, DH secret, peer public key, MKSKIPPED entry,
+  // and unread volatile plaintext buffer in RAM.
   wiped_ = true;
   root_key_.wipe();
   send_chain_key_.wipe();

@@ -1,6 +1,16 @@
 /**
  * @file epoch_key_distributor.cpp
  * @brief Implementation of per-device Track A epoch key sealing and binary bundle codec.
+ *
+ * Cryptographic & wire invariants:
+ * - Per-device epoch key wrap (fixed 104 bytes):
+ *     `eph_x25519_pub(32) || nonce(24) || XChaCha20-Poly1305_ct+tag(48)`
+ *   derived via HKDF-SHA256 with contributory 64-byte salt `eph_pub || device_pub` and
+ *   canonical AAD `Canonical("teleneko.v2.epoch_wrap.aad", chat_id, epoch, device_id)`.
+ * - Multi-device bundle format: `uint32_be(count <= 1024)` + `[u16(id_len)|id|u16(blob_len)|blob]*`.
+ * - Same-account historical key sync (`"TKS1"`, `KEY-3`): Encrypt-then-Sign over Track A
+ *   `c_<uuidv7>` keys ONLY (explicitly rejecting `s_*` Track B IDs). Intermediate plaintext
+ *   key arrays are scrubbed via `sodium_memzero()` on every exit path.
  */
 
 #include "teleneko/shared/crypto/epoch_key_distributor.hpp"
@@ -215,14 +225,17 @@ std::optional<std::vector<DeviceWrappedEpochKey>> EpochKeyDistributor::decode_de
 
 namespace {
 
+/// 4-byte wire magic for KEY-3 same-account historical Track A epoch key migration bundles.
 constexpr std::array<uint8_t, 4> kHistSyncMagic = {'T', 'K', 'S', '1'};
 
+/// Appends a big-endian 64-bit unsigned integer to `out`.
 void append_u64_be(std::vector<uint8_t>& out, uint64_t v) {
   for (int shift = 56; shift >= 0; shift -= 8) {
     out.push_back(static_cast<uint8_t>((v >> static_cast<unsigned>(shift)) & 0xFFU));
   }
 }
 
+/// Bounds-checked big-endian `uint64_t` reader advancing `pos` on success.
 bool read_u64_be(std::span<const uint8_t> in, size_t& pos, uint64_t& out) noexcept {
   if (pos + 8U > in.size()) return false;
   uint64_t v = 0;
@@ -234,6 +247,7 @@ bool read_u64_be(std::span<const uint8_t> in, size_t& pos, uint64_t& out) noexce
   return true;
 }
 
+/// Builds AEAD AAD binding a KEY-3 bundle to `(user_id, sender_device_id, target_device_id, created_at_ms)`.
 std::vector<uint8_t> build_hist_sync_aad(std::string_view user_id,
                                          std::string_view sender_device_id,
                                          std::string_view target_device_id,
@@ -246,6 +260,7 @@ std::vector<uint8_t> build_hist_sync_aad(std::string_view user_id,
   return ser.bytes();
 }
 
+/// Builds Encrypt-then-Sign Ed25519 preimage covering metadata, ephemeral key, nonce, and ciphertext.
 std::vector<uint8_t> build_hist_sync_sig_preimage(std::string_view user_id,
                                                   std::string_view sender_device_id,
                                                   std::string_view target_device_id,
@@ -317,6 +332,7 @@ std::optional<std::vector<uint8_t>> EpochKeyDistributor::seal_historical_keys_fo
 
   const auto nonce = XChaCha20Poly1305Cipher::generate_nonce();
   const auto ct = XChaCha20Poly1305Cipher::encrypt(enc_key->span(), nonce, plain, aad);
+  // Zeroize the serialized plaintext epoch-key array immediately after encryption (regardless of outcome).
   if (!plain.empty()) sodium_memzero(plain.data(), plain.size());
   if (!ct.has_value()) {
     return std::nullopt;
@@ -392,6 +408,7 @@ std::optional<OpenedHistoricalKeyBundle> EpochKeyDistributor::open_historical_ke
     return std::nullopt;
   }
 
+  // Verify the originating own device's Ed25519 signature BEFORE performing X25519/AEAD decryption.
   const auto ct = sealed_bundle.subspan(pos);
   const int64_t created_at_ms = static_cast<int64_t>(created_raw);
   const auto preimage = build_hist_sync_sig_preimage(
@@ -446,6 +463,7 @@ std::optional<OpenedHistoricalKeyBundle> EpochKeyDistributor::open_historical_ke
     ppos += kEpochKeyBytes;
     out.entries.push_back(std::move(item));
   }
+  // Reject trailing unconsumed bytes to guarantee strict canonical framing of decrypted entries.
   if (ppos != plain->size()) {
     return std::nullopt;
   }

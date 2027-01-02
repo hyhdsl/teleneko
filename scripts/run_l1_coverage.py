@@ -1,5 +1,19 @@
 #!/usr/bin/env python3
-"""L1 coverage gate: runs gcovr and enforces core module line coverage thresholds."""
+"""L1 coverage gate: runs gcovr and enforces core module line coverage thresholds.
+
+Evaluates two security-critical scopes from a coverage-instrumented CMake build
+after unit/integration tests have generated `.gcda` execution counts:
+  1. `shared/crypto` (`shared/src/crypto/*.cpp`): cryptographic primitives,
+     envelopes, key exchange, Merkle tree, TOTP, and OpenPGP verification.
+  2. `server/storage` (`server-core/src/storage/sqlite/*.cpp`, and optionally
+     `mysql/*.cpp` when `--include-mysql` is supplied): Track A persistence.
+
+Exit-code contract:
+  - 0: Every evaluated scope has `line_total > 0` and meets or exceeds its
+       minimum line coverage threshold (default 85.0%).
+  - 1: One or more scopes fell below threshold or reported 0 measurable lines.
+  - Non-zero exception exit if `gcovr` itself fails to parse `.gcda`/`.gcno`.
+"""
 
 import argparse
 import json
@@ -9,6 +23,10 @@ from pathlib import Path
 
 
 def measure_scope(repo_root: Path, obj_dir: Path, filter_regex: str, jobs: int) -> tuple[float, int, int, list[tuple[str, float, int, int]]]:
+    """Invoke `gcovr --json-summary` for one object directory and regex filter.
+
+    Returns `(line_percent, line_covered, line_total, sorted_per_file_stats)`.
+    """
     cmd = [
         "gcovr",
         "-j",
@@ -19,6 +37,7 @@ def measure_scope(repo_root: Path, obj_dir: Path, filter_regex: str, jobs: int) 
         str(obj_dir),
         "--filter",
         filter_regex,
+        # Exclude compiler-synthesized exception-unwind and unreachable branches.
         "--exclude-unreachable-branches",
         "--exclude-throw-branches",
         "--json-summary",
@@ -44,6 +63,7 @@ def measure_scope(repo_root: Path, obj_dir: Path, filter_regex: str, jobs: int) 
 
 
 def main() -> int:
+    """CLI entry point resolving target object dirs and verifying coverage gates."""
     parser = argparse.ArgumentParser(description="Enforce Teleneko L1 gcovr coverage thresholds.")
     parser.add_argument("--build-dir", required=True, help="Coverage CMake build directory")
     parser.add_argument("--min-crypto-lines", type=float, default=85.0, help="Min line coverage % for shared/src/crypto")
@@ -55,6 +75,8 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     build_dir = Path(args.build_dir).resolve()
 
+    # Narrow object search to target CMakeFiles subdir for faster gcov scanning,
+    # falling back to the component build root if generator layout differs.
     crypto_obj = build_dir / "shared" / "CMakeFiles" / "teleneko_shared.dir" / "src" / "crypto"
     if not crypto_obj.is_dir():
         crypto_obj = build_dir / "shared"
@@ -80,6 +102,7 @@ def main() -> int:
     all_ok = True
     for label, obj_dir, regex, threshold in scopes:
         pct, covered, total, files = measure_scope(repo_root, obj_dir, regex, args.jobs)
+        # Require total > 0 so misconfigured builds with 0 .gcda files cannot silently pass.
         passed = total > 0 and pct >= threshold
         status = "PASS" if passed else "FAIL"
         print(f"[{status}] {label}: {pct:.2f}% ({covered}/{total} lines; required >= {threshold:.1f}%)")

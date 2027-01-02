@@ -2,8 +2,18 @@
  * @file track_a_chat_service.hpp
  * @brief Track A (`c_<uuidv7>`) domain service for messaging, sync, recall, RBAC, and Merkle checkpoints.
  *
- * Coordinates `ITrackAStore`, `RetentionPolicyEngine`, Ed25519 device signature
- * verification, atomic recall-to-retained isolation, and tamper-evident audit logging.
+ * Architectural role:
+ *   Primary Track A business-logic orchestrator compiled inside `teleneko_server_track_a`
+ *   (strictly isolated from Track B). Coordinates `ITrackAStore`, `RetentionPolicyEngine`,
+ *   Ed25519 device signature verification, client-wrapped private-chat epoch keys (`BD-4`),
+ *   atomic recall-to-retained isolation, L1/L2 chat policy enforcement, moderation/RBAC,
+ *   segmented Ed25519-signed Merkle checkpoints, and tamper-evident SHA-256 hash-chained
+ *   `audit_logs`.
+ *
+ * Thread-safety:
+ *   Safe for concurrent invocations across network/API worker threads: delegates durable
+ *   atomicity to thread-safe `ITrackAStore` and serializes in-memory audit-chain tip
+ *   advancement and checkpoint key rotation under `audit_chain_mutex_`.
  */
 #pragma once
 
@@ -69,14 +79,16 @@ class TrackAChatService {
    * @brief Returns a paginated slice of unexpired Track A messages for an active chat member.
    *
    * Computes `effective_cutoff_ms` from global policy + chat retention override so
-   * expired messages are never served to clients.
+   * expired messages are never served to clients. Supports forward catch-up
+   * (`after_chat_seq`) and backward scrollback (`before_chat_seq > 0`).
    *
    * @param chat_id                 Target Track A chat (`c_<uuidv7>`).
    * @param requester_principal_id  Authenticated caller (`u_*` or `g_*`).
-   * @param after_chat_seq          Exclusive sequence cursor for pagination.
+   * @param after_chat_seq          Exclusive lower sequence cursor for forward pagination.
    * @param limit                   Maximum number of items to return.
    * @param now_ms                  Current wall-clock timestamp (UTC epoch ms).
-   * @return `SyncPageResult` on success, or `Forbidden`/`NotFound`/`CrossTrackViolation`.
+   * @param before_chat_seq         Optional exclusive upper sequence cursor for backward pagination (`0` = forward mode).
+   * @return `SyncPageResult` on success, or `Forbidden`/`NotFound`/`TrackViolation`.
    */
   storage::StorageResult<storage::SyncPageResult> sync_messages(
       std::string_view chat_id,
@@ -111,18 +123,6 @@ class TrackAChatService {
       uint32_t reason_code,
       int64_t now_ms);
 
-  /**
-   * @brief Kicks a chat member and increments `current_epoch` to force group key rotation.
-   *
-   * Requires `PermKickMembers` on @p actor_user_id, marks @p target_principal_id as
-   * `"kicked"`, increments `chats.current_epoch`, and logs an `audit_logs` event.
-   *
-   * @param chat_id              Target Track A chat (`c_<uuidv7>`).
-   * @param actor_user_id        Authorized moderator/admin/owner (`u_<uuidv7>`).
-   * @param target_principal_id  Member to kick (`u_*` or `g_*`).
-   * @param now_ms               Action timestamp (UTC epoch ms).
-   * @return New incremented chat epoch on success.
-   */
   /// @brief Opaque client-sealed epoch key bundles keyed by `principal_id` (`u_*` or `g_*`).
   using ClientWrappedEpochKeyMap = std::unordered_map<std::string, std::vector<uint8_t>>;
 
@@ -132,6 +132,22 @@ class TrackAChatService {
     return chat_type == "direct" || chat_type == "group" || chat_type == "private_room";
   }
 
+  /**
+   * @brief Kicks a chat member and increments `current_epoch` to force group key rotation.
+   *
+   * Requires `KickMembers` on @p actor_user_id, marks @p target_principal_id as `"kicked"`,
+   * increments `chats.current_epoch`, applies client-wrapped epoch keys (or flags
+   * `needs_epoch_rotation` when `allow_lazy_rotation_for_offline_cli` is set on private chats),
+   * and logs an `audit_logs` event.
+   *
+   * @param chat_id                           Target Track A chat (`c_<uuidv7>`).
+   * @param actor_user_id                     Authorized moderator/admin/owner (`u_<uuidv7>`).
+   * @param target_principal_id               Member to kick (`u_*` or `g_*`).
+   * @param now_ms                            Action timestamp (UTC epoch ms).
+   * @param client_wrapped_keys               Optional client-sealed new epoch keys for remaining members (`BD-4`).
+   * @param allow_lazy_rotation_for_offline_cli Permits offline CLI kicks on private chats by setting `needs_epoch_rotation`.
+   * @return New incremented chat epoch on success.
+   */
   storage::StorageResult<uint64_t> kick_member_and_rotate_epoch(
       std::string_view chat_id,
       std::string_view actor_user_id,
@@ -337,12 +353,13 @@ class TrackAChatService {
       uint64_t last_read_seq,
       int64_t now_ms);
 
-  /// @brief Looks up a registered user's active device public keys by `user_id` or `username`.
+  /// @brief Result payload returned by `lookup_user_devices()`.
   struct UserDeviceLookupResult {
-    std::string user_id;
-    std::string username;
-    std::vector<storage::DeviceRecord> devices;
+    std::string user_id;                      ///< Canonical registered user ID (`u_<uuidv7>`).
+    std::string username;                     ///< Account login name.
+    std::vector<storage::DeviceRecord> devices; ///< Enrolled devices (active only unless `include_revoked` is true).
   };
+  /// @brief Looks up a registered user's enrolled device public keys by `user_id` or `username`.
   storage::StorageResult<UserDeviceLookupResult> lookup_user_devices(
       std::string_view user_id,
       std::string_view username,

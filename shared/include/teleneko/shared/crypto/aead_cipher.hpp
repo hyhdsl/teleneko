@@ -8,6 +8,10 @@
  *   Track A group DEK wrapping, and Track B Double Ratchet messages.
  * - Aes256GcmCipher (OpenSSL 3.x EVP): 256-bit key, 96-bit IV, 128-bit GMAC tag. Used for
  *   wrapping Track A DEKs under ephemeral keys derived from the offline Tenant Audit Key (`TAK_pub`).
+ *
+ * @note Security invariant: Decryption failures scrub candidate plaintext memory immediately
+ *       (`SecureByteBuffer` / `sodium_memzero`) before returning `std::nullopt`.
+ * @note Thread-safety: Both cipher classes expose stateless static methods safe for concurrent use.
  */
 
 #pragma once

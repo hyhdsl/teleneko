@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""L2 libFuzzer runner: executes bounded fuzzing across all 8 untrusted parsing surfaces."""
+"""L2 libFuzzer smoke runner across all 8 untrusted parsing surfaces.
+
+Executes time- and iteration-bounded libFuzzer harnesses built with Clang
+AddressSanitizer (ASan) + UndefinedBehaviorSanitizer (UBSan) against every
+untrusted network, storage, crypto-container, and media parser entry point.
+
+Exit-code contract:
+  - 0: All 8 fuzz binaries exist and completed with 0 crashes and 0 sanitizer
+       violations.
+  - 1: One or more fuzz binaries were missing or exited non-zero (crash, ASan,
+       or UBSan failure; crash artifacts written with `/tmp/teleneko_fuzz_`).
+"""
 
 import argparse
 import os
@@ -7,6 +18,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Exhaustive list of L2 untrusted-input fuzz targets built under tests/fuzz/.
 FUZZ_TARGETS = [
     "fuzz_binary_frame_header",
     "fuzz_control_plane_http",
@@ -20,6 +32,7 @@ FUZZ_TARGETS = [
 
 
 def main() -> int:
+    """CLI entry point invoking each libFuzzer target sequentially with ASan/UBSan."""
     parser = argparse.ArgumentParser(description="Run all 8 Teleneko L2 libFuzzer targets.")
     parser.add_argument("--build-dir", required=True, help="CMake fuzz build directory")
     parser.add_argument("--runs", type=int, default=5000, help="libFuzzer -runs count per target")
@@ -41,6 +54,7 @@ def main() -> int:
             failures.append(name)
             continue
 
+        # Bound runs, wall time, and input length so CI smoke runs stay deterministic.
         cmd = [
             str(binary),
             f"-runs={args.runs}",

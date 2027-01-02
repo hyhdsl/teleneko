@@ -1,6 +1,22 @@
 /**
  * @file authentication_service.cpp
- * @brief Implementation of registered user login, TOTP/recovery 2FA, device management, and guest leases.
+ * @brief Implementation of registered user login, TOTP/recovery 2FA, device management,
+ *        GPG PoP key binding, invite self-registration, and Track A guest leases.
+ *
+ * Key Security Mechanisms:
+ * - Username-enumeration timing defense: executes a constant dummy Argon2id verification
+ *   for missing or inactive accounts to equalize response latency.
+ * - TOTP & recovery-code replay defense: pre-classifies 6-digit TOTP codes (avoiding an
+ *   8x Argon2id scan DoS on mistyped TOTP) and enforces atomic DB advancement
+ *   (`totp_last_step < accepted_step`) or CAS deletion on single-use Argon2id recovery codes.
+ * - At-rest `"TKT1"` KEK encryption: encrypts/decrypts TOTP secrets with XChaCha20-Poly1305
+ *   bound to `user_id` AAD, failing closed when `require_totp_kek_` is enabled without a KEK.
+ * - Two-step RAM-only TOTP setup & GPG PoP challenges: 5-minute TTLs with explicit
+ *   `wipe_memory()` zeroization of pending TOTP secrets on expiry, replacement, or commit.
+ * - Single-use SHA-256-hashed RAM resume tokens: raw reconnect tokens are never stored in
+ *   RAM; consumption is atomic and re-verifies account active status + device revocation.
+ * - Atomic invite consumption: validates username format/availability and password strength
+ *   before atomically consuming the SHA-256-hashed invite token.
  */
 #include "teleneko/server/auth/authentication_service.hpp"
 
@@ -16,6 +32,8 @@ namespace teleneko::server::auth {
 
 namespace {
 
+/// Computes lowercase 64-char SHA-256 hex digest of a raw RAM resume token so plaintext
+/// reconnect tokens are never retained in server heap memory.
 std::string sha256_hex_token(std::string_view input) {
   std::array<uint8_t, crypto_hash_sha256_BYTES> digest{};
   crypto_hash_sha256(digest.data(),
@@ -31,6 +49,7 @@ std::string sha256_hex_token(std::string_view input) {
   return out;
 }
 
+/// Returns true iff @p code is an exact 6-digit ASCII RFC 6238 TOTP token.
 bool is_six_digit_totp(std::string_view code) noexcept {
   if (code.size() != 6U) return false;
   for (char c : code) {
@@ -70,13 +89,16 @@ storage::StorageStatus AuthenticationService::verify_totp_or_recovery_atomic(
   if (looks_like_totp) {
     std::optional<int64_t> accepted_step;
     if (totp_kek_.has_value()) {
+      // Unwrap "TKT1" XChaCha20-Poly1305 encrypted secret (AAD = user_id) into a zeroizing buffer.
       const auto decrypted = TotpAuthenticator::decrypt_totp_secret(
           user.totp_secret_enc, *totp_kek_, user.user_id);
       if (decrypted.has_value()) {
+        // Verify within +/-1 30-second drift window while requiring step > user.totp_last_step.
         accepted_step = TotpAuthenticator::verify_code(
             decrypted->span(), totp_code, now_ms / 1000LL, user.totp_last_step, 1);
       }
     } else if (!TotpAuthenticator::is_encrypted_totp_secret(user.totp_secret_enc)) {
+      // Legacy/dev plaintext secret path (never accepts an encrypted "TKT1" blob without KEK).
       accepted_step = TotpAuthenticator::verify_code(
           user.totp_secret_enc, totp_code, now_ms / 1000LL, user.totp_last_step, 1);
     }
@@ -85,9 +107,11 @@ storage::StorageStatus AuthenticationService::verify_totp_or_recovery_atomic(
           ProtocolErrorCode::TotpInvalid, "invalid or replayed TOTP / recovery code");
     }
     // Conditional atomic advance: WHERE user_id = ? AND totp_last_step < ?
+    // Ensures two concurrent logins presenting the same valid 6-digit code cannot both succeed.
     return store_.update_user_totp_step(user.user_id, *accepted_step);
   }
 
+  // Fallback path for high-entropy single-use recovery codes (>= 8 chars).
   if (allow_recovery_code && totp_code.size() >= 8U) {
     try {
       auto hashes = nlohmann::json::parse(user.recovery_codes_hash_json);
@@ -98,6 +122,8 @@ storage::StorageStatus AuthenticationService::verify_totp_or_recovery_atomic(
           }
           const std::string encoded = hashes[i].get<std::string>();
           if (TotpAuthenticator::verify_secret_argon2id(encoded, totp_code)) {
+            // Remove the matched recovery hash and atomically CAS the JSON array in storage
+            // so concurrent logins using the same recovery code cannot double-spend it.
             hashes.erase(hashes.begin() + static_cast<ptrdiff_t>(i));
             return store_.compare_and_swap_user_recovery_codes_json(
                 user.user_id, user.recovery_codes_hash_json, hashes.dump());
@@ -206,6 +232,8 @@ storage::StorageResult<storage::GuestLeaseRecord> AuthenticationService::issue_g
         ProtocolErrorCode::GuestDisabled, "guest access is disabled by server policy");
   }
 
+  // Mint a Track A ephemeral guest lease (`g_<uuidv7>`) bounded by tenant `guest_ttl_sec`.
+  // Guests are strictly barred from Track B by the router and forwarder.
   storage::GuestLeaseRecord lease;
   lease.guest_id = PrefixedUuidV7::generate(EntityPrefix::Guest).str();
   lease.display_name = display_name.empty() ? "guest" : std::string(display_name);
@@ -224,6 +252,7 @@ storage::StorageStatus AuthenticationService::revoke_user_device(std::string_vie
                                                                  std::string_view target_device_id,
                                                                  int64_t now_ms) {
   // Verify ownership: a user may only revoke devices registered to their own account.
+  // Immediately purges any RAM-only resume tokens bound to the revoked device.
   const auto devs = store_.list_active_devices(user_id);
   if (!devs.ok()) {
     return devs.status;
@@ -305,6 +334,8 @@ storage::StorageStatus AuthenticationService::change_user_password(
     return storage::StorageStatus::error(
         ProtocolErrorCode::InternalError, "failed to hash replacement password");
   }
+  // Replace Argon2id password hash and invalidate all existing RAM resume tokens for this user
+  // so other devices must re-authenticate under the new credentials.
   auto st = store_.update_user_password_hash(user.user_id, *new_hash);
   if (st.ok()) {
     revoke_resume_tokens_for_user(user.user_id);
@@ -316,6 +347,7 @@ std::string AuthenticationService::issue_resume_token(std::string_view user_id,
                                                       std::string_view device_id,
                                                       int64_t now_ms,
                                                       int64_t ttl_ms) {
+  // Mint 256 bits of CSPRNG entropy (64 lowercase hex chars) for one-time reconnect.
   auto raw = shared::crypto::SecureByteBuffer::random(32);
   static constexpr char kHex[] = "0123456789abcdef";
   std::string token;
@@ -328,6 +360,7 @@ std::string AuthenticationService::issue_resume_token(std::string_view user_id,
   // raw reconnect credentials directly.
   const std::string token_hash = sha256_hex_token(token);
   std::lock_guard<std::mutex> lock(resume_tokens_mutex_);
+  // Opportunistically sweep expired entries once the table grows past 4096 entries.
   if (resume_tokens_.size() >= 4096U) {
     for (auto it = resume_tokens_.begin(); it != resume_tokens_.end();) {
       if (it->second.expires_at_ms <= now_ms) {
@@ -352,6 +385,8 @@ AuthenticationService::authenticate_with_resume_token(std::string_view username,
         ProtocolErrorCode::AuthenticationFailed, "invalid session resume token");
   }
 
+  // Look up by SHA-256 digest and unconditionally erase on first touch (strict single-use
+  // rotation: even a failed/expired attempt consumes the entry so replay is impossible).
   const std::string token_hash = sha256_hex_token(resume_token);
   ResumeTokenEntry entry;
   {
@@ -374,6 +409,7 @@ AuthenticationService::authenticate_with_resume_token(std::string_view username,
         ProtocolErrorCode::AuthenticationFailed, "session resume token device mismatch");
   }
 
+  // Re-validate live DB state: disabled accounts or revoked devices must not resume.
   const auto user_res = store_.find_user_by_id(entry.user_id);
   if (!user_res.ok() || user_res.value->status != "active") {
     return storage::StorageResult<AuthenticatedPrincipal>::failure(
@@ -432,6 +468,7 @@ AuthenticationService::begin_totp_setup(std::string_view user_id,
                                         std::string_view issuer,
                                         int64_t now_ms,
                                         int64_t ttl_ms) {
+  // Production fail-closed guard: never initiate TOTP setup when KEK is mandatory but absent.
   if (require_totp_kek_ && !totp_kek_.has_value()) {
     return storage::StorageResult<BeginTotpSetupResult>::failure(
         ProtocolErrorCode::Forbidden,
@@ -443,6 +480,7 @@ AuthenticationService::begin_totp_setup(std::string_view user_id,
         ProtocolErrorCode::NotFound, "active user not found");
   }
   const auto& user = *user_res.value;
+  // Require current password (plus active TOTP/recovery code if rotating existing 2FA).
   if (!TotpAuthenticator::verify_secret_argon2id(user.password_hash, current_password)) {
     return storage::StorageResult<BeginTotpSetupResult>::failure(
         ProtocolErrorCode::AuthenticationFailed, "current password verification failed");
@@ -454,6 +492,7 @@ AuthenticationService::begin_totp_setup(std::string_view user_id,
     }
   }
 
+  // Generate ephemeral 160-bit shared secret kept strictly in RAM until step 2 confirms it.
   auto secret = TotpAuthenticator::generate_secret();
   const std::string base32 = TotpAuthenticator::base32_encode(secret.span());
   const std::string uri = TotpAuthenticator::build_otpauth_uri(issuer, user.username, secret.span());
@@ -461,7 +500,7 @@ AuthenticationService::begin_totp_setup(std::string_view user_id,
 
   {
     std::lock_guard<std::mutex> lock(pending_totp_mutex_);
-    // Evict expired entries opportunistically to bound memory.
+    // Evict expired entries opportunistically and zeroize their raw secrets to bound memory.
     for (auto it = pending_totp_setups_.begin(); it != pending_totp_setups_.end();) {
       if (it->second.expires_at_ms <= now_ms) {
         shared::crypto::wipe_memory(it->second.raw_secret.data(), it->second.raw_secret.size());
@@ -470,6 +509,7 @@ AuthenticationService::begin_totp_setup(std::string_view user_id,
         ++it;
       }
     }
+    // Zeroize any superseded pending secret for the same user before overwriting.
     auto prev = pending_totp_setups_.find(user.user_id);
     if (prev != pending_totp_setups_.end()) {
       shared::crypto::wipe_memory(prev->second.raw_secret.data(), prev->second.raw_secret.size());
@@ -501,6 +541,8 @@ AuthenticationService::confirm_totp_setup(std::string_view user_id,
         ProtocolErrorCode::NotFound, "active user not found");
   }
 
+  // Snapshot the pending secret under lock (enforcing TTL); keep it in RAM on wrong-code
+  // retry until expiry or successful commit so the user can fix a typo within the 5-min window.
   std::vector<uint8_t> candidate_secret;
   bool was_rotation = false;
   {
@@ -520,11 +562,13 @@ AuthenticationService::confirm_totp_setup(std::string_view user_id,
     was_rotation = it->second.was_rotation;
   }
 
+  // RAII scrubber guarantees `candidate_secret` is zeroized on every return path.
   struct SecretWiper {
     std::vector<uint8_t>& buf;
     ~SecretWiper() { shared::crypto::wipe_memory(buf.data(), buf.size()); }
   } wiper{candidate_secret};
 
+  // Verify the authenticator app's first 6-digit code before committing to the database.
   const auto accepted_step = TotpAuthenticator::verify_code(
       candidate_secret, new_totp_code, now_ms / 1000LL, -1, 1);
   if (!accepted_step.has_value()) {
@@ -532,6 +576,8 @@ AuthenticationService::confirm_totp_setup(std::string_view user_id,
         ProtocolErrorCode::TotpInvalid, "invalid 6-digit TOTP verification code");
   }
 
+  // Encrypt TOTP secret with the 256-bit server KEK ("TKT1" XChaCha20-Poly1305, AAD = user_id)
+  // whenever a KEK is configured; otherwise store raw secret only in non-KEK dev setups.
   std::vector<uint8_t> stored_secret;
   if (totp_kek_.has_value()) {
     const auto enc = TotpAuthenticator::encrypt_totp_secret(candidate_secret, *totp_kek_, user_id);
@@ -544,6 +590,7 @@ AuthenticationService::confirm_totp_setup(std::string_view user_id,
     stored_secret = candidate_secret;
   }
 
+  // Generate fresh single-use recovery codes and hash each with Argon2id before DB commit.
   auto plaintext_codes = TotpAuthenticator::generate_recovery_codes(
       recovery_code_count == 0 ? 8U : recovery_code_count);
   nlohmann::json hashed = nlohmann::json::array();
@@ -556,12 +603,15 @@ AuthenticationService::confirm_totp_setup(std::string_view user_id,
     hashed.push_back(*h);
   }
 
+  // Atomically persist encrypted secret, enable flag, initial accepted step (preventing replay
+  // of the confirmation code), and hashed recovery codes in one storage transaction.
   const auto st = store_.update_user_totp_config(
       user_id, stored_secret, true, *accepted_step, hashed.dump());
   if (!st.ok()) {
     return storage::StorageResult<ConfirmTotpSetupResult>::failure(st.code, st.message);
   }
 
+  // Wipe and discard the pending RAM secret and revoke all existing session resume tokens.
   {
     std::lock_guard<std::mutex> lock(pending_totp_mutex_);
     const auto it = pending_totp_setups_.find(std::string(user_id));
@@ -633,6 +683,7 @@ AuthenticationService::regenerate_recovery_codes(std::string_view user_id,
     return storage::StorageResult<std::vector<std::string>>::failure(
         ProtocolErrorCode::AuthenticationFailed, "current password verification failed");
   }
+  // Require live 6-digit TOTP (allow_recovery_code = false) before replacing all recovery codes.
   if (auto st = verify_totp_or_recovery_atomic(user, totp_code, now_ms, false); !st.ok()) {
     return storage::StorageResult<std::vector<std::string>>::failure(st.code, st.message);
   }
@@ -665,6 +716,8 @@ AuthenticationService::begin_gpg_key_bind(std::string_view user_id,
     }
   }
 
+  // Mint a 128-bit CSPRNG challenge nonce bound to `user_id` and `expires_at_ms` so a
+  // detached GPG Proof-of-Possession signature cannot be replayed across users or sessions.
   auto raw = shared::crypto::SecureByteBuffer::random(16);
   static constexpr char kHex[] = "0123456789abcdef";
   std::string nonce;
@@ -839,12 +892,15 @@ storage::StorageStatus AuthenticationService::endorse_own_device(
     std::string_view target_device_id,
     std::span<const uint8_t> endorsement_sig,
     int64_t endorsed_at_ms) {
+  // KEY-2 same-account device cross-endorsement: forbid self-endorsement and require exact
+  // 64-byte Ed25519 signature length before hitting storage.
   if (endorser_device_id.empty() || target_device_id.empty() ||
       endorser_device_id == target_device_id ||
       endorsement_sig.size() != shared::crypto::Ed25519KeyPair::kSignatureBytes) {
     return storage::StorageStatus::error(
         ProtocolErrorCode::InvalidSignature, "invalid device endorsement arguments");
   }
+  // Both endorser and target must be active (non-revoked) devices belonging to `user_id`.
   const auto devs_res = store_.list_active_devices(user_id);
   if (!devs_res.ok()) {
     return devs_res.status;
@@ -860,6 +916,7 @@ storage::StorageStatus AuthenticationService::endorse_own_device(
         ProtocolErrorCode::NotFound,
         "endorser and target must both be active devices belonging to the caller");
   }
+  // Verify canonical endorsement preimage binding target's Ed25519 + X25519 pubkeys & timestamp.
   const auto preimage = shared::crypto::canonical_device_endorsement_payload(
       user_id, endorser_device_id, target_device_id, target->sign_ed25519_pub,
       target->dh_x25519_pub, endorsed_at_ms);
@@ -972,6 +1029,8 @@ AuthenticationService::issue_invite_token(std::string_view created_by,
         ProtocolErrorCode::InvalidIdentifier, "max_uses and ttl_sec must be >= 1");
   }
 
+  // Generate a 128-bit CSPRNG invite token (`tnk_inv_<32-hex>`); persist ONLY its SHA-256
+  // digest in `invite_tokens` so database dumps cannot leak valid registration invites.
   std::array<uint8_t, 16> raw{};
   randombytes_buf(raw.data(), raw.size());
   static constexpr char kHex[] = "0123456789abcdef";
@@ -1028,6 +1087,8 @@ storage::StorageResult<AuthenticatedPrincipal> AuthenticationService::register_u
         ProtocolErrorCode::Forbidden, "username already exists");
   }
 
+  // Atomically increment `used_count` under `used_count < max_uses AND revoked_at_ms IS NULL
+  // AND expires_at_ms > now_ms` using the SHA-256 digest of the caller-supplied invite token.
   const auto consumed = store_.consume_invite_token_atomic(sha256_hex(invite_token), now_ms);
   if (!consumed.ok()) {
     return storage::StorageResult<AuthenticatedPrincipal>::failure(

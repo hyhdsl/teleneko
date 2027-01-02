@@ -1,7 +1,24 @@
 /**
  * @file cli_policy_audit_commands.cpp
- * @brief Administrative CLI handlers for policy and udit command trees
- *        (including multi-auditor fair audit keygen, policy, and air-gapped share decryption).
+ * @brief Administrative CLI handlers for L1 global `policy` management and
+ *        the complete `audit` command tree.
+ *
+ * Subsystems covered:
+ * - **L1 global policy (`policy show` / `policy set`)**: Mutates tenant-wide
+ *   `server_policies` (guest leases, default/max retention bounds, `@all` cap,
+ *   self-recall window, independent `audit_retention_days`) with audit logging.
+ * - **Tamper-evident audit logs (`audit list` / `audit verify-chain`)**:
+ *   Verifies chronological UUIDv7 `prev_log_hash` linkage and canonical SHA-256
+ *   `entry_hash` digests, plus external `--anchor` / `--anchor-file` checks
+ *   (`DB-3`) to detect full-chain database rewrites.
+ * - **Retained audit cleanup (`audit prune-retained`)**: Explicitly prunes
+ *   expired `messages_retained` rows and drains released CAS media blobs.
+ * - **Multi-auditor & subkey cryptography (`audit keygen`, `audit policy show|set`,
+ *   `audit decrypt-share`, `audit combine-shares`, `audit derive-subkey`)**:
+ *   Supports `SINGLE`, `ANY_OF_N`, and `ALL_OF_N` policies, archives rotated
+ *   key metadata via `store->upsert_policy()` (`audit_key_history`), extracts
+ *   DEK shares offline without moving private keys off air-gapped hosts, and
+ *   wipes all secret key, share, and plaintext buffers immediately after use.
  */
 
 #include "cli_admin_commands.hpp"
@@ -127,6 +144,7 @@ CliExitCode run_cmd_policy_set(const PolicySetOptions& opts,
   if (opts.audit_retention_days.has_value()) {
     p.audit_retention_days = *opts.audit_retention_days;
   }
+  // Enforce L1 retention ordering invariant before persisting global policy.
   if (p.default_retention_days > p.max_retention_days) {
     err << style.err_tag() << "default_retention_days cannot exceed max_retention_days\n";
     return CliExitCode::InvalidArguments;
@@ -182,6 +200,8 @@ CliExitCode run_cmd_audit_list(const AuditListOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Over-fetch when client-side attribute filters are set so the returned slice
+  // can still satisfy `--limit` without requiring ad-hoc SQL index combinations.
   const bool has_filters = !opts.action_filter.empty() || !opts.actor_id_filter.empty() ||
                            !opts.chat_id_filter.empty();
   const uint32_t fetch_limit =
@@ -259,6 +279,7 @@ CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts,
   size_t verified = 0;
   for (size_t i = 0; i < ordered.size(); ++i) {
     const auto& rec = ordered[i];
+    // Verify hash-chain continuity: each entry's `prev_log_hash` must match its predecessor's `entry_hash`.
     if (i > 0 && rec.prev_log_hash != ordered[i - 1].entry_hash) {
       if (style.json_output) {
         out << nlohmann::json{{"valid", false},
@@ -273,6 +294,7 @@ CliExitCode run_cmd_audit_verify_chain(const AuditVerifyChainOptions& opts,
       return CliExitCode::PolicyOrTrackViolation;
     }
 
+    // Recompute domain-separated SHA-256 over all canonical audit record fields.
     shared::protocol::CanonicalSerializer ser("teleneko.v1.audit.log");
     ser.write_string(rec.audit_id);
     ser.write_string(rec.actor_id);
@@ -409,12 +431,15 @@ CliExitCode run_cmd_audit_prune_retained(const AuditPruneRetainedOptions& opts,
     }
     days = pol.value->audit_retention_days;
   }
+  // Guard against accidental deletion when tenant policy configures permanent retention (0).
   if (days == 0U) {
     err << style.err_tag()
         << "audit_retention_days is 0 (permanent); pass --older-than-days <N> (>=1) explicitly\n";
     return CliExitCode::InvalidArguments;
   }
 
+  // Delete retained envelopes older than cutoff, then drain CAS GC for blobs whose
+  // `RECALLED_RETAINED` hold just dropped to zero references.
   const int64_t now_ms = current_utc_ms();
   const int64_t cutoff_ms = now_ms - static_cast<int64_t>(days) * 86'400'000LL;
   const auto pruned = store->prune_retained_messages_older_than(cutoff_ms);
@@ -460,6 +485,7 @@ CliExitCode run_cmd_audit_prune_retained(const AuditPruneRetainedOptions& opts,
 
 namespace {
 
+/** @brief Writes text to @p path with strict POSIX `0600` mode (`fchmod` + `fsync`). */
 bool write_text_0600(const std::filesystem::path& path, std::string_view content) {
   std::error_code ec;
   if (path.has_parent_path()) {
@@ -474,6 +500,7 @@ bool write_text_0600(const std::filesystem::path& path, std::string_view content
   return ok;
 }
 
+/** @brief Encodes raw secret bytes as lowercase hex + newline and writes with mode `0600`. */
 bool write_secret_hex_0600(const std::filesystem::path& path, std::span<const uint8_t> secret) {
   const std::string hex = bytes_to_hex(secret) + "\n";
   return write_text_0600(path, hex);
@@ -489,11 +516,13 @@ CliExitCode run_cmd_audit_keygen(const AuditKeygenOptions& opts,
     err << style.err_tag() << "--priv-out is required\n";
     return CliExitCode::InvalidArguments;
   }
+  // Refuse to clobber an existing offline auditor private key file.
   if (std::filesystem::exists(opts.priv_out_path)) {
     err << style.err_tag() << "output key file already exists (refusing to overwrite): "
         << opts.priv_out_path.string() << "\n";
     return CliExitCode::RuntimeError;
   }
+  // Generate an independent X25519 keypair (no shared master seed) and wipe secret immediately.
   auto kp = shared::crypto::X25519KeyPair::generate();
   const bool wrote = write_secret_hex_0600(opts.priv_out_path, kp.secret_key.span());
   kp.secret_key.wipe();
@@ -612,6 +641,9 @@ CliExitCode run_cmd_audit_policy_set(const AuditPolicySetOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Rotate to the new multi-auditor policy; `upsert_policy()` automatically archives
+  // the outgoing key version into `audit_key_history` so historical retained envelopes
+  // remain auditable alongside the active version.
   auto pol = *pol_res.value;
   const uint32_t next_ver =
       opts.key_version.value_or(pol.active_audit_key_version + 1U);
@@ -663,6 +695,7 @@ CliExitCode run_cmd_audit_decrypt_share(const AuditDecryptShareOptions& opts,
                                         const OutputStyle& style,
                                         std::ostream& out,
                                         std::ostream& err) {
+  // Track B invariant: refuse offline DEK share extraction for RAM-only s_* sessions.
   if (opts.chat_id.rfind("s_", 0) == 0 ||
       PrefixedUuidV7::parse_expecting(opts.chat_id, EntityPrefix::SecretB).has_value()) {
     err << style.err_tag() << "Track B sessions (s_*) are excluded from audit decryption\n";
@@ -694,6 +727,8 @@ CliExitCode run_cmd_audit_decrypt_share(const AuditDecryptShareOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Unwrap only the slot sealed to this auditor's X25519 private key, then immediately
+  // wipe `tak_priv` and raw `share_bytes` from RAM.
   auto share = server::audit::decrypt_retained_audit_share_offline(*retained.value, *tak_priv);
   tak_priv->wipe();
   if (!share.has_value()) {
@@ -746,6 +781,7 @@ CliExitCode run_cmd_audit_combine_shares(const AuditCombineSharesOptions& opts,
                                          const OutputStyle& style,
                                          std::ostream& out,
                                          std::ostream& err) {
+  // Track B invariant: refuse share combination for RAM-only s_* sessions.
   if (opts.chat_id.rfind("s_", 0) == 0 ||
       PrefixedUuidV7::parse_expecting(opts.chat_id, EntityPrefix::SecretB).has_value()) {
     err << style.err_tag() << "Track B sessions (s_*) are excluded from audit decryption\n";
@@ -843,6 +879,8 @@ CliExitCode run_cmd_audit_combine_shares(const AuditCombineSharesOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Combine shares (order-independent XOR for ALL_OF_N; direct DEK for SINGLE/ANY_OF_N),
+  // wiping all share buffers immediately afterward regardless of success or failure.
   auto plaintext = server::audit::decrypt_retained_message_from_shares_offline(*retained.value, shares);
   wipe_all();
   if (!plaintext.has_value()) {
@@ -851,6 +889,7 @@ CliExitCode run_cmd_audit_combine_shares(const AuditCombineSharesOptions& opts,
     return CliExitCode::RuntimeError;
   }
 
+  // Record tamper-evident audit entry documenting multi-auditor share combination.
   server::track_a::TrackAChatService audit_recorder(*store, Ed25519KeyPair::generate());
   (void)audit_recorder.record_audit_event(
       opts.operator_id, "cli", "CLI_AUDIT_COMBINE_SHARES_DECRYPT",
@@ -860,6 +899,7 @@ CliExitCode run_cmd_audit_combine_shares(const AuditCombineSharesOptions& opts,
           .dump(),
       current_utc_ms());
 
+  // Emit decrypted plaintext and immediately zeroize the SecureByteBuffer.
   const std::string pt_str(reinterpret_cast<const char*>(plaintext->data()), plaintext->size());
   plaintext->wipe();
   if (style.json_output) {
@@ -905,6 +945,8 @@ CliExitCode run_cmd_audit_derive_subkey(const AuditDeriveSubkeyOptions& opts,
     }
   }
 
+  // Derive domain-separated HKDF-SHA256 X25519 subkey bound to (key_version, scope_label),
+  // wiping the offline master seed immediately afterward so it stays minimally resident in RAM.
   auto derived = shared::crypto::AuditSubkeyDeriver::derive_subkey(
       master_seed->span(), opts.key_version, opts.scope_label);
   master_seed->wipe();
@@ -924,6 +966,8 @@ CliExitCode run_cmd_audit_derive_subkey(const AuditDeriveSubkeyOptions& opts,
   }
   derived->keypair.secret_key.wipe();
 
+  // Optionally rotate `server_policies` to the derived public key (archiving the prior
+  // version in `audit_key_history` via `upsert_policy()`) and log `CLI_TAK_SUBKEY_ROTATED`.
   bool policy_updated = false;
   if (opts.apply_to_policy) {
     std::string open_err;

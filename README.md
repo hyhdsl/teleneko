@@ -83,6 +83,7 @@ Continuous integration enforces repository hygiene, automated secret scanning ([
 
 ## 📚 Security, Governance & Contributing
 
+- **Glossary & Codenames (`L1`/`L2`, `TKV1`, `TR-1`, etc.)**: [docs/GLOSSARY.md](docs/GLOSSARY.md)
 - **Security Policy & Vulnerability Reporting**: [SECURITY.md](SECURITY.md)
 - **Contributing Guide (including AI-assisted PRs)**: [CONTRIBUTING.md](CONTRIBUTING.md)
 - **AI Authorship Disclosure**: [AI_DISCLOSURE.md](AI_DISCLOSURE.md)
