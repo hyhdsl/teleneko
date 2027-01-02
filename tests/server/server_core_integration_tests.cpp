@@ -1012,6 +1012,58 @@ TEST(LiveMysqlTrackAStoreTest, RunsMigrationRecallAndPruneAgainstLiveMysql8) {
     ASSERT_TRUE(all_keys.ok());
     EXPECT_EQ(all_keys.value->size(), 1U);
 
+    // 2b. Batch 4 MySQL 8.0 parity: user_gpg_keys handover columns & devices endorsement columns.
+    UserGpgKeyRecord k2;
+    k2.user_id = admin_id;
+    k2.fingerprint = "FEDCBA9876543210FEDCBA9876543210FEDCBA98";
+    k2.public_key_armored =
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmock2\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    k2.status = "active";
+    k2.created_at_ms = now + 3000;
+    k2.handover_from_fingerprint = k1.fingerprint;
+    k2.handover_sig_armored = "-----BEGIN PGP SIGNATURE-----\nho\n-----END PGP SIGNATURE-----\n";
+    ASSERT_TRUE(store.upsert_user_gpg_key(k2).ok());
+    const auto k2_fetched = store.find_user_gpg_key(admin_id, k2.fingerprint);
+    ASSERT_TRUE(k2_fetched.ok());
+    EXPECT_EQ(k2_fetched.value->handover_from_fingerprint, k1.fingerprint);
+    EXPECT_EQ(k2_fetched.value->handover_sig_armored, k2.handover_sig_armored);
+
+    const std::string dev_a = PrefixedUuidV7::generate(EntityPrefix::Device).str();
+    const std::string dev_b = PrefixedUuidV7::generate(EntityPrefix::Device).str();
+    DeviceRecord da;
+    da.device_id = dev_a;
+    da.user_id = admin_id;
+    da.device_name = "mysql-dev-a";
+    da.sign_ed25519_pub = Ed25519KeyPair::generate().public_key;
+    da.dh_x25519_pub = X25519KeyPair::generate().public_key;
+    da.last_seen_ms = now;
+    da.created_at_ms = now;
+    ASSERT_TRUE(store.register_device(da).ok());
+
+    DeviceRecord db;
+    db.device_id = dev_b;
+    db.user_id = admin_id;
+    db.device_name = "mysql-dev-b";
+    db.sign_ed25519_pub = Ed25519KeyPair::generate().public_key;
+    db.dh_x25519_pub = X25519KeyPair::generate().public_key;
+    db.last_seen_ms = now;
+    db.created_at_ms = now;
+    ASSERT_TRUE(store.register_device(db).ok());
+
+    std::array<uint8_t, 64> mock_endorse_sig{};
+    mock_endorse_sig.fill(0x5A);
+    ASSERT_TRUE(store.set_device_endorsement(admin_id, dev_b, dev_a, mock_endorse_sig, now + 4000).ok());
+    const auto active_devs = store.list_active_devices(admin_id);
+    ASSERT_TRUE(active_devs.ok());
+    bool found_endorsed_b = false;
+    for (const auto& d : *active_devs.value) {
+      if (d.device_id == dev_b) {
+        found_endorsed_b = (d.endorsed_by_device_id == dev_a && d.endorsed_at_ms == now + 4000 &&
+                            d.endorsement_sig.size() == 64U && d.endorsement_sig[0] == 0x5AU);
+      }
+    }
+    EXPECT_TRUE(found_endorsed_b);
+
     // 3. BD-4 needs_epoch_rotation column persistence.
     ASSERT_TRUE(store.set_chat_needs_epoch_rotation(conc_chat_id, true).ok());
     EXPECT_TRUE(store.find_chat(conc_chat_id).value->needs_epoch_rotation);
