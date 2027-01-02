@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #endif
 
+#include "teleneko/client/network/proxy_tunnel_dialer.hpp"
 #include "teleneko/shared/config/toml_config_parser.hpp"
 #include "teleneko/shared/protocol/message_content_codec.hpp"
 
@@ -103,6 +104,7 @@ session::ClientSessionConfig ClientRuntimeConfig::to_session_config() const {
   sc.tls.ca_bundle_pem_path = ca_bundle_pem_path;
   sc.tls.pinned_server_spki_sha256 = pinned_server_spki_sha256;
   sc.tls.pinned_server_spki_sha256s = pinned_server_spki_sha256s;
+  sc.tls.proxy_url = proxy_url;
   sc.tls.verify_peer = verify_peer;
   sc.heartbeat_interval_sec = heartbeat_interval_sec;
   sc.auto_reconnect = auto_reconnect;
@@ -155,6 +157,15 @@ bool ClientRuntimeConfigLoader::validate(const ClientRuntimeConfig& cfg,
       return false;
     }
   }
+  if (!cfg.proxy_url.empty()) {
+    std::string proxy_err;
+    if (!network::parse_proxy_url(cfg.proxy_url, &proxy_err).has_value()) {
+      if (error_out != nullptr) {
+        *error_out = "server.proxy_url invalid: " + proxy_err;
+      }
+      return false;
+    }
+  }
   if (!cfg.gpg_key_fingerprint.empty() &&
       !MessageContentCodec::is_valid_gpg_fingerprint(cfg.gpg_key_fingerprint)) {
     if (error_out != nullptr) {
@@ -183,6 +194,7 @@ bool ClientRuntimeConfigLoader::load_from_string(std::string_view toml_text,
   if (const auto v = parsed.get_string("server.pinned_server_spki_sha256s")) {
     cfg.pinned_server_spki_sha256s = parse_csv_pins(*v);
   }
+  if (const auto v = parsed.get_string("server.proxy_url")) cfg.proxy_url = *v;
   if (const auto v = parsed.get_bool("server.verify_peer")) cfg.verify_peer = *v;
   if (const auto v = parsed.get_u32("server.heartbeat_interval_sec")) {
     cfg.heartbeat_interval_sec = *v;
@@ -240,6 +252,7 @@ std::string ClientRuntimeConfigLoader::serialize_to_toml(const ClientRuntimeConf
       << "pinned_server_spki_sha256 = " << escape_toml_string(cfg.pinned_server_spki_sha256) << "\n"
       << "pinned_server_spki_sha256s = "
       << escape_toml_string(join_csv_pins(cfg.pinned_server_spki_sha256s)) << "\n"
+      << "proxy_url = " << escape_toml_string(cfg.proxy_url) << "\n"
       << "verify_peer = " << (cfg.verify_peer ? "true" : "false") << "\n"
       << "heartbeat_interval_sec = " << cfg.heartbeat_interval_sec << "\n"
       << "auto_reconnect = " << (cfg.auto_reconnect ? "true" : "false") << "\n"

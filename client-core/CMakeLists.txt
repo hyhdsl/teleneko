@@ -4,6 +4,7 @@ add_library(teleneko_client_core STATIC
   src/crypto/track_b_double_ratchet.cpp
   src/state/merkle_checkpoint_verifier.cpp
   src/media/in_memory_media_decoder.cpp
+  src/network/proxy_tunnel_dialer.cpp
   src/network/tls_binary_client.cpp
   src/storage/encrypted_local_vault.cpp
   src/storage/local_message_search_index.cpp

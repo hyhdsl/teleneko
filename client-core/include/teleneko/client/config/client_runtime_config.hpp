@@ -29,6 +29,7 @@ struct ClientRuntimeConfig {
   std::string ca_bundle_pem_path;         ///< Optional PEM CA bundle path (empty = OS trust store).
   std::string pinned_server_spki_sha256;  ///< Legacy single 64-hex SHA-256 leaf cert SPKI pin.
   std::vector<std::string> pinned_server_spki_sha256s; ///< Multi-SPKI TLS pin set (`[primary, backup]`, `KEY-6`).
+  std::string proxy_url;                  ///< Optional outbound proxy (`socks5h://`, `socks5://`, `http://`).
   bool verify_peer = true;                ///< Enforce server TLS certificate verification.
   uint32_t heartbeat_interval_sec = 30;   ///< Periodic `ControlHeartbeat` interval (`0` disables).
   bool auto_reconnect = true;             ///< Automatically reconnect with exponential backoff.
