@@ -15,6 +15,7 @@
 #include <cctype>
 #include <chrono>
 #include <stdexcept>
+#include <unordered_set>
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -74,15 +75,51 @@ std::vector<uint8_t> serialize_wire_frame(FrameTrack track,
   return out;
 }
 
-bool verify_peer_spki_sha256(SSL* ssl,
-                             std::string_view expected_hex,
-                             std::string* error_out) {
-  if (expected_hex.empty()) {
+std::vector<std::string> TlsClientConfig::effective_pinned_spki_sha256s() const {
+  std::vector<std::string> out;
+  std::unordered_set<std::string> seen;
+  auto push_unique = [&](const std::string& raw) {
+    if (raw.empty()) return;
+    std::string lower;
+    lower.reserve(raw.size());
+    for (char c : raw) {
+      lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (seen.insert(lower).second) {
+      out.push_back(std::move(lower));
+    }
+  };
+  push_unique(pinned_server_spki_sha256);
+  for (const auto& pin : pinned_server_spki_sha256s) {
+    push_unique(pin);
+  }
+  return out;
+}
+
+bool verify_peer_spki_sha256_any(SSL* ssl,
+                                 const std::vector<std::string>& allowed_hex_pins,
+                                 std::string* error_out) {
+  if (allowed_hex_pins.empty()) {
     return true;
   }
-  if (expected_hex.size() != 64U) {
-    if (error_out != nullptr) *error_out = "pinned_server_spki_sha256 must be 64 hex chars";
-    return false;
+  std::vector<std::string> normalized_pins;
+  normalized_pins.reserve(allowed_hex_pins.size());
+  for (const auto& raw_pin : allowed_hex_pins) {
+    if (raw_pin.size() != 64U) {
+      if (error_out != nullptr) *error_out = "pinned_server_spki_sha256 must be 64 hex chars";
+      return false;
+    }
+    std::string lower;
+    lower.reserve(64U);
+    for (char c : raw_pin) {
+      const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+      if (!is_hex) {
+        if (error_out != nullptr) *error_out = "pinned_server_spki_sha256 must contain valid hex";
+        return false;
+      }
+      lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    normalized_pins.push_back(std::move(lower));
   }
   if (ssl == nullptr) {
     if (error_out != nullptr) *error_out = "TLS handle is null for SPKI verification";
@@ -115,25 +152,33 @@ bool verify_peer_spki_sha256(SSL* ssl,
     return false;
   }
   const std::string actual_hex = shared::crypto::sha256_hex(der);
-  std::string expected_lower;
-  expected_lower.reserve(64U);
-  for (char c : expected_hex) {
-    expected_lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  if (sodium_memcmp(actual_hex.data(), expected_lower.data(), 64U) != 0) {
-    if (error_out != nullptr) {
-      *error_out = "TLS server SPKI SHA-256 pin mismatch (expected " + expected_lower +
-                   ", got " + actual_hex + ")";
+  for (const auto& expected_lower : normalized_pins) {
+    if (sodium_memcmp(actual_hex.data(), expected_lower.data(), 64U) == 0) {
+      return true;
     }
-    return false;
   }
-  return true;
+  if (error_out != nullptr) {
+    *error_out = "TLS server SPKI SHA-256 pin mismatch (got " + actual_hex +
+                 ", did not match any of " + std::to_string(normalized_pins.size()) +
+                 " configured pin(s))";
+  }
+  return false;
+}
+
+bool verify_peer_spki_sha256(SSL* ssl,
+                             std::string_view expected_hex,
+                             std::string* error_out) {
+  if (expected_hex.empty()) {
+    return true;
+  }
+  return verify_peer_spki_sha256_any(ssl, std::vector<std::string>{std::string(expected_hex)},
+                                     error_out);
 }
 
 TlsBinaryClient::TlsBinaryClient(const TlsClientConfig& cfg)
     : ssl_ctx_(create_tls13_client_context(cfg)),
       verify_peer_(cfg.verify_peer),
-      pinned_server_spki_sha256_(cfg.pinned_server_spki_sha256),
+      pinned_server_spki_sha256s_(cfg.effective_pinned_spki_sha256s()),
       connect_timeout_sec_(cfg.connect_timeout_sec),
       io_timeout_sec_(cfg.io_timeout_sec) {}
 
@@ -220,10 +265,11 @@ bool TlsBinaryClient::connect(std::string_view host, uint16_t port, std::string*
       throw std::runtime_error(final_ec ? final_ec.message() : "TLS connect failed");
     }
 
-    // Optional constant-time leaf certificate SPKI SHA-256 pinning check.
-    if (!pinned_server_spki_sha256_.empty()) {
+    // Optional constant-time leaf certificate SPKI SHA-256 pinning check (single or multi-pin set).
+    if (!pinned_server_spki_sha256s_.empty()) {
       std::string pin_err;
-      if (!verify_peer_spki_sha256(stream_->native_handle(), pinned_server_spki_sha256_, &pin_err)) {
+      if (!verify_peer_spki_sha256_any(stream_->native_handle(), pinned_server_spki_sha256s_,
+                                       &pin_err)) {
         throw std::runtime_error(pin_err);
       }
     }

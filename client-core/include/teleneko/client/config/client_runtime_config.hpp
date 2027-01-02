@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "teleneko/client/session/client_io_contract.hpp"
 
@@ -26,7 +27,8 @@ struct ClientRuntimeConfig {
   std::string server_host = "127.0.0.1";  ///< Target server hostname or IP literal.
   uint16_t server_port = 7443;            ///< Target server TLS 1.3 port.
   std::string ca_bundle_pem_path;         ///< Optional PEM CA bundle path (empty = OS trust store).
-  std::string pinned_server_spki_sha256;  ///< Optional 64-hex SHA-256 of leaf cert SPKI DER for TLS pinning.
+  std::string pinned_server_spki_sha256;  ///< Legacy single 64-hex SHA-256 leaf cert SPKI pin.
+  std::vector<std::string> pinned_server_spki_sha256s; ///< Multi-SPKI TLS pin set (`[primary, backup]`, `KEY-6`).
   bool verify_peer = true;                ///< Enforce server TLS certificate verification.
   uint32_t heartbeat_interval_sec = 30;   ///< Periodic `ControlHeartbeat` interval (`0` disables).
   bool auto_reconnect = true;             ///< Automatically reconnect with exponential backoff.

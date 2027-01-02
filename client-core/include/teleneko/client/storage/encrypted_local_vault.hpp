@@ -64,6 +64,58 @@ struct VaultPinnedDeviceKey {
 };
 
 /**
+ * @brief Persisted auditor public key entry inside a TOFU-pinned `AuditPolicyConfig` (`DB-1`).
+ */
+struct VaultPinnedAuditorKey {
+  std::string auditor_id;                      ///< Unique auditor label (e.g., `"primary"`, `"party-a"`).
+  std::array<uint8_t, 32> tak_x25519_pub{};    ///< 32-byte X25519 offline auditor public key.
+};
+
+/**
+ * @brief Persisted TOFU-pinned tenant audit policy (`DB-1`, EXT3) to detect silent DBA TAK substitution.
+ */
+struct VaultPinnedAuditPolicy {
+  uint32_t audit_key_version = 1;              ///< Pinned active audit key version.
+  std::string mode = "single";                 ///< `"single"|"any_of_n"|"all_of_n"`.
+  std::vector<VaultPinnedAuditorKey> auditors; ///< Pinned auditor roster and X25519 public keys.
+};
+
+/**
+ * @brief Persisted per-chat verified Merkle checkpoint pin (`DB-2`, EXT3) to detect forks/rollbacks.
+ */
+struct VaultPinnedMerkleCheckpoint {
+  std::string chat_id;                           ///< Canonical Track A chat ID (`c_<uuidv7>`).
+  uint64_t checkpoint_seq = 0;                   ///< Highest verified checkpoint sequence number.
+  uint64_t epoch = 1;                            ///< Chat epoch active at checkpoint creation.
+  uint64_t range_start_seq = 0;                  ///< First message seq covered by `merkle_root`.
+  uint64_t range_end_seq = 0;                    ///< Last message seq covered by `merkle_root`.
+  std::array<uint8_t, 32> prev_checkpoint_hash{};///< Previous checkpoint canonical link digest.
+  std::array<uint8_t, 32> merkle_root{};         ///< Verified 32-byte SHA-256 Merkle root.
+  std::array<uint8_t, 32> checkpoint_hash{};     ///< Canonical link hash of this checkpoint.
+  std::array<uint8_t, 64> server_sig{};          ///< Verified server Ed25519 signature.
+  int64_t created_at_ms = 0;                     ///< Checkpoint creation timestamp (UTC ms).
+};
+
+/**
+ * @brief Persisted peer hosted OpenPGP/GPG fingerprint TOFU pin (`GPG-4`, EXT3).
+ */
+struct VaultPinnedGpgKey {
+  std::string user_id;                         ///< Registered peer user ID (`u_<uuidv7>`).
+  std::string fingerprint;                     ///< Uppercase 40-hex or 64-hex OpenPGP fingerprint.
+  int64_t pinned_at_ms = 0;                    ///< UTC ms when fingerprint was pinned or confirmed.
+};
+
+/**
+ * @brief Persisted peer trusted active device entry (`KEY-2`, EXT3) for ghost-device protection.
+ */
+struct VaultTrustedPeerDevice {
+  std::string user_id;                         ///< Registered peer user ID (`u_<uuidv7>`).
+  std::string device_id;                       ///< Trusted device ID (`d_<uuidv7>`).
+  std::array<uint8_t, 32> sign_ed25519_pub{};  ///< Trusted 32-byte Ed25519 signing public key.
+  std::array<uint8_t, 32> dh_x25519_pub{};     ///< Trusted 32-byte X25519 key-agreement public key.
+};
+
+/**
  * @brief Decrypted client-core local vault state (Track A & device identity ONLY).
  */
 struct LocalVaultData {
@@ -80,7 +132,16 @@ struct LocalVaultData {
   std::vector<VaultChatDraft> chat_drafts;              ///< Unsent Track A chat drafts (never Track B).
   std::vector<VaultHistoricalEpochKey> historical_epoch_keys; ///< Prior Track A epoch keys for history.
   std::vector<VaultPinnedDeviceKey> pinned_device_keys; ///< Persisted TOFU Ed25519 device signing keys.
-  std::string pinned_server_spki_sha256;                ///< Optional 64-hex pinned server TLS SPKI SHA-256.
+  std::string pinned_server_spki_sha256;                ///< Legacy single 64-hex pinned server TLS SPKI SHA-256.
+  // EXT3 consolidated security pinning fields (backward-compatible with pre-EXT3 vaults).
+  std::optional<VaultPinnedAuditPolicy> pinned_audit_policy;          ///< Pinned tenant AuditPolicyConfig (`DB-1`).
+  std::vector<VaultPinnedMerkleCheckpoint> pinned_merkle_checkpoints; ///< Pinned verified Merkle checkpoints (`DB-2`).
+  std::vector<VaultPinnedGpgKey> pinned_gpg_keys;                     ///< Pinned peer GPG fingerprints (`GPG-4`).
+  std::vector<VaultTrustedPeerDevice> trusted_peer_devices;           ///< Trusted peer active device roster (`KEY-2`).
+  std::vector<std::string> pinned_server_spki_sha256s;                ///< Multi-SPKI TLS pin set (`KEY-6`).
+
+  /// @brief Returns the deduplicated union of `pinned_server_spki_sha256` and `pinned_server_spki_sha256s`.
+  std::vector<std::string> effective_pinned_spki_sha256s() const;
 
   LocalVaultData() = default;
   LocalVaultData(const LocalVaultData&) = default;

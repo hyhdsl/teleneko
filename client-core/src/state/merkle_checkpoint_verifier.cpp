@@ -16,6 +16,17 @@ MerkleCheckpointVerifier::MerkleCheckpointVerifier(
     std::array<uint8_t, 32> server_checkpoint_ed25519_pub)
     : server_pub_(server_checkpoint_ed25519_pub) {}
 
+std::array<uint8_t, 32> MerkleCheckpointVerifier::compute_checkpoint_hash(
+    std::string_view chat_id,
+    uint64_t checkpoint_seq,
+    const std::array<uint8_t, 32>& merkle_root) {
+  shared::protocol::CanonicalSerializer ser("teleneko.v1.merkle.ckpt");
+  ser.write_string(chat_id);
+  ser.write_u64(checkpoint_seq);
+  ser.write_fixed_bytes(merkle_root);
+  return shared::crypto::sha256_digest(ser.span());
+}
+
 bool MerkleCheckpointVerifier::verify_checkpoint(
     const ClientCheckpointView& current,
     const std::optional<ClientCheckpointView>& previous) const noexcept {
@@ -27,11 +38,8 @@ bool MerkleCheckpointVerifier::verify_checkpoint(
         return false;
       }
       // Recompute the canonical link digest of the preceding checkpoint.
-      shared::protocol::CanonicalSerializer prev_ser("teleneko.v1.merkle.ckpt");
-      prev_ser.write_string(previous->chat_id);
-      prev_ser.write_u64(previous->checkpoint_seq);
-      prev_ser.write_fixed_bytes(previous->merkle_root);
-      const auto expected_prev_hash = shared::crypto::sha256_digest(prev_ser.span());
+      const auto expected_prev_hash = compute_checkpoint_hash(
+          previous->chat_id, previous->checkpoint_seq, previous->merkle_root);
       if (current.prev_checkpoint_hash != expected_prev_hash) {
         return false;
       }
